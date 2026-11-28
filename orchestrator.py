@@ -2028,7 +2028,14 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 isolated_cpu_slots.put(allocation)
         isolated_capacity = len(allocations) * isolated_processes_per_cpu
         n_reward_workers = max(1, min(rollout_count, isolated_capacity))
-        isolated_memory_limit_bytes = (_automatic_sandbox_memory_limit_bytes(n_reward_workers))
+        if (getattr(cfg, "hardware_profile", None) == "B200_full_ram"
+                and getattr(cfg, "problem", None) == "circle_packing"):
+            # Upstream TTT uses 1 GiB for task admission and leaves RLIMIT_AS inherited.
+            isolated_memory_reservation_bytes = 1024**3
+        else:
+            isolated_memory_limit_bytes = _automatic_sandbox_memory_limit_bytes(
+                n_reward_workers)
+            isolated_memory_reservation_bytes = min(1024**3, isolated_memory_limit_bytes)
         if paired or not recovering:
             unit = "CPU" if cpus_per_slot == 1 else "CPU pair"
             placement = (f"one sandbox per exclusive {unit}; " if paired else
@@ -2037,16 +2044,19 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
             capture = ("stdout streamed for prompt feedback, stderr capture is bounded"
                        if paired and getattr(cfg, "ac1_ttt_rollouts", False)
                        else "stdout+stderr capture is bounded")
+            ceiling = (
+                "address-space ceiling inherited"
+                if isolated_memory_limit_bytes is None else
+                f"automatic address-space ceiling={isolated_memory_limit_bytes / 1024**3:.2f} GiB/process"
+            )
             setting_log_only(
                 f"[step {step_idx}] isolated evaluation pool: "
                 f"{n_reward_workers} sandbox process(es) across "
                 f"{isolated_cpu_count} CPU(s), {placement}excess candidates remain "
                 "queued; live RAM admission is shared with model transfers and "
                 f"activation offload; RAM reservation="
-                f"{min(1024**3, isolated_memory_limit_bytes) / 1024**3:.2f} GiB/process; "
-                f"automatic address-space ceiling="
-                f"{isolated_memory_limit_bytes / 1024**3:.2f} GiB/process, "
-                f"{capture}")
+                f"{isolated_memory_reservation_bytes / 1024**3:.2f} GiB/process; "
+                f"{ceiling}, {capture}")
     else:
         n_reward_workers = _resolve_reward_workers(cfg, problem)
         if recovering:
@@ -2068,7 +2078,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     def evaluate(text, parent_ctx, **answer_options):
         if not isolated_eval:
             return problem.compute_reward(text, parent_ctx, cfg.sandbox_timeout_s, **answer_options)
-        with host_admission.reservation(min(1024**3, isolated_memory_limit_bytes)):
+        with host_admission.reservation(isolated_memory_reservation_bytes):
             cpu_id = None if paired else isolated_cpu_slots.get()
             try:
                 return problem.compute_reward(
