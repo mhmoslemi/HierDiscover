@@ -856,10 +856,14 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
     allocator_fraction = set_total_memory_ceiling(
         logical_id, float(memory_fraction))
     parameters = trainable_parameters(model)
+    h100_streaming = (getattr(backend, "_h100_expert_streaming", None)
+                      if getattr(cfg, "hardware_profile", None) == "H100" else None)
     stage_gradients_on_cpu = (
         getattr(cfg, "hardware_profile", None) == "H100"
         and getattr(model, "_ttt_gpt_oss_shared_lora", False)
         and not getattr(cfg, "_h100_stream_experts", False))
+    accumulate_on_cpu = stage_gradients_on_cpu or (
+        h100_streaming is not None and h100_streaming.host_gradient_sums)
     gradient_accumulators = [None for _ in parameters]
     total_loss = 0.0
     total_logp_delta = 0.0
@@ -873,14 +877,14 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
     budget = max(1, int(token_budget or cfg.max_seq_length))
     emergency_allocator_fraction = None
     emergency_allocator_stage = 0
+    headroom_stages = (LONG_ROLLOUT_MEMORY_FRACTIONS if h100_streaming is None
+                       else (MAX_LONG_ROLLOUT_MEMORY_FRACTION,))
 
     def expand_for_long_rollout():
         nonlocal allocator_fraction, emergency_allocator_fraction
         nonlocal emergency_allocator_stage
-        while emergency_allocator_stage < len(
-                LONG_ROLLOUT_MEMORY_FRACTIONS):
-            requested_fraction = LONG_ROLLOUT_MEMORY_FRACTIONS[
-                emergency_allocator_stage]
+        while emergency_allocator_stage < len(headroom_stages):
+            requested_fraction = headroom_stages[emergency_allocator_stage]
             emergency_allocator_stage += 1
             try:
                 expanded = set_long_rollout_memory_ceiling(
@@ -897,6 +901,21 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
             allocator_fraction = max(allocator_fraction, expanded)
             return expanded
         return None
+
+    def release_h100_memory():
+        nonlocal accumulate_on_cpu
+        if not accumulate_on_cpu and any(g is not None for g in gradient_accumulators):
+            # Batch gradients still compute on GPU. Only the previous
+            # successful batches' sum moves out of the next backward's way.
+            for index, completed in enumerate(gradient_accumulators):
+                if completed is not None:
+                    gradient_accumulators[index] = completed.cpu()
+            accumulate_on_cpu = True
+            h100_streaming.host_gradient_sums = True
+            print(f"[train-oom] cuda:{logical_id}: parked accumulated gradients "
+                  "on CPU; retrying the full rollout", flush=True)
+            return True
+        return h100_streaming.release_after_oom()
 
     examples = list(examples or ())
     if work_queue is not None and examples:
@@ -1070,6 +1089,7 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                     expand_memory=expand_for_long_rollout,
                     start_checkpointed=fused_long_singleton,
                     start_with_headroom=fused_long_singleton,
+                    release_cuda_memory=(release_h100_memory if h100_streaming is not None else None),
                     activation_offload_semaphore=(
                         activation_offload_semaphore)))
             peak_allocated = int(torch.cuda.max_memory_allocated())
@@ -1089,6 +1109,8 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                                     if stage_gradients_on_cpu else parameter.grad)
                         if gradient is None:
                             continue
+                        if accumulate_on_cpu and gradient.is_cuda:
+                            gradient = gradient.detach().cpu()
                         accumulator = gradient_accumulators[parameter_index]
                         if accumulator is None:
                             gradient_accumulators[
@@ -1152,7 +1174,7 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
     with torch.cuda.device(logical_id), torch.no_grad():
         for index, (parameter, accumulator) in enumerate(zip(
                 parameters, gradient_accumulators)):
-            if stage_gradients_on_cpu and accumulator is not None:
+            if accumulate_on_cpu and accumulator is not None:
                 accumulator = accumulator.to(parameter.device)
                 gradient_accumulators[index] = None
             parameter.grad = accumulator

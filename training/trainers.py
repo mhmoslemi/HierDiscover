@@ -496,7 +496,8 @@ def _run_oom_resilient_backward(
         headroom_preallocated=False,
         start_activation_offload=False,
         activation_offload_semaphore=None, defer_exact_oom=False,
-        allow_activation_offload=True, split_failed_batches=True):
+        allow_activation_offload=True, split_failed_batches=True,
+        release_cuda_memory=None):
     """Retry with checkpointing, smaller batches, and memory fallbacks.
 
     Each attempt starts the local replica's gradients from zero, so an OOM
@@ -509,8 +510,8 @@ def _run_oom_resilient_backward(
     and reserved-headroom threshold are retained on the persistent model, so
     comparable later batches start directly in the proven execution mode.
     Once batches reach one example, fast training uses reserved card headroom
-    before the much slower saved-tensor CPU offload. A truly untrainable
-    outlier is quarantined only after every exact fallback has failed.  The
+    before trying the caller's memory release and saved-tensor CPU offload.
+    An outlier is quarantined only after every exact fallback has failed. The
     strict SPO-RS replica path may instead return that singleton in the third
     result so its gradient can be computed by the exact multi-GPU overflow
     lane without discarding gradients already completed on other replicas.
@@ -765,6 +766,11 @@ def _run_oom_resilient_backward(
                         flush=True,
                     )
                     continue
+            if cuda_oom and release_cuda_memory is not None and release_cuda_memory():
+                for cuda_device in cuda_devices:
+                    with torch.cuda.device(cuda_device):
+                        torch.cuda.empty_cache()
+                continue
             if (cuda_oom and allow_activation_offload
                     and not activation_offload
                     and offload_gate_can_admit(active_work)
@@ -806,6 +812,12 @@ def _run_oom_resilient_backward(
                 model.zero_grad(set_to_none=True)
                 if kernel_unavailable:
                     failure = ("no compatible exact linear-memory attention kernel")
+                elif release_cuda_memory is not None:
+                    fallback = ("CPU activation offload also failed" if activation_offload
+                                else "CPU activation offload was unavailable")
+                    failure = (
+                        "insufficient memory after streaming all eligible frozen "
+                        f"experts and retrying with reserved headroom; {fallback}")
                 elif allow_activation_offload:
                     failure = (
                         "insufficient memory after checkpointing, reserved "

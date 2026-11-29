@@ -12,6 +12,8 @@ _PROJECTIONS = ("gate_up_proj", "down_proj")
 # Budget for the decoded and transposed expert matrices, a staged packed layer,
 # two adapter gradient sets, and activations for a checkpointed long rollout.
 _TRAINING_WORKSPACE_BYTES = 24 * GIB
+# A packed expert tile can also need decoded weights and their transpose.
+_OOM_RELEASE_BYTES = 8 * GIB
 
 
 def _move_packed(weight, device, *, pin=False):
@@ -64,29 +66,48 @@ class H100ExpertStreaming:
         total = torch.cuda.get_device_properties(device).total_memory
         resident_limit = int(total * memory_fraction) - _TRAINING_WORKSPACE_BYTES
         resident_bytes = torch.cuda.memory_allocated(device)
-        host_modules = set()
-        host_weights = set()
+        self.host_modules = set()
+        self.host_weights = set()
+        self._resident_experts = [
+            (name, module, forward.__func__)
+            for (name, module), forward in zip(self.experts, forwards, strict=True)
+        ]
+        self.host_gradient_sums = False
+        model._ttt_h100_host_weight_names = self.host_weights
+        streamed_bytes = self._stream_weights(resident_bytes - resident_limit)
+        print(f"[memory] {device}: {len(self.host_modules)} expert layers stream "
+              f"{streamed_bytes / GIB:.1f} GiB of packed weights, "
+              f"{(resident_bytes - streamed_bytes) / GIB:.1f} GiB stays resident before training",
+              flush=True)
+
+    def _stream_weights(self, minimum_bytes):
         streamed_bytes = 0
-        for name, module in reversed(self.experts):
-            if resident_bytes <= resident_limit:
-                break
+        while self._resident_experts and streamed_bytes < minimum_bytes:
+            name, module, forward = self._resident_experts[-1]
+            parked = {}
+            layer_bytes = 0
             for projection in _PROJECTIONS:
                 weight = module._parameters[projection]
                 scales = weight.mxfp4_scales
-                size = weight.numel() * weight.element_size() + scales.numel() * scales.element_size()
-                module._parameters[projection] = _move_packed(
-                    weight, torch.device("cpu"), pin=True)
-                host_weights.add(f"{name}.{projection}")
-                streamed_bytes += size
-                resident_bytes -= size
-            host_modules.add(module)
-            module.forward = MethodType(_streamed_forward(module.forward.__func__), module)
-        self.host_modules = host_modules
-        model._ttt_h100_host_weight_names = frozenset(host_weights)
-        print(f"[memory] {device}: {len(host_modules)} expert layers stream "
-              f"{streamed_bytes / GIB:.1f} GiB of packed weights, "
-              f"{resident_bytes / GIB:.1f} GiB stays resident before training",
-              flush=True)
+                layer_bytes += weight.numel() * weight.element_size()
+                layer_bytes += scales.numel() * scales.element_size()
+                parked[projection] = _move_packed(weight, torch.device("cpu"), pin=True)
+            streamed_forward = MethodType(_streamed_forward(forward), module)
+            module._parameters.update(parked)
+            module.forward = streamed_forward
+            self.host_modules.add(module)
+            self.host_weights.update(f"{name}.{projection}" for projection in _PROJECTIONS)
+            self._resident_experts.pop()
+            streamed_bytes += layer_bytes
+        return streamed_bytes
+
+    def release_after_oom(self):
+        streamed_bytes = self._stream_weights(_OOM_RELEASE_BYTES)
+        if not streamed_bytes:
+            return False
+        print(f"[train-oom] {self.device}: released {streamed_bytes / GIB:.1f} GiB "
+              "by streaming more frozen experts; retrying the full rollout", flush=True)
+        return True
 
     def move_model(self, device):
         """Move the replica while retaining the streamed projections in RAM."""
