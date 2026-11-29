@@ -143,7 +143,16 @@ def _with_shared_projections(forward):
 
 
 def _chunked_expert_forward(forward, chunk_tokens):
-    from torch.utils.checkpoint import checkpoint
+    from torch.utils import checkpoint as checkpointing
+
+    # Unsloth replaces the public checkpoint function and forces its
+    # reentrant CPU offload. Nested expert chunks must not reuse the
+    # staging buffers of the decoder layer currently being recomputed.
+    checkpoint = getattr(checkpointing, "_unsloth_pristine_checkpoint", None)
+    if checkpoint is None:
+        checkpoint = getattr(checkpointing, "_old_checkpoint", checkpointing.checkpoint)
+    if checkpoint.__module__ == "unsloth_zoo.gradient_checkpointing":
+        raise RuntimeError("H100 expert chunking requires the original PyTorch checkpoint")
 
     def routed_forward(experts, hidden_states, router_indices=None, routing_weights=None):
         hidden_size = hidden_states.shape[-1]
@@ -183,8 +192,8 @@ def install_shared_expert_lora(model, rank, alpha, dropout, *, expert_chunk_toke
 
     if expert_chunk_tokens is not None:
         routed_forward = _chunked_expert_forward(forward, expert_chunk_tokens)
-        print(f"[memory] GPT-OSS packed experts: {expert_chunk_tokens:,} tokens per chunk",
-              flush=True)
+        print(f"[memory] GPT-OSS packed experts: {expert_chunk_tokens:,} tokens per chunk "
+              "with native PyTorch checkpointing", flush=True)
 
     config = model.config
     expert_modules = [module for name, module in model.named_modules() if name.endswith(".experts")]
