@@ -67,14 +67,22 @@ def trainable_parameter_signature(model):
 
 
 def validate_model_device(model, logical_id):
-    """A fast replica must be wholly resident on its one assigned GPU."""
+    """Check replica placement, including explicitly streamed frozen weights."""
     import torch
 
     expected = torch.device(f"cuda:{int(logical_id)}")
-    wrong = {
-        str(parameter.device) for parameter in model.parameters()
-        if parameter.device != expected
-    }
+    host_weights = getattr(model, "_ttt_h100_host_weight_names", None)
+    if host_weights is not None:
+        for name, parameter in model.named_parameters():
+            if name in host_weights and not parameter.requires_grad and parameter.device.type == "cpu":
+                continue
+            if name in host_weights or parameter.device != expected:
+                raise RuntimeError(
+                    f"invalid parameter placement for H100 trainer rank {logical_id}: "
+                    f"{name} on {parameter.device}")
+        return
+    wrong = {str(parameter.device) for parameter in model.parameters()
+             if parameter.device != expected}
     if wrong:
         raise RuntimeError(
             f"fast trainer rank {logical_id} expected every parameter on "
@@ -850,11 +858,8 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
     parameters = trainable_parameters(model)
     stage_gradients_on_cpu = (
         getattr(cfg, "hardware_profile", None) == "H100"
-        and getattr(model, "_ttt_gpt_oss_shared_lora", False))
-    expert_device = (getattr(model, "_ttt_h100_expert_device", None)
-                     if stage_gradients_on_cpu else None)
-    if expert_device is not None:
-        set_total_memory_ceiling(expert_device, float(memory_fraction))
+        and getattr(model, "_ttt_gpt_oss_shared_lora", False)
+        and not getattr(cfg, "_h100_stream_experts", False))
     gradient_accumulators = [None for _ in parameters]
     total_loss = 0.0
     total_logp_delta = 0.0
@@ -880,8 +885,6 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
             try:
                 expanded = set_long_rollout_memory_ceiling(
                     logical_id, requested_fraction)
-                if expert_device is not None:
-                    set_long_rollout_memory_ceiling(expert_device, requested_fraction)
             except RuntimeError as error:
                 print(f"[train-oom] cuda:{logical_id}: "
                       f"{100.0 * requested_fraction:.0f}% reserved GPU "
@@ -1007,11 +1010,6 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
             local_batch = _move_examples(cpu_batch, logical_id)
             if training._initialize_behavior_logprobs(local_batch):
                 raise ValueError("TTT training requires frozen rollout-policy logprobs")
-            if expert_device is not None:
-                expert_reserved = torch.cuda.memory_reserved(expert_device)
-                expert_free, expert_total = torch.cuda.mem_get_info(expert_device)
-                expert_external = max(0, expert_total - expert_free - expert_reserved)
-                torch.cuda.reset_peak_memory_stats(expert_device)
 
             def attempt(active_batches):
                 attempt_losses = []
@@ -1079,9 +1077,6 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
             used_at_peak = min(
                 int(total_bytes), external_bytes + peak_reserved)
             observed_fraction = used_at_peak / max(1, int(total_bytes))
-            if expert_device is not None:
-                expert_peak = torch.cuda.max_memory_reserved(expert_device)
-                observed_fraction = max(observed_fraction, (expert_external + expert_peak) / expert_total)
             peak_memory_fraction = max(
                 peak_memory_fraction, observed_fraction)
 

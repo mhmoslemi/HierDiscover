@@ -1240,8 +1240,6 @@ def _finalize_exact_spo_rs_overflow(
 class ProcessDistributedTrainer:
     """Fast LoRA trainer with one persistent Python process per GPU."""
 
-    policy_model_sharded = False
-
     def __init__(self, cfg, exp_dir, dependency_log_path=None):
         import multiprocessing as mp
         import queue
@@ -2129,8 +2127,7 @@ class ProcessDistributedTrainer:
             grad_norm = None
             update_error = None
             if apply_update:
-                if not self.policy_model_sharded:
-                    reduce_trainable_gradients(self.model, destination_rank=0)
+                reduce_trainable_gradients(self.model, destination_rank=0)
                 try:
                     grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
                         [parameter for parameter in self.model.parameters() if parameter.requires_grad],
@@ -2141,8 +2138,7 @@ class ProcessDistributedTrainer:
                     update_error = error
                 finally:
                     self.model.zero_grad(set_to_none=True)
-                    if not self.policy_model_sharded:
-                        broadcast_trainable_parameters(self.model, source_rank=0)
+                    broadcast_trainable_parameters(self.model, source_rank=0)
             else:
                 self.model.zero_grad(set_to_none=True)
                 self.optimizer.zero_grad(set_to_none=True)
@@ -2194,7 +2190,7 @@ class ProcessDistributedTrainer:
               "(forward/backward overlapped CPU evaluation)", flush=True)
         return {
             "training_seconds": elapsed,
-            "training_parallel_gpus": len(self._physical_ids),
+            "training_parallel_gpus": self._world_size,
             "training_grad_norm": grad_norm,
             "training_overlapped_evaluation": True,
             "fast_trained_examples_per_gpu": trained_per_gpu,
@@ -2536,8 +2532,7 @@ class ProcessDistributedTrainer:
 
         for command_queue in self._command_queues.values():
             command_queue.put({"kind": "finish_update"})
-        if not self.policy_model_sharded:
-            reduce_trainable_gradients(self.model, destination_rank=0)
+        reduce_trainable_gradients(self.model, destination_rank=0)
 
         update_error = None
         grad_norm = None
@@ -2551,8 +2546,7 @@ class ProcessDistributedTrainer:
             update_error = error
         finally:
             self.model.zero_grad(set_to_none=True)
-            if not self.policy_model_sharded:
-                broadcast_trainable_parameters(self.model, source_rank=0)
+            broadcast_trainable_parameters(self.model, source_rank=0)
             self._collect_event("updated", range(1, self._world_size))
             self._workers_idle = True
         if update_error is not None:
@@ -2589,7 +2583,7 @@ class ProcessDistributedTrainer:
         return {
             "reference_kl_mean": reference_mean,
             "training_seconds": elapsed,
-            "training_parallel_gpus": len(self._physical_ids),
+            "training_parallel_gpus": self._world_size,
             "training_grad_norm": grad_norm,
             "fast_trained_examples_per_gpu": trained_per_gpu,
             "fast_backward_batches_per_gpu": batches_per_gpu,

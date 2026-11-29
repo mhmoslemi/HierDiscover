@@ -852,6 +852,9 @@ class UnslothBackend(_ModelPlacementBackend):
 
         device_map = _training_device_map(self.cfg)
         hardware_profile = getattr(self.cfg, "hardware_profile", "RTX6000")
+        stream_h100_experts = (
+            hardware_profile == "H100" and shared_lora
+            and getattr(self.cfg, "_h100_stream_experts", False))
         max_memory = _training_max_memory(self.cfg)
         load_options = {"max_memory": max_memory} if max_memory else {}
         load_name = training_name
@@ -918,7 +921,8 @@ class UnslothBackend(_ModelPlacementBackend):
         if shared_lora:
             install_shared_expert_lora(
                 model, _lora_rank(self.cfg), self.cfg.lora_alpha, self.cfg.lora_dropout,
-                expert_chunk_tokens=2048 if hardware_profile == "H100" else None)
+                expert_chunk_tokens=(4096 if stream_h100_experts else 2048)
+                if hardware_profile == "H100" else None)
         set_gradient_checkpointing(model, False)
         if str(getattr(self.cfg, "coder_model_profile", "")) == "gpt-oss-120b":
             from models.gpt_oss_training import install_attention_layout_guards
@@ -927,6 +931,17 @@ class UnslothBackend(_ModelPlacementBackend):
                   "stable Q/K/V and rotary cos/sin layouts; fused kernels "
                   "retained", flush=True)
         _configure_exact_long_training(model, self.cfg)
+        if stream_h100_experts:
+            from models.h100_expert_streaming import H100ExpertStreaming
+
+            # Only one streamed layer may stay live through its backward pass.
+            if not set_gradient_checkpointing(model, True):
+                raise RuntimeError("H100 expert streaming requires layer checkpointing")
+            set_gradient_checkpointing(model, False)
+            model._ttt_gradient_checkpointing_min_work = 1
+            self._h100_expert_streaming = H100ExpertStreaming(
+                model, torch.device("cuda", self.cfg.training_replica_device),
+                float(self.cfg.training_memory_fraction))
         tokenizer = _ensure_pad_token(tokenizer)
 
         if hasattr(model, "generation_config") and model.generation_config is not None:
@@ -941,6 +956,21 @@ class UnslothBackend(_ModelPlacementBackend):
         self._FastLanguageModel.for_inference(self.model)
 
     def offload_for_generation(self, *, disk_directory=None, host_admission=None, deadline=None):
+        streaming = getattr(self, "_h100_expert_streaming", None)
+        if streaming is not None:
+            if self._trainer_is_offloaded:
+                return
+            if disk_directory:
+                raise ValueError("H100 packed expert streaming uses host parking")
+            from models.gpt_oss_training import release_checkpoint_workspaces
+            from runtime.host_memory import retry_host_allocation
+
+            release_checkpoint_workspaces()
+            self._trainer_is_offloaded = True
+            retry_host_allocation(
+                lambda: streaming.move_model(torch.device("cpu")),
+                hardware_profile="H100", stage="trainer CPU offload")
+            return
         if (not getattr(self, "_trainer_is_offloaded", False)
                 and str(getattr(self.cfg, "coder_model_profile", ""))
                 == "gpt-oss-120b"):
@@ -953,6 +983,14 @@ class UnslothBackend(_ModelPlacementBackend):
             super().offload_for_generation(disk_directory=disk_directory)
         else:
             super().offload_for_generation()
+
+    def restore_after_generation(self):
+        streaming = getattr(self, "_h100_expert_streaming", None)
+        if streaming is None:
+            return super().restore_after_generation()
+        if self._trainer_is_offloaded:
+            streaming.move_model(streaming.device)
+            self._trainer_is_offloaded = False
 
     def set_training_mode(self):
         self._FastLanguageModel.for_training(self.model)
