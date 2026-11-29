@@ -1,10 +1,12 @@
 """Reserve activation memory on each H100 replica by streaming frozen experts."""
 
 from copy import copy
+import gc
 from types import MethodType
 
 import torch
 
+from diagnostics.console import setting_log_only
 from runtime.host_memory import GIB
 
 
@@ -127,3 +129,23 @@ class H100ExpertStreaming:
             torch.__future__.set_swap_module_params_on_conversion(swap_parameters)
             for module, name, weight in detached:
                 module._parameters[name] = weight
+
+    def park_for_generation(self):
+        self.move_model(torch.device("cpu"))
+        with torch.cuda.device(self.device):
+            gc.collect()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            retained = torch.cuda.memory_reserved()
+            if retained > GIB:
+                # Compiled training graphs can retain CUDA storage beyond the
+                # lifetime of the registered model parameters.
+                torch.compiler.reset()
+                gc.collect()
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                remaining = torch.cuda.memory_reserved()
+                setting_log_only(
+                    f"[memory] {self.device}: cleared idle training graphs at handoff; "
+                    f"CUDA allocator residency {retained / GIB:.1f} -> {remaining / GIB:.1f} GiB",
+                    flush=True)

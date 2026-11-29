@@ -3665,6 +3665,27 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
 # ======================================================================
 # Main
 # ======================================================================
+class _H100GenerationHandoffMemoryError(RuntimeError):
+    pass
+
+
+def _require_h100_generation_memory(cfg, gpu_ids):
+    from generation.gen_workers import VLLM_STARTUP_FREE_MARGIN_GIB
+    from runtime.gpu_runtime import _minimum_vllm_gib_per_gpu, query_gpu_memory
+
+    parallel_size = int(cfg.vllm_tensor_parallel_size) * int(cfg.vllm_pipeline_parallel_size)
+    reserve = max(VLLM_STARTUP_FREE_MARGIN_GIB, float(cfg.vllm_runtime_reserve_gib))
+    required = _minimum_vllm_gib_per_gpu(vars(cfg), cfg.coder_model_name, parallel_size) + reserve
+    inventory = query_gpu_memory()
+    deficits = [f"GPU {gpu}: {inventory[gpu].free_gib:.1f} GiB free"
+                for gpu in gpu_ids
+                if gpu in inventory and inventory[gpu].free_gib + 0.25 < required]
+    if deficits:
+        raise _H100GenerationHandoffMemoryError(
+            f"H100 handoff needs {required:.1f} GiB per GPU for vLLM weights, "
+            "KV cache, and runtime workspace. " + ", ".join(deficits))
+
+
 def main():
     with ExitStack() as trainer_startup:
         return _main(trainer_startup)
@@ -4445,6 +4466,8 @@ def _main(trainer_startup):
                         "the training model could not be offloaded for the "
                         "shared vLLM rollout phase; use generation_backend=hf "
                         "for live-model generation on this runtime") from exc
+                if cfg._h100_stream_experts:
+                    _require_h100_generation_memory(cfg, gpu_ids)
 
             def _restore_trainer_after_generation():
                 nonlocal trainer_offloaded
@@ -4535,6 +4558,7 @@ def _main(trainer_startup):
     if cumulative_training_seconds:
         print(f'[resume] prior cumulative training time: {cumulative_training_seconds:.1f}s')
     restart_for_exact_recovery = False
+    generation_restart_reason = None
     evaluation_handoff = None
     active_step = None
     nibi_ttt_rollouts = (
@@ -4713,6 +4737,13 @@ def _main(trainer_startup):
     except trimul_evaluation.EvaluationHandoff as handoff:
         evaluation_handoff = handoff.path
         setting_log_only(f"[step {active_step}] saved TriMul candidates; shutting down all model processes", flush=True)
+    except _H100GenerationHandoffMemoryError as error:
+        # The first step in a fresh process has already received a clean CUDA
+        # context. Retry only after this process has published a newer checkpoint.
+        if active_step is None or active_step <= start_step:
+            raise
+        generation_restart_reason = (
+            f"{error} Releasing trainer CUDA contexts and resuming at step {active_step}")
     except ExactLongContextTrainingOOM as error:
         if active_step is None or not replayable_update:
             raise
@@ -4742,19 +4773,27 @@ def _main(trainer_startup):
         # Plotting uses no GPUs and never delays generation of the next step.
         # Finish queued figures on normal completion; cancel pending work when
         # the training loop exits with an exception or interruption.
-        step_plotter.close(wait=sys.exc_info()[0] is None)
+        step_plotter.close(wait=sys.exc_info()[0] is None and generation_restart_reason is None)
         if gen_pool is not None:
             setting_log_only("[shutdown] stopping generation pool ...")
             gen_pool.shutdown()
         if parallel_trainer is not None:
             print("[shutdown] stopping process-distributed trainer ...")
-            parallel_trainer.shutdown(for_restart=restart_for_exact_recovery)
+            parallel_trainer.shutdown(
+                for_restart=restart_for_exact_recovery or generation_restart_reason is not None)
 
     if evaluation_handoff is not None:
         from runtime.run_supervisor import request_evaluation
         request_evaluation(evaluation_handoff)
         return
     if restart_for_exact_recovery:
+        _restart_for_exact_resume(exp_dir)
+    if generation_restart_reason is not None:
+        print(f"[gpu] {generation_restart_reason}", flush=True)
+        if os.environ.get("TTT_SUPERVISOR_RESTART_FILE"):
+            from runtime.run_supervisor import request_restart
+            request_restart(generation_restart_reason)
+            return
         _restart_for_exact_resume(exp_dir)
 
     # ---- summary ----

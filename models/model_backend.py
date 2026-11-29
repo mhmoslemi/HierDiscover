@@ -968,7 +968,7 @@ class UnslothBackend(_ModelPlacementBackend):
             release_checkpoint_workspaces()
             self._trainer_is_offloaded = True
             retry_host_allocation(
-                lambda: streaming.move_model(torch.device("cpu")),
+                streaming.park_for_generation,
                 hardware_profile="H100", stage="trainer CPU offload")
             return
         if (not getattr(self, "_trainer_is_offloaded", False)
