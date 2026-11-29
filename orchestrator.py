@@ -3774,6 +3774,13 @@ def _main(trainer_startup):
     run_seed = cfg.seed if cfg.deterministic else None
     print(f"[init] deterministic = {cfg.deterministic}" + (f" (seed {cfg.seed})" if cfg.deterministic else ""))
 
+    h100_expert_sharding = (
+        cfg.hardware_profile == "H100" and not cfg.no_train
+        and cfg.num_training_gpus == 2 and cfg.backend == "unsloth"
+        and cfg.generation_backend == "vllm"
+        and getattr(cfg, "gpt_oss_shared_lora", False)
+        and cfg.coder_model_profile == "gpt-oss-120b"
+        and cfg.advantage_mode in ("entropic", HINGE_MODE))
     if not cfg.no_train:
         cfg.training_replica_device = 0
 
@@ -3808,8 +3815,11 @@ def _main(trainer_startup):
     print(f"Generation backend: {cfg.generation_backend}")
     print(f"Hardware profile:   {cfg.hardware_profile}")
     print(f"Training GPUs:      physical {cfg.training_gpu_ids}")
-    print("Training layout:    " + ("disabled (--no-train)" if cfg.no_train else "process-distributed LoRA"))
-    if not cfg.no_train:
+    if h100_expert_sharding:
+        print("Training layout:    one GPT-OSS model with experts split across two H100s")
+    else:
+        print("Training layout:    " + ("disabled (--no-train)" if cfg.no_train else "process-distributed LoRA"))
+    if not cfg.no_train and not h100_expert_sharding:
         print("Training scheduler: adaptive process-per-GPU")
     print(f"Generation GPUs:    {cfg.gpu_ids or 'in-process'}")
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
@@ -3912,7 +3922,11 @@ def _main(trainer_startup):
     cfg._startup_step = restart_step
     parallel_trainer = None
     if not cfg.no_train:
-        parallel_trainer = ProcessDistributedTrainer(
+        trainer_class = ProcessDistributedTrainer
+        if h100_expert_sharding:
+            from training.h100_sharded import H100ExpertShardedTrainer
+            trainer_class = H100ExpertShardedTrainer
+        parallel_trainer = trainer_class(
             cfg, exp_dir, dependency_log_path=dependency_log_path)
         trainer_startup.enter_context(parallel_trainer.loading_replicas())
     # Load backend FIRST so Unsloth can patch transformers if used.
