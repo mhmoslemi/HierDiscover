@@ -918,7 +918,7 @@ class UnslothBackend(_ModelPlacementBackend):
         if shared_lora:
             install_shared_expert_lora(
                 model, _lora_rank(self.cfg), self.cfg.lora_alpha, self.cfg.lora_dropout,
-                expert_chunk_tokens=4096 if hardware_profile == "H100" else None)
+                expert_chunk_tokens=2048 if hardware_profile == "H100" else None)
         set_gradient_checkpointing(model, False)
         if str(getattr(self.cfg, "coder_model_profile", "")) == "gpt-oss-120b":
             from models.gpt_oss_training import install_attention_layout_guards

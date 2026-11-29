@@ -6,6 +6,7 @@ cards does not contend for one Python interpreter. Only LoRA gradients and
 parameters are communicated, using bounded FP32 NCCL buffers.
 """
 
+from functools import partial
 from types import SimpleNamespace
 import math
 import traceback
@@ -804,6 +805,30 @@ def local_spo_rs_update(backend, model, tokenizer, examples, cfg, logical_id,
     }
 
 
+def _backward_with_cpu_gradients(parameters, attempt, batches):
+    """Stage leaf gradients immediately, committing only a successful attempt."""
+    gradients = [None] * len(parameters)
+    hooks = []
+
+    def stage_gradient(parameter, *, index):
+        gradient = parameter.grad.detach().to(device="cpu", copy=True)
+        parameter.grad = None
+        accumulator = gradients[index]
+        if accumulator is None:
+            gradients[index] = gradient
+        else:
+            accumulator.add_(gradient)
+
+    try:
+        for index, parameter in enumerate(parameters):
+            hooks.append(parameter.register_post_accumulate_grad_hook(
+                partial(stage_gradient, index=index)))
+        return attempt(batches), gradients
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
 def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                         token_budget, *,
                         memory_fraction=0.80, work_queue=None,
@@ -823,6 +848,9 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
     allocator_fraction = set_total_memory_ceiling(
         logical_id, float(memory_fraction))
     parameters = trainable_parameters(model)
+    stage_gradients_on_cpu = (
+        getattr(cfg, "hardware_profile", None) == "H100"
+        and getattr(model, "_ttt_gpt_oss_shared_lora", False))
     gradient_accumulators = [None for _ in parameters]
     total_loss = 0.0
     total_logp_delta = 0.0
@@ -1023,9 +1051,12 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                     attempt_ratio_count,
                 )
 
+            backward_attempt = (
+                partial(_backward_with_cpu_gradients, parameters, attempt)
+                if stage_gradients_on_cpu else attempt)
             result, effective_batches, quarantined = (
                 training._run_oom_resilient_backward(
-                    model, [local_batch], attempt,
+                    model, [local_batch], backward_attempt,
                     device_label=f"cuda:{logical_id}",
                     expand_memory=expand_for_long_rollout,
                     start_checkpointed=fused_long_singleton,
@@ -1041,9 +1072,12 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                 peak_memory_fraction, observed_fraction)
 
             if result is not None:
+                if stage_gradients_on_cpu:
+                    result, attempt_gradients = result
                 with torch.no_grad():
                     for parameter_index, parameter in enumerate(parameters):
-                        gradient = parameter.grad
+                        gradient = (attempt_gradients[parameter_index]
+                                    if stage_gradients_on_cpu else parameter.grad)
                         if gradient is None:
                             continue
                         accumulator = gradient_accumulators[parameter_index]
@@ -1053,6 +1087,8 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                         else:
                             accumulator.add_(gradient)
                         parameter.grad = None
+                if stage_gradients_on_cpu:
+                    del attempt_gradients
                 total_loss += result[0]
                 total_logp_delta += result[1]
                 ratio_sum += result[2]
@@ -1105,8 +1141,11 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
         del local_batch, effective_batches, quarantined
 
     with torch.cuda.device(logical_id), torch.no_grad():
-        for parameter, accumulator in zip(
-                parameters, gradient_accumulators):
+        for index, (parameter, accumulator) in enumerate(zip(
+                parameters, gradient_accumulators)):
+            if stage_gradients_on_cpu and accumulator is not None:
+                accumulator = accumulator.to(parameter.device)
+                gradient_accumulators[index] = None
             parameter.grad = accumulator
         torch.cuda.synchronize(logical_id)
     reclaim_unused_host_memory(
