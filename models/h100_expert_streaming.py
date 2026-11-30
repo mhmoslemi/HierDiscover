@@ -1,13 +1,17 @@
 """Reserve activation memory on each H100 replica by streaming frozen experts."""
 
+from contextlib import contextmanager, nullcontext
 from copy import copy
+from functools import partial, wraps
 import gc
+from threading import Lock
 from types import MethodType
+from weakref import finalize
 
 import torch
 
 from diagnostics.console import setting_log_only
-from runtime.host_memory import GIB
+from runtime.host_memory import GIB, HostMemoryUnavailable
 
 
 _PROJECTIONS = ("gate_up_proj", "down_proj")
@@ -16,6 +20,64 @@ _PROJECTIONS = ("gate_up_proj", "down_proj")
 _TRAINING_WORKSPACE_BYTES = 24 * GIB
 # A packed expert tile can also need decoded weights and their transpose.
 _OOM_RELEASE_BYTES = 8 * GIB
+H100_ACTIVATION_OFFLOAD_BYTES = 64 * GIB
+H100_FULL_CONTEXT_MIN_TOKENS = 65_536
+
+
+class _SavedActivations:
+    """Bound live CPU copies across checkpoint forward and replay."""
+
+    def __init__(self):
+        self.active = False
+        self._live_bytes = 0
+        self._lock = Lock()
+
+    def _release(self, size):
+        with self._lock:
+            self._live_bytes -= size
+
+    def _pack(self, tensor, *, required=False):
+        # Keep parameters and non-contiguous views on-device. Moving a view
+        # can change the strides expected by the compiled backward.
+        size = tensor.numel() * tensor.element_size()
+        if (not tensor.is_cuda or (not required and size < 2**20) or not tensor.is_contiguous()
+                or isinstance(tensor, torch.nn.Parameter)):
+            return tensor.detach()
+        with self._lock:
+            if self._live_bytes + size > H100_ACTIVATION_OFFLOAD_BYTES:
+                if required:
+                    raise HostMemoryUnavailable("H100 decoder checkpoints exceeded their 64 GiB host reservation")
+                return tensor.detach()
+            self._live_bytes += size
+        try:
+            host = tensor.detach().to("cpu", copy=True)
+        except BaseException:
+            self._release(size)
+            raise
+        finalize(host, self._release, size)
+        return tensor.device, host
+
+    @staticmethod
+    def _unpack(packed):
+        if torch.is_tensor(packed):
+            return packed
+        device, host = packed
+        return host.to(device)
+
+    def hooks(self, *, required=False):
+        if self.active:
+            return torch.autograd.graph.saved_tensors_hooks(
+                partial(self._pack, required=required), self._unpack)
+        return nullcontext()
+
+    @contextmanager
+    def offload(self):
+        self.active = True
+        try:
+            with self.hooks():
+                yield
+        finally:
+            self.active = False
 
 
 def _move_packed(weight, device, *, pin=False):
@@ -50,6 +112,25 @@ def _streamed_forward(forward):
     return run
 
 
+def _cpu_checkpointed_layer(forward, checkpoint, activations):
+    @torch.compiler.disable(recursive=False)
+    @wraps(forward)
+    def run(hidden_states, *args, **kwargs):
+        if not torch.is_grad_enabled():
+            return forward(hidden_states, *args, **kwargs)
+
+        def replay(states):
+            # Autograd runs the replay on a worker thread with its own hooks.
+            with activations.hooks():
+                return forward(states, *args, **kwargs)
+
+        with activations.hooks(required=True):
+            return checkpoint(replay, hidden_states.contiguous().requires_grad_(),
+                              use_reentrant=True)
+
+    return run
+
+
 class H100ExpertStreaming:
     """Keep trainable tensors resident and stage only frozen MXFP4 projections."""
 
@@ -60,10 +141,12 @@ class H100ExpertStreaming:
         self.device = device
         self.experts = [(name, module) for name, module in model.named_modules()
                         if name.endswith(".experts")]
+        self.saved_activations = _SavedActivations()
         forwards = [module.forward for _, module in self.experts]
         remove_hook_from_submodules(model)
         for (_, module), forward in zip(self.experts, forwards, strict=True):
             module.forward = forward
+            module._ttt_h100_saved_activations = self.saved_activations
 
         total = torch.cuda.get_device_properties(device).total_memory
         resident_limit = int(total * memory_fraction) - _TRAINING_WORKSPACE_BYTES
@@ -110,6 +193,53 @@ class H100ExpertStreaming:
         print(f"[train-oom] {self.device}: released {streamed_bytes / GIB:.1f} GiB "
               "by streaming more frozen experts; retrying the full rollout", flush=True)
         return True
+
+    def prepare_full_context(self):
+        """Make room for full-length attention before the first backward."""
+        if not self._resident_experts:
+            return
+        before = torch.cuda.memory_allocated(self.device)
+        streamed_bytes = self._stream_weights(float("inf"))
+        after = torch.cuda.memory_allocated(self.device)
+        if before - after + GIB < streamed_bytes:
+            # Cached training graphs can hold the old CUDA weights after
+            # the module reference has moved to CPU.
+            torch.compiler.reset()
+            gc.collect()
+            torch.cuda.synchronize(self.device)
+            after = torch.cuda.memory_allocated(self.device)
+        torch.cuda.empty_cache()
+        setting_log_only(
+            f"[memory] {self.device}: full-context training parked {streamed_bytes / GIB:.1f} GiB "
+            f"of frozen experts; CUDA allocations {before / GIB:.1f} -> {after / GIB:.1f} GiB",
+            flush=True)
+
+    @contextmanager
+    def full_context_checkpoints(self):
+        from models.gpt_oss_lora import native_torch_checkpoint
+        from models.model_backend import set_gradient_checkpointing
+        from training.trainers import _causal_lm_decoder_and_head
+
+        if not self.saved_activations.active:
+            raise HostMemoryUnavailable("H100 full-context training needs its 64 GiB host reservation")
+        components = _causal_lm_decoder_and_head(self.model)
+        layers = getattr(components[0], "layers", ()) if components is not None else ()
+        if len(layers) != self.model.config.num_hidden_layers:
+            raise RuntimeError("H100 full-context training could not locate the GPT-OSS decoder layers")
+
+        checkpoint = native_torch_checkpoint()
+        set_gradient_checkpointing(self.model, False)
+        forwards = [(layer, layer.forward) for layer in layers]
+        try:
+            for layer, forward in forwards:
+                layer.forward = _cpu_checkpointed_layer(forward, checkpoint, self.saved_activations)
+            self.model._ttt_h100_head_checkpoint = checkpoint
+            yield
+        finally:
+            if hasattr(self.model, "_ttt_h100_head_checkpoint"):
+                del self.model._ttt_h100_head_checkpoint
+            for layer, forward in forwards:
+                layer.forward = forward
 
     def move_model(self, device):
         """Move the replica while retaining the streamed projections in RAM."""

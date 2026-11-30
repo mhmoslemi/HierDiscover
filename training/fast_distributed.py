@@ -842,6 +842,7 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                         memory_fraction=0.80, work_queue=None,
                         activation_offload_semaphore=None):
     """Accumulate token-summed TTT gradients for entropic and Hinge updates."""
+    from contextlib import nullcontext
     import torch
     import training.trainers as training
     from training.hybrid import importance_sampling_loss
@@ -858,6 +859,8 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
     parameters = trainable_parameters(model)
     h100_streaming = (getattr(backend, "_h100_expert_streaming", None)
                       if getattr(cfg, "hardware_profile", None) == "H100" else None)
+    if h100_streaming is not None:
+        from models.h100_expert_streaming import H100_FULL_CONTEXT_MIN_TOKENS
     stage_gradients_on_cpu = (
         getattr(cfg, "hardware_profile", None) == "H100"
         and getattr(model, "_ttt_gpt_oss_shared_lora", False)
@@ -902,15 +905,17 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
             return expanded
         return None
 
-    def release_h100_memory():
+    def park_gradient_sums():
         nonlocal accumulate_on_cpu
-        if not accumulate_on_cpu and any(g is not None for g in gradient_accumulators):
-            # Batch gradients still compute on GPU. Only the previous
-            # successful batches' sum moves out of the next backward's way.
+        if not accumulate_on_cpu:
             for index, completed in enumerate(gradient_accumulators):
                 if completed is not None:
                     gradient_accumulators[index] = completed.cpu()
             accumulate_on_cpu = True
+
+    def release_h100_memory():
+        if not accumulate_on_cpu and any(g is not None for g in gradient_accumulators):
+            park_gradient_sums()
             h100_streaming.host_gradient_sums = True
             print(f"[train-oom] cuda:{logical_id}: parked accumulated gradients "
                   "on CPU; retrying the full rollout", flush=True)
@@ -1018,8 +1023,14 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
         fused_long_singleton = bool(
             len(cpu_batch) == 1
             and needs_fused_long_singleton(cpu_batch[0]))
+        full_context = (h100_streaming is not None
+                        and requested_padded_tokens >= H100_FULL_CONTEXT_MIN_TOKENS)
+        stage_this_batch_on_cpu = stage_gradients_on_cpu or full_context
 
         with torch.cuda.device(logical_id):
+            if full_context:
+                park_gradient_sums()
+                h100_streaming.prepare_full_context()
             base_allocated = int(torch.cuda.memory_allocated())
             base_reserved = int(torch.cuda.memory_reserved())
             free_bytes, total_bytes = torch.cuda.mem_get_info()
@@ -1036,7 +1047,9 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                 attempt_ratio_means = []
                 attempt_ratio_maxima = []
                 attempt_ratio_count = 0
-                with training._policy_dropout_disabled(model):
+                checkpoints = (h100_streaming.full_context_checkpoints()
+                               if full_context else nullcontext())
+                with checkpoints, training._policy_dropout_disabled(model):
                     for batch in active_batches:
                         current_logprobs = (
                             training.compute_batched_token_logprobs(
@@ -1081,15 +1094,18 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
 
             backward_attempt = (
                 partial(_backward_with_cpu_gradients, parameters, attempt)
-                if stage_gradients_on_cpu else attempt)
+                if stage_this_batch_on_cpu else attempt)
             result, effective_batches, quarantined = (
                 training._run_oom_resilient_backward(
                     model, [local_batch], backward_attempt,
                     device_label=f"cuda:{logical_id}",
                     expand_memory=expand_for_long_rollout,
-                    start_checkpointed=fused_long_singleton,
-                    start_with_headroom=fused_long_singleton,
+                    start_checkpointed=fused_long_singleton or full_context,
+                    start_with_headroom=fused_long_singleton or full_context,
+                    start_activation_offload=full_context,
                     release_cuda_memory=(release_h100_memory if h100_streaming is not None else None),
+                    activation_offload_context=(h100_streaming.saved_activations.offload
+                                                if h100_streaming is not None else None),
                     activation_offload_semaphore=(
                         activation_offload_semaphore)))
             peak_allocated = int(torch.cuda.max_memory_allocated())
@@ -1101,12 +1117,12 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                 peak_memory_fraction, observed_fraction)
 
             if result is not None:
-                if stage_gradients_on_cpu:
+                if stage_this_batch_on_cpu:
                     result, attempt_gradients = result
                 with torch.no_grad():
                     for parameter_index, parameter in enumerate(parameters):
                         gradient = (attempt_gradients[parameter_index]
-                                    if stage_gradients_on_cpu else parameter.grad)
+                                    if stage_this_batch_on_cpu else parameter.grad)
                         if gradient is None:
                             continue
                         if accumulate_on_cpu and gradient.is_cuda:
@@ -1118,7 +1134,7 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                         else:
                             accumulator.add_(gradient)
                         parameter.grad = None
-                if stage_gradients_on_cpu:
+                if stage_this_batch_on_cpu:
                     del attempt_gradients
                 total_loss += result[0]
                 total_logp_delta += result[1]

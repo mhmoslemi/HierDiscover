@@ -66,7 +66,8 @@ def _causal_lm_decoder_and_head(model):
     return decoder, head
 
 
-def _score_hidden_token_chunks(hidden_states, targets, output_head, *, chunk, with_grad):
+def _score_hidden_token_chunks(hidden_states, targets, output_head, *, chunk, with_grad,
+                               native_checkpoint=None):
     """Project hidden states in checkpointed vocabulary-sized chunks.
 
     CausalLM.forward normally materializes logits for every token at once.
@@ -81,6 +82,8 @@ def _score_hidden_token_chunks(hidden_states, targets, output_head, *, chunk, wi
     step = int(chunk or 0)
     if step < 1:
         step = min(length, 256)
+    if native_checkpoint is not None:
+        step = min(step, 256)
 
     def project(hidden_chunk, target_chunk):
         logits = output_head(hidden_chunk).float()
@@ -97,8 +100,11 @@ def _score_hidden_token_chunks(hidden_states, targets, output_head, *, chunk, wi
     for hidden_chunk, target_chunk in zip(
             hidden_states.split(step, dim=0), targets.split(step, dim=0)):
         if with_grad and hidden_chunk.requires_grad:
-            from torch.utils.checkpoint import checkpoint
-            result = checkpoint(project, hidden_chunk, target_chunk, use_reentrant=False)
+            if native_checkpoint is None:
+                from torch.utils.checkpoint import checkpoint
+                result = checkpoint(project, hidden_chunk, target_chunk, use_reentrant=False)
+            else:
+                result = native_checkpoint(project, hidden_chunk, target_chunk, use_reentrant=True)
         else:
             result = project(hidden_chunk, target_chunk)
         chosen_parts.append(result)
@@ -124,7 +130,8 @@ def _decoder_token_logprobs(model, input_ids, attention_mask,
     for row, ((start, end), targets) in enumerate(zip(response_ranges, response_targets)):
         scored.append(_score_hidden_token_chunks(
             hidden[row, start:end, :], targets, output_head,
-            chunk=chunk, with_grad=with_grad))
+            chunk=chunk, with_grad=with_grad,
+            native_checkpoint=getattr(model, "_ttt_h100_head_checkpoint", None)))
     return scored
 
 
@@ -497,7 +504,7 @@ def _run_oom_resilient_backward(
         start_activation_offload=False,
         activation_offload_semaphore=None, defer_exact_oom=False,
         allow_activation_offload=True, split_failed_batches=True,
-        release_cuda_memory=None):
+        release_cuda_memory=None, activation_offload_context=None):
     """Retry with checkpointing, smaller batches, and memory fallbacks.
 
     Each attempt starts the local replica's gradients from zero, so an OOM
@@ -652,14 +659,16 @@ def _run_oom_resilient_backward(
             # a large offload while this process still owns the prior batch's
             # host cache, recreating the node-wide RAM spike.
             with admission:
-                offload_rss_before = (process_rss_bytes() if activation_offload else None)
-                rss_sampler = (ProcessRSSPeakSampler() if activation_offload else nullcontext())
-                offload_context = (
-                    torch.autograd.graph.save_on_cpu(pin_memory=host_cache_reclaim_supported(torch))
-                    if activation_offload
-                    and hasattr(torch.autograd.graph, "save_on_cpu")
-                    else nullcontext()
-                )
+                measure_offload = activation_offload and activation_offload_context is None
+                offload_rss_before = (process_rss_bytes() if measure_offload else None)
+                rss_sampler = (ProcessRSSPeakSampler() if measure_offload else nullcontext())
+                if not activation_offload:
+                    offload_context = nullcontext()
+                elif activation_offload_context is not None:
+                    offload_context = activation_offload_context()
+                else:
+                    offload_context = torch.autograd.graph.save_on_cpu(
+                        pin_memory=host_cache_reclaim_supported(torch))
                 try:
                     with rss_sampler as sampled_rss:
                         with offload_context:
@@ -687,7 +696,7 @@ def _run_oom_resilient_backward(
                         # owns its reservation; waiting ranks then recompute
                         # their token-weighted request before they can enter.
                         observer = getattr(activation_offload_semaphore, "observe", None)
-                        if callable(observer):
+                        if measure_offload and callable(observer):
                             footprint = int(cleanup.get("pinned_owned_before", 0) or 0)
                             rss_at_cleanup = cleanup.get("rss_before")
                             if (offload_rss_before is not None and rss_at_cleanup is not None):
@@ -1289,12 +1298,18 @@ class ProcessDistributedTrainer:
             automatic_activation_offload_budget_bytes,
         )
         hardware_profile = getattr(cfg, "hardware_profile", "RTX6000")
+        offload_options = {}
+        if hardware_profile == "H100" and getattr(cfg, "_h100_stream_experts", False):
+            from models.h100_expert_streaming import H100_ACTIVATION_OFFLOAD_BYTES
+            offload_options["full_context_bytes"] = H100_ACTIVATION_OFFLOAD_BYTES
+            offload_options["minimum_request_bytes"] = H100_ACTIVATION_OFFLOAD_BYTES
         self._activation_offload_budget_bytes = automatic_activation_offload_budget_bytes()
         self._activation_offload_semaphore = (
             TokenWeightedActivationOffloadGate(
                 self._context,
                 self._activation_offload_budget_bytes,
                 max(1, int(cfg.max_seq_length)),
+                **offload_options,
             ))
         self._activation_offload_slots = (self._activation_offload_semaphore.full_context_concurrency)
         self._activation_offload_semaphore.host_admission.hardware_profile = hardware_profile
