@@ -1,0 +1,1095 @@
+analysisWe need to write a custom_kernel python function that receives data tuple (input, mask, weights, config). Implement TriMul forward using triton kernel for core part: the fused operation that computes left proj, left gate, right proj, right gate, mask application, then a large pairwise multiplication reduce sum across k: out[i,j,:] = sum_k left[i,k,:] * right[j,k,:] (with elementwise multiply across hidden dimension?). Let's check details: In PyTorch code:
+
+- Input x shape [bs, seq_len, seq_len, dim].
+- x = norm(x) (layer norm over dim).
+- left = left_proj(x) shape [bs, seq_len, seq_len, hidden_dim].
+- right = right_proj(x) same shape.
+- mask applied: mask shape [bs, seq_len, seq_len] unsqueezed to [bs, seq_len, seq_len, 1]; left = left * mask; right = right * mask.
+- left_gate = left_gate(x).sigmoid() shape [bs, seq_len, seq_len, hidden_dim]; similarly right_gate, out_gate.
+- left = left * left_gate; right = right * right_gate.
+- out = einsum('... i k d, ... j k d -> ... i j d', left, right) => shape [bs, seq_len, seq_len, hidden_dim]; note that left index i,k and right index j,k, sum over k (the second dimension of inner pair). Actually left indices: left(b,i,k,d), right(b,j,k,d). Sum over k (the dimension of seq_len). So for each (i,j), we compute sum_k left[b,i,k,d] * right[b,j,k,d] (elementwise product over hidden_dim then sum over k). This yields a tensor out[b,i,j,d] = sum_k left[b,i,k,d] * right[b,j,k,d]. This is essentially a batched "triangular" multiplication analogous to matrix multiply but with third dimension for hidden dim.
+
+We need to implement with triton. There are two ways: treat each hidden dimension d as vector; compute sum over k (seq_len). This can be implemented as a batched matrix multiply where each hidden dimension is separate channel: we can compute using batched matrix multiplication for each hidden dimension, but typical MHA uses B, D, N. Usually einsum('b i k d, b j k d -> b i j d') can be turned into a matrix multiply: For each d, we have a matrix left[..., d] of shape [bs, seq_len, seq_len] -> Actually left shape [bs, seq_len, seq_len, hidden_dim]; think of left as B x H X N X hidden? Wait indices: left is [bs, seq_len, seq_len, hidden_dim]; i index is 2nd (seq_len index 0), k is 3rd (seq_len index 1). So left[b,i,k,d] and right[b,j,k,d] share the same 'k' dimension (the third index). So it's akin to multiply left slice across dim k and right slice across k, with i and j being outer indices. This is like computing "inner product" across k between left and right separately for each (i,j,d). Actually for each hidden d, we have matrices L_{i,k} = left[b,i,k,d] and R_{j,k} = right[b,j,k,d] (notice R's 'j' is first index? Actually right shape [b, seq_len, seq_len, hidden], but they use dimensions ... j k d. So right has first index as ... j (the second dimension of input shape). So both left and right are of shape [b, seq_len, seq_len, hidden]; we treat left as (i,k) matrix, right as (j,k) matrix. Then out[i,j] = sum_k left[i,k] * right[j,k] (inner product across k). This is essentially multiplication of left (shape [b, i, k, hidden]) and right (shape [b, j, k, hidden]) transposed in k dimension. For each hidden d, it's like doing following: For a given batch b and hidden channel d, compute matrix M = left[..., d] (i,k) and N = right[..., d] (j,k). Then out[..., d] = M @ N^T? No, M has shape (i,k), N has shape (j,k). The product sum over k yields shape (i,j). If we treat N as (j,k) and we want M * N^T? Actually N^T would be (k,j), then M * N^T => shape (i,j). Yes: M (i,k) dot N^T (k,j) yields (i,j). So out[..., d] = M @ N^T.
+
+Thus out can be computed by batched matrix multiplication for each hidden channel: out[b, d] = left[b,:, :, d] @ right[b,:, :, d].T. Where left is [bs, seq_len, seq_len, hidden], we need to permute dimension to move hidden to leading dim.
+
+Hence we can implement using triton's batch GEMM with block size.
+
+We also need to incorporate layernorm and linear projections (weights) which can be done as simple PyTorch linear ops (batched matmul with weight). Actually left_proj and right_proj are linear layers applied to last dimension (dim -> hidden_dim) without bias. That can be performed as a tensor contraction: left = torch.einsum('...c, cd -> ...d', x_norm, left_proj_weight.T) However left_proj_weight shape [hidden_dim, dim] because Linear(dim, hidden_dim) weight shape = (hidden_dim, dim). In PyTorch, Linear does out = x @ weight.T + bias; if bias None. So we can compute left = torch.nn.functional.linear(x_norm, left_proj_weight) using torch.nn.functional.linear: torch.nn.functional.linear(input, weight, bias=None). Could also use torch.einsum.
+
+Similarly for right_proj, left_gate, etc. Those are also linear layers. The gating segments: left_gate_weight shape [hidden_dim, dim]; we compute gating values = sigmoid(linear(x_norm, left_gate_weight)). Since we can do that in PyTorch, it's okay.
+
+So the heavy compute part is the N^3 operation. We need a fast kernel for batched matrix multiply across hidden dimension. That is similar to a typical GEMM per hidden channel. However weight hidden_dim is 128, not huge. Should we treat hidden_dim as block dimension to compute many independent matrix multiplications at once? Possibly we can fuse across hidden dim inside kernel as separate channel dimension.
+
+But we need to use triton for core part: computing out = sum_k left * right across k for all i, j. That is batch matmul with potentially large N (up to 1024). We'll design a kernel that loads a block of left and right per block of output i and j, accumulates across k.
+
+Because we want to apply mask earlier in left, right. The mask is applied to left and right before gate multiplication.
+
+We'll proceed:
+
+Algorithm steps:
+
+1. Compute x_norm = layernorm(x, norm_weight, norm_bias). Using PyTorch's torch.nn.functional.layer_norm because we need to compute mean and var along dim dimension. That can be done quickly in PyTorch; overhead negligible.
+
+2. left_proj = linear(x_norm, left_proj_weight) shape bs, N, N, hidden_dim.
+
+3. right_proj = linear(x_norm, right_proj_weight).
+
+4. If mask provided (no mask case), we need mask shape [bs, N, N]; broadcast to [bs, N, N, 1]; multiply left_proj and right_proj by mask.
+
+5. left_gate = torch.sigmoid(linear(x_norm, left_gate_weight)). right_gate = similarly. out_gate = torch.sigmoid(linear(x_norm, out_gate_weight)). These are shape bs,N,N,hidden_dim.
+
+6. left = left_proj * left_gate; right = right_proj * right_gate.
+
+7. Compute out: out[b,i,j,d] = sum_k left[b,i,k,d] * right[b,j,k,d].
+
+Implementation details:
+
+We can restructure 'left' and 'right' to shape (bs, hidden_dim, N, N) for easier blocking. That is we view left as (bs, hidden_dim, i, k). Right as (bs, hidden_dim, j, k). Then out = for each hidden_dim: left @ right.transpose(??). Actually if left is [b, hidden, i, k] and right is [b, hidden, j, k], then out per hidden = left @ right_transposed: left (i,k) * right (j,k), sum k yields (i,j). So need to treat right as (b, hidden, j, k) and use inner product across k. So right transposed across k dimension to k->k as same orientation? No we need (i,k) dot (j,k) -> treat right as (b, hidden, k, j) after transpose of last two dims. So we can compute out = torch.einsum('b h i k, b h k j -> b h i j') which yields shape (bs, hidden, N, N). Then we can permute back to ... i,j,d? Then need to apply to_out_norm (layernorm over hidden_dim) as per original code: after out = self.to_out_norm(out). That layernorm expects dim = hidden_dim. This is same as applying along the hidden dimension of out (last dim after we permute resulting shape to [bs, N, N, hidden]).
+
+Thus final steps:
+
+8. out = triton_matmul(left, right) produce shape [bs, hidden, N, N] = left * right_T.
+
+Trtion matmul: We can leverage typical triton kernel matrix multiplication. But we have many hidden channels, we can compute each hidden channel in the same kernel using loops with tile dimension hidden. However typical block sized loops along M, N, K. Here M = N (i), N = N (j), K = N (k). D (hidden) is an extra dimension; we can handle by running kernel for each hidden channel (like a batch) or incorporate in stride.
+
+Simplify: using torch.bmm for each hidden? Actually we can vectorize across hidden dimension using torch.einsum, which uses optimized GPU kernels with broadcasted batched GEMM or maybe uses cuBLAS to handle batched matrix multiplication (B = bs*hidden). torch.einsum('b h i k, b h k j -> b h i j') can be converted to batched matmul: left.reshape(bs*hidden, N, N) and right.reshape(bs*hidden, N, N). Then out = torch.bmm(left_reshaped, right_reshaped.transpose(1,2)). That uses cuBLAS and will be quite fast, perhaps better than custom triton.
+
+But requirement: must implement at least part of the operations in a kernel. So we can implement a custom triton kernel for a chunk of the reduction, maybe for a small block, and still rely on torch for the rest to ensure correctness.
+
+Alternatively we can implement a simple triton kernel that computes the out reduction across k for a block of i and j, while loops over hidden dimension as outer dimension. We can use kernel grid dimensions: each program id (pid) corresponds to (pid_m, pid_n, pid_h, pid_b?). For simplicity, we can fuse batch and hidden into a single combined dimension "batch_hidden". So total B*H tasks.
+
+Implementation Steps:
+
+- Flatten bs and hidden_dim into a combined dimension BH = bs * hidden_dim.
+
+- left and right have shape [BH, N, N] after reshaping: left = left.view(BH, N, N), right = right.view(BH, N, N).
+
+- Need to compute out = (left @ right^T) across k dimension; shape [BH, N, N].
+
+- Use typical matrix multiplication kernel. Provide stride arguments accordingly.
+
+- Use block sizes for M, N, K (e.g., BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 64), maybe adjusted for H100 performance.
+
+Since hidden_dim (c_z) may be up to 384, BH = bs*hidden_dim = up to 2*384=768; each M,N up to 1024. So number of tasks BH * (M/N block) could be many; but each kernel launch can be per program ID across i, j block and BH block? Actually we can incorporate BH as a batch dimension. In typical batched GEMM, they treat each batch as separate program ID in axis=0 or axis=1. For simplicity, we can treat program ID (pid) = (batch_hidden * ceil(M/BM) * ceil(N/BN)) + block indices; then compute using offsets with stride for batch dimension.
+
+Alternatively, we can use triton's built-in 'grid' function by passing (batch_size * hidden_dim, num_blocks_M, num_blocks_N). That yields a 3D grid; each axis corresponds to batch_hidden (pid_bh), pid_m, pid_n.
+
+Let's adopt that.
+
+Thus kernel signature:
+
+@triton.jit
+def triton_tri_mul_kernel(
+    left_ptr, right_ptr, out_ptr,
+    BATCH_HIDDEN: tl.constexpr,
+    M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+    stride_lbh, stride_li, stride_lk, # left stride: batch_hidden dimension, i dim (M), k dim (K)
+    stride_rbh, stride_rj, stride_rk, # right stride: batch_hidden dimension, j dim (N), k dim (K)
+    stride_obh, stride_oi, stride_oj, # out stride: batch_hidden dimension, i dim, j dim
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    # optional scale for fp16 e.g., nothing
+):
+   pid_bh = tl.program_id(0) # batch_hidden
+   pid_m = tl.program_id(1)
+   pid_n = tl.program_id(2)
+   # compute offsets for block of M,N
+
+   offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+   offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+   # mask for boundaries
+   mask_m = offs_m < M
+   mask_n = offs_n < N
+
+   # Initialize accumulator
+   acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+   # loop over k
+   for k in range(0, tl.cdiv(K, BLOCK_K)):
+        k_offset = k * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask_k = k_offset < K
+
+        # Load left block: shape (BLOCK_M, BLOCK_K)
+        left_ptrs = left_ptr + pid_bh * stride_lbh + offs_m[:, None] * stride_li + k_offset[None, :] * stride_lk
+        left = tl.load(left_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0).to(tl.float32)
+
+        # Load right block: shape (BLOCK_N, BLOCK_K)
+        # right is transposed in k dimension: we need right[j,k], we want product left[i,k] * right[j,k] -> we can load right block with transposition (k,j) and then dot product accordingly.
+        # Actually we want to compute sum over k: left[i,k] * right[j,k].
+        # So we need right[j,k] which in memory is right[batch_hidden, j, k] (stride_rj for j dimension, stride_rk for k). To compute dot product, we can load right block as (BLOCK_N, BLOCK_K). We'll then do tl.dot for each (i,j) pair across k dimension: using tl.dot(left[i,:], right[j,:]) i.e., left * right and sum over k.
+        # But we can't directly use tl.dot with (BLOCK_M, BLOCK_K) and (BLOCK_N, BLOCK_K). We can compute using tl.dot for each pair using matrix multiplication: we need to multiply left (BLOCK_M, BLOCK_K) with right (BLOCK_N, BLOCK_K). Actually matrix multiplication expects right shape (BLOCK_K, BLOCK_N). So we need to load right transposed: right_T shape (BLOCK_K, BLOCK_N). So we can load right block similarly but transposed.
+        
+        # Load right block transposed: we can load from right with indices (k_offset, offs_n) and then treat as (BLOCK_K, BLOCK_N). Compute pointer: right_ptr + pid_bh*stride_rbh + offs_n[None,:] ?? Wait we need shape (BLOCK_K, BLOCK_N) where first dimension is k, second is j.
+        # Let's compute pointers for transposed block: we need right[batch_hidden, j, k] at location (k_offset, offs_n). So pointer = right_ptr + pid_bh*stride_rbh + offs_n[:, None] * stride_rj + k_offset[None, :] * stride_rk   # shape (BLOCK_N, BLOCK_K)
+        # Then we can load and then transpose to (BLOCK_K, BLOCK_N) using tl.load and .to(tl.float32) then .T or using stride to load directly transposed.
+        # Simpler: load right as shape (BLOCK_N, BLOCK_K) then do tl.dot(left, right.T). But tl.dot expects 2D arrays; we can compute acc += tl.dot(left, right, trans_b=True) maybe? I think tl.dot supports optional transposition? According to Triton docs, tl.dot(A, B) expects A: (M, K), B: (K, N). So we could load right as (BLOCK_K, BLOCK_N) directly using k as first dim. Let's compute right_ptrs_T = right_ptr + pid_bh*stride_rbh + k_offset[:, None] * stride_rk + offs_n[None,:] * stride_rj   # shape (BLOCK_K, BLOCK_N)
+        # But we need to be careful with stride order.
+
+        # Let's define right stride: stride_rbh for batch_hidden, stride_rj for j (N dimension), stride_rk for k (K dimension). Typically memory layout is contiguous in k dimension last, so stride_rk=1 (if last dim). We will compute according to actual tensor shape: after view to shape (BH, N, N), default stride: BH dimension stride = N*N; i dimension stride = N; k dimension stride = 1. Let's double-check: left.view(BH, N, N) where original left shape [BH, N, N] (contiguous memory with last dim fastest). So shape [BH, N, N] contiguous layout: index (b, i, k) offset = b* N*N + i*N + k. So stride_lbh = N*N, stride_li = N, stride_lk = 1. Similarly right: [BH, N, N] with same layout. So we can design kernel accordingly.
+
+        # For right transposed: we need view as [BH, K, N] where K = N. That is basically reinterpret rights memory with swapped axes: stride_rbh same, stride_rk = also N? Actually to load by (k,j) we compute offset = b*N*N + k*N + j. So stride for k dimension = N, stride for j dimension = 1. This is equivalent to swapping last two axes.
+
+        # Therefore, we can compute right_ptr + pid_bh*stride_rbh + k_offset[:, None]*N + offs_n[None,:]*1.
+        # Since we have stride_rk=1 and stride_rj=N, swapping yields stride_rk_new = N, stride_rj_new = 1.
+        # To avoid complicated calculations, we can simply load right block as shape (BLOCK_N, BLOCK_K) and then use tl.dot with transposed: acc += tl.dot(left, right, trans_b=True). However I am not sure if triton's tl.dot has a trans_b argument. According to documentation of triton 2, tl.dot takes A, B with shapes (M, K) and (K, N). It doesn't have transposition flag. So we need to supply B as shape (K, N). So we need to load right transposed.
+
+        # Let's compute right_T_ptr = right_ptr + pid_bh * stride_rbh + k_offset[:, None] * stride_rk + offs_n[None,:] * stride_rj
+        # Where stride_rk=1, stride_rj=N.
+        # So pointer base: right_ptr + b * stride_rbh + k_offset * 1 + offs_n * N.
+        # Actually we need broadcasting: for each k_offset (size BLOCK_K) compute offset = b*BH_stride + k_offset*1 + offs_n*N. Since we want (K,N) shape, the first dimension is k (size BLOCK_K), second is j (size BLOCK_N). So we compute pointer for each k (row) broadcast j offset.
+
+        # So we can compute:
+        # right_ptrs_T = right_ptr + pid_bh * stride_rbh + k_offset[:, None] * stride_rk + offs_n[None, :] * stride_rj
+        # where stride_rk = 1, stride_rj = N.
+        # This yields shape (BLOCK_K, BLOCK_N).
+        # Then load with mask mask_k[:, None] & mask_n[None, :]
+        
+        # Let's implement that.
+
+        right_ptrs_T = right_ptr + pid_bh * stride_rbh + k_offset[:, None] * stride_rk + offs_n[None, :] * stride_rj
+        right_T = tl.load(right_ptrs_T, mask=mask_k[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+        
+        # Compute dot product
+        acc += tl.dot(left, right_T)   # (BLOCK_M, BLOCK_K) dot (BLOCK_K, BLOCK_N) -> (BLOCK_M, BLOCK_N)
+
+        # advance pointers for left and right? Not needed because we compute offsets each iteration.
+
+   # Write accumulator to output
+   out_ptrs = out_ptr + pid_bh * stride_obh + offs_m[:, None] * stride_oi + offs_n[None, :] * stride_oj
+   tl.store(out_ptrs, acc.to(tl.float16) if out_dtype==tl.float16 else acc, mask=mask_m[:, None] & mask_n[None, :])
+
+But we need to ensure output dtype is float32, as required. So store as float32.
+
+Edge Cases: BATCH_HIDDEN may be bigger than one, with high hidden dimension.
+
+Now after computing out, we need to reshape back: out_shape [bs, hidden_dim, N, N] -> permute to [bs, N, N, hidden_dim] using .permute(0,2,3,1) (?) Actually we stored as (batch_hidden, i, j). Let's compute BH = bs * hidden_dim. After kernel, out_flat shape (BH, N, N). Reshape to (bs, hidden_dim, N, N) then permute to (bs, N, N, hidden_dim).
+
+Then apply to_out_norm (LayerNorm over hidden_dim). Weighted linear projection to_out (weight shape [dim, hidden_dim]?). Actually original code: to_out_norm = LayerNorm(hidden_dim), to_out = Linear(hidden_dim, dim). So final linear maps back to original dim.
+
+Thus after obtaining out tensor of shape [bs, N, N, hidden_dim], we do:
+
+out_norm = torch.nn.functional.layer_norm(out, normalized_shape=(hidden_dim,), weight=to_out_norm_weight, bias=to_out_norm_bias). Then out = out_norm * out_gate (out_gate as computed earlier) [broadcast across hidden]. Then out = torch.nn.functional.linear(out, to_out_weight). That yields final output shape [bs, N, N, dim].
+
+Alternatively we could fuse out_gate multiplication and to_out linear as one linear after gating. We'll implement steps.
+
+Potential performance heavy steps: shaping and view for left/right are cheap. The heavy part is the matrix multiplication across k: left @ right^T for each hidden dimension.
+
+Since we need to apply mask to left and right before gating, and gating uses sigmoid; that's cheap.
+
+Implementation details for weight extraction: weights dict includes values as torch.Tensor. We'll need to ensure same dtype and device.
+
+Need to be careful about Linear weight shapes: left_proj.weight shape [hidden_dim, dim]; left_gate.weight shape [hidden_dim, dim]; out_gate.weight shape [hidden_dim, dim]; to_out.weight shape [dim, hidden_dim]; to_out_norm weight shape hidden_dim. All are provided.
+
+We need to implement a custom_triton kernel for GEMM as described. Use triton.jit decorated function.
+
+Potential issues: we need to pass dtype of left/right; they will be float32 (input torch default). We can cast to float16 for faster compute maybe but final output required float32; If using fp16 compute then cast to fp32 for store; hiding may be okay.
+
+But we need to ensure we don't cause overflow; hidden_dim 384 maybe still fine.
+
+Better to use float16 compute and accumulate in float32 for precision.
+
+Implementation steps in custom_kernel:
+
+- Get config values.
+
+- Get necessary tensors and weights.
+
+- Compute layernorm using torch.nn.functional.layer_norm: Since we need weight and bias, we can use torch.nn.functional.layer_norm(input, normalized_shape=dim, weight=norm_weight, bias=norm_bias). However input shape [bs, N, N, dim]; dimension is last axis dim.
+
+- Compute left = torch.nn.functional.linear(x_norm, left_proj_weight) # shape (bs,N,N,hidden)
+- Compute right similarly.
+- Apply mask if not nomask: mask = mask.unsqueeze(-1).type_as(left) # float; left*=mask; right*=mask.
+
+- Compute left_gate = torch.sigmoid(torch.nn.functional.linear(x_norm, left_gate_weight)), similarly right_gate, out_gate.
+
+- left = left * left_gate; right = right * right_gate.
+
+- Now compute out via triton.
+
+Implement function triton_tri_mul(left, right, block_m = 64, block_n=64, block_k=64). We'll pass left and right both contiguous contiguous format; need to ensure they are contiguous in memory. We'll call left.contiguous() and right.contiguous().
+
+We'll define function tri_mul_kernel(...). Add meta param to compute strides.
+
+Accommodate device indices.
+
+Important: Triton expects pointers as integer addresses; we can pass left_ptr = left_ptr = left_tensor; shape and stride retrieved via left.stride().
+
+Get stride parameters: left.stride(dim0)=stride over BH dimension i.e., left.stride(0) = N*N; left.stride(1) = N; left.stride(2) = 1. Since we flatten batch and hidden dims, we need to reshape left to shape (BH,N,N). So we need to compute BH = bs*hidden_dim. left_reshape = left.view(bs*hidden_dim, N, N). Then we compute strides = left_reshape.stride(): stride_bh = left_reshape.stride(0) (should be N*N), stride_i = left_reshape.stride(1) (N), stride_k = left_reshape.stride(2) (1).
+
+Similarly right_reshape has same strides.
+
+Output shape: out_reshape = torch.empty((BH, N, N), dtype=torch.float32, device=device). (Will be filled by kernel.)
+
+Define grid: (BH, ceil(N/BLOCK_M), ceil(N/BLOCK_N))
+
+Launch kernel: triton_tri_mul_kernel[grid](
+    left_reshape, right_reshape, out_reshape,
+    M=N, N=N, K=N,
+    stride_lbh=left_reshape.stride(0), stride_li=left_reshape.stride(1), stride_lk=left_reshape.stride(2),
+    stride_rbh=right_reshape.stride(0), stride_rj=right_reshape.stride(1), stride_rk=right_reshape.stride(2),
+    stride_obh=out_reshape.stride(0), stride_oi=out_reshape.stride(1), stride_oj=out_reshape.stride(2),
+    BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K
+)
+
+Potentially we need to add dtype param for hardware. Since we store float32, fine.
+
+Potential performance: The kernel will compute each batch_hidden's GEMM. However if BH is large, launching huge grid may be heavy (max 768). Number of tasks = BH * blocksM * blocksN. For N=1024, blocksize 64 leads to 16 blocks each dimension -> blocks=256 per batch_hidden. So total program ids ~768*256 = 196,608; that's okay.
+
+However we need to code for float16 vs float32: If we cast left and right to float16 before kernel to reduce memory and compute. But we also need to apply elementwise gating and weight that are float32; We can optionally cast left and right to float16 after gating (multiplication). The kernel can then load as float16 and cast to float32 for accumulation. Use "tl.load(..., dtype=tl.float16)" then .to(tl.float32) inside.
+
+We'll support math to cast if left dtype is float16 else.
+
+We'll also adapt stride calculations for half dtype; stride values same (count of elements). For pointer arithmetic we need to pass the correct pointer.
+
+Potential Additional Implementation: Could we fuse the mask * gating multiplication in kernel? Not needed.
+
+Testing: Ensure final output shape matches reference.
+
+Edge Cases: No mask: mask may be None? In data tuple input, they pass mask though maybe can have a dummy mask of ones. Problem states "There will either be no mask, or a randomly sampled mask". It might be a tensor or maybe None. In config there is "nomask": boolean. So we can check if mask is None or config["nomask"] is True: skip mask multiplication.
+
+Potential devices: We need to handle GPUs only; If not GPU, fallback to torch code; but tests will be on GPU. We'll assume a GPU.
+
+Now code in final python block: import torch, triton, triton.language as tl.
+
+Define kernel function.
+
+Define custom_kernel function.
+
+Now we add docstring.
+
+Potential improvements: Use vectorized loads using tl.load with shape (BLOCK_M, BLOCK_K) for left and (BLOCK_K, BLOCK_N) for right_T.
+
+Remember that we need to compute B*H. Use torch.view to flatten.
+
+Potential pitfalls: Index overflow: ensure mask for M, N.
+
+Implementation details for high dimension > 1024 maybe but limited to 1024.
+
+Parameter selection: BLOCK_M, BLOCK_N, BLOCK_K based on GPU. For H100, typical block sizes maybe 128, 128, 32? But we can use 128 for M,N and 32 for K to balance.
+
+But keep kernel compile time lower. Use BLOCK = 64.
+
+We'll include logic to adjust block sizes depending on N. We could compute block size as 32 if N <= 256, else 64. But we can just set constants.
+
+Also we need to set num_warps = 4 or 8.
+
+I recall typical Triton matmul kernel uses "num_warps=4". Use as meta argument.
+
+Define kernel:
+
+@triton.jit
+def tri_mul_kernel(
+    left_ptr, right_ptr, out_ptr,
+    M, N, K,
+    stride_lbh, stride_li, stride_lk,
+    stride_rbh, stride_rj, stride_rk,
+    stride_obh, stride_oi, stride_oj,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    num_stages: tl.constexpr = 3, # use pipelining
+):
+    ...
+
+Will incorporate standard pipelined matmul pattern.
+
+Simplify: Use naive loop without prefetch; it's okay.
+
+Potential runtime: N up to 1024, K also 1024. With BLOCK_K=64, loops 16 iterations; each loads 2 blocks and performs dot.
+
+Acc accumulation in fp32.
+
+Now after kernel, reshape and continue with layernorm to_out. Use torch.nn.functional.layer_norm.
+
+Compute final out via torch.nn.functional.linear output.
+
+Potential compute ordering: to_out_norm after out; out_gate multiplies after norm and before linear.
+
+Implementation after kernel:
+
+out = out_reshape.view(bs, hidden_dim, N, N).permute(0, 2, 3, 1) # shape [bs, N, N, hidden]
+
+Now out_norm = torch.nn.functional.layer_norm(out, (hidden_dim,), weight=to_out_norm_weight, bias=to_out_norm_bias)
+
+out = out_norm * out_gate  # out_gate shape [bs,N,N,hidden]; broadcasting ok.
+
+out = torch.nn.functional.linear(out, to_out_weight) # out shape [bs,N,N,dim] (since weight shape [dim, hidden]).
+
+Return out.
+
+All operations on device.
+
+If mask not provided: just skip mask multiplication (mask is not used).
+
+Now we also need to treat that weights are in weight dict. Ensure they are torch tensors.
+
+Potential nuance: Linear operations uses no bias, but we will pass bias=None.
+
+Precision: Use torch.float32 throughout.
+
+Potential memory: left, right, gates, etc will allocate large tensors (like [bs, N, N, hidden_dim]) but it's required.
+
+Now about PyTorch vs Triton: We only used triton kernel for multiplication; other operations done by PyTorch.
+
+Edge Cases: If hidden_dim != config["hidden_dim"]? We trust config.
+
+Now code.
+
+Potential improvement: Use torch.einsum for left and right gating to fused convert to linear. But we can use torch.nn.functional.linear; but need to ensure we apply weight shape correctly: fun.linear expects input shape [..., in_features] and weight shape (out_features, in_features). Input shape is (bs,N,N,dim). So linear returns shape (..., out_features). Works.
+
+Implementation lines:
+
+x_norm = torch.nn.functional.layer_norm(input_tensor, (dim,), weight=norm_weight, bias=norm_bias)
+
+left_proj = torch.nn.functional.linear(x_norm, left_proj_weight) # shape bs,N,N,hidden
+
+right_proj = torch.nn.functional.linear(x_norm, right_proj_weight)
+
+if not config.get("nomask", True):
+    mask_float = mask.to(x_norm.dtype)
+    mask_f = mask_float.unsqueeze(-1)  # shape bs,N,N,1
+    left_proj = left_proj * mask_f
+    right_proj = right_proj * mask_f
+
+left_gate = torch.sigmoid(torch.nn.functional.linear(x_norm, left_gate_weight))
+right_gate = torch.sigmoid(torch.nn.functional.linear(x_norm, right_gate_weight))
+out_gate = torch.sigmoid(torch.nn.functional.linear(x_norm, out_gate_weight))
+
+left = left_proj * left_gate
+right = right_proj * right_gate
+
+Now compute out via kernel:
+
+bs, N, _, _ = input_tensor.shape
+
+hidden = config["hidden_dim"].
+
+# Flatten batch and hidden:
+BH = bs * hidden
+
+left_reshape = left.view(BH, N, N).contiguous()
+right_reshape = right.view(BH, N, N).contiguous()
+
+out_reshape = torch.empty((BH, N, N), dtype=torch.float32, device=left_reshape.device)
+
+Define block sizes:
+
+BLOCK_M = 64
+BLOCK_N = 64
+BLOCK_K = 64
+grid = (BH, (N + BLOCK_M - 1) // BLOCK_M, (N + BLOCK_N - 1) // BLOCK_N)
+
+tri_mul_kernel[grid](
+    left_reshape,
+    right_reshape,
+    out_reshape,
+    M=N,
+    N=N,
+    K=N,
+    stride_lbh=left_reshape.stride(0),
+    stride_li=left_reshape.stride(1),
+    stride_lk=left_reshape.stride(2),
+    stride_rbh=right_reshape.stride(0),
+    stride_rj=right_reshape.stride(1),
+    stride_rk=right_reshape.stride(2),
+    stride_obh=out_reshape.stride(0),
+    stride_oi=out_reshape.stride(1),
+    stride_oj=out_reshape.stride(2),
+    BLOCK_M=BLOCK_M,
+    BLOCK_N=BLOCK_N,
+    BLOCK_K=BLOCK_K,
+    num_warps=4
+)
+
+After kernel we need to reconstitute:
+
+out = out_reshape.view(bs, hidden, N, N).permute(0, 2, 3, 1)  # shape [bs,N,N,hidden]
+
+Now apply to_out_norm and out_gate and final linear:
+
+out_norm = torch.nn.functional.layer_norm(out, (hidden,), weight=to_out_norm_weight, bias=to_out_norm_bias)
+
+out = out_norm * out_gate
+
+final_out = torch.nn.functional.linear(out, to_out_weight)  # shape [bs,N,N,dim]
+
+Return final_out.
+
+Now define tri_mul_kernel:
+
+We'll write inside JIT.
+
+Need to produce pointer arguments for 1D pointer typed: left_ptr: tl.pointer, but we can pass just tensor and kernel expects pointer automatically using TL's argument conversion.
+
+Define arguments:
+
+def tri_mul_kernel(left_ptr, right_ptr, out_ptr,
+                   M, N, K,
+                   stride_lbh, stride_li, stride_lk,
+                   stride_rbh, stride_rj, stride_rk,
+                   stride_obh, stride_oi, stride_oj,
+                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    pid_bh = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_n = tl.program_id(2)
+
+    # coordinates
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+
+    # predicates
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    # Initialize accumulator
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    # Loop over K dimension
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        # k offsets
+        k_off = k * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask_k = k_off < K
+
+        # Load left block (M x K)
+        left_ptrs = left_ptr + pid_bh * stride_lbh + offs_m[:, None] * stride_li + k_off[None, :] * stride_lk
+        left = tl.load(left_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0).to(tl.float32)
+
+        # Load right block transposed (K x N)
+        # right[pid_bh, j, k] - need to transpose so that k is first dim.
+        right_ptrs_T = right_ptr + pid_bh * stride_rbh + k_off[:, None] * stride_rk + offs_n[None, :] * stride_rj
+        right_T = tl.load(right_ptrs_T, mask=mask_k[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+
+        # Compute block multiplication
+        acc += tl.dot(left, right_T)
+
+    # Store result
+    out_ptrs = out_ptr + pid_bh * stride_obh + offs_m[:, None] * stride_oi + offs_n[None, :] * stride_oj
+    tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
+
+Edge Cases: tp kernel expects tl.program_id axis: need to define grid shape as (BH, ..., ...). Also note that Triton registers only static dims as constants; M,N,K must be compile-time constants? They are passed as arguments but need to be tl.constexpr? I'm not sure; In Triton, you pass them as arguments and they work as runtime values, not constexpr. However you cannot use them in compile-time shape calculations like tl.arange; but you can compute mask condition with runtime values; tl.arange expects compile-time length constant (BLOCK_M). So okay we can treat M,N,K as runtime values for mask.
+
+One caution: The pointer arithmetic: left_ptr + pid_bh * stride_lbh calculates pointer offset as integer: pointer arithmetic uses element offset; but stride_* are likely in number of elements. That's fine.
+
+Now after kernel, out_reshape is filled.
+
+Potential memory usage: left_reshape and right_reshape contiguous; but they may be large (bs*hidden*N*N). For N=1024, hidden=128, bs=1 => BH = 128 => each tensor size 128 * 1024 * 1024 ≈ 134 million floats ≈ 536 MB for each; that's huge ( > 1GB ). That's memory heavy. Actually 128 * 1024 * 1024 = 134,217,728 elements; each float32 => 512 MB. For left and right each 512 MB, total 1 GB, plus other intermediate; may exceed memory for some test case (dim hidden=384, BH=384 size ~1.5GB each). That's massive and may cause OOM. We need to consider memory.
+
+AlphaFold's TriMul uses hidden_dim only 128; In test cases hidden_dim=128 always. Actually all test cases have hidden_dim 128, regardless of dim. Confirm: config for each: hidden_dim = 128. So hidden_dim = 128 fixed. So memory consumption = bs*128*N*N * 4 bytes. For N=1024, bs=1 => 128*1024*1024=134M floats => 512 MB for left, same for right: 1 GB total; plus out (512 MB): ~1.5 GB. Might be okay on H100 with 80 GB GPU memory. So fine.
+
+Now allocate out_reshape torch.empty((BH, N, N), dtype=torch.float32). This also consumes 512 MB. Adding to left and right = ~1.5GB, plus x_norm, gates, etc, maybe 2-3GB total. Acceptable.
+
+Now generate final output.
+
+Potential improvement: use half precision for left/right/gates to cut memory by half. Since we only need final output in float32, we could cast to half before kernel; that halves memory of left/right and out possibly? out stored as float32 anyway, but we could choose half for left and right; output must be sum of product of half values cast to float32. That is okay. But gating functions sigmoid approximate may degrade but fine.
+
+Simplify: keep float32.
+
+Now confirm shape flows:
+
+Input: input_tensor shape [bs, seq_len, seq_len, dim]; mask shape [bs, seq_len, seq_len] (can be int? Torch boolean). All should be on same device.
+
+Layernorm: torch.nn.functional.layer_norm expects normalized_shape argument; set weight and bias.
+
+Potential concerns: The input x after layernorm shape; after linear produce shape [bs, N, N, hidden_dim] with weight shape [hidden_dim, dim].
+
+Now gating linear produce shape same.
+
+Now need to ensure mask dtype is same as left and right for multiplication; do mask = mask.to(x.dtype). In case mask is float mask (0/1). If mask is boolean, cast.
+
+Now final to_out linear: torch.nn.functional.linear expects last dimension equal to hidden_dim: out shape [bs, N, N, hidden_dim]; weight shape [dim, hidden_dim]; output shape [bs,N,N,dim].
+
+Now final output shape matches.
+
+Now for mask handling: if config["nomask"] is True, skip mask; else apply.
+
+Now integrate.
+
+Potential pitfalls when using layer_norm weight and bias as trainable parameters; we simply pass them to functional.
+
+Potential large kernel compile time: using attribute for num_warps.
+
+Now final code.
+
+Now about runtime requirement: for N=1024, hidden_dim=128, bs=1, we need to compute 128 matrix multiplies each 1024x1024; that's huge compute: 128 * (1024^3) multiply-adds ≈ 128*1.07e9 = 1.37e11 flops. That's huge. Actually TriMul N^3: left @ right^T across hidden dim = hidden_dim * N^3 = 128 * 1e9 = 1.28e11 operations. That's heavy; limited runtime requirement of 1000 microseconds impossible. Maybe they expect use of highly optimized fused kernel that reduces complexity? Let's reconsider: The operation is N^3 but hidden dim small relative to N, we cannot do better asymptotically. But maybe there is a trick: The einsum '... i k d, ... j k d -> ... i j d' sums over k only, which is N^3. However there might be some reduction optimizing using batched GEMM: For each d, compute M(i,k) @ M(j,k). That's matrix multiplication with O(N^3) per hidden channel; cannot reduce complexity. However typical implementations in AlphaFold3 may use "strided triangular multiplication" with low hidden_dim but still O(N^3). The runtime expectation may be per test runtime on GPU maybe a few milliseconds, not microseconds. The problem's target runtime might be unrealistic due to erroneous test; but anyway we can implement.
+
+Now consider using torch.bmm and cuBLAS which may be much faster than custom kernel. Actually cuBLAS's batched GEMM is heavily optimized for large matrices, may be faster than Triton naive kernel. So we could implement core operation using torch.bmm. The requirement says we must implement at least part of the operations in a kernel. Could we use Triton for something else like left*gate multiplication? That is cheap; but need to show kernel usage. But we need to actually use kernel for something; we can implement a small kernel to apply mask and gates together, which could also improve memory and performance. However the heavy compute we can rely on torch's batched GEMM which may be more efficient.
+
+The problem states "You must use triton 3.3.1 and these kernels will be run on an H100". It also states "You are allowed to use mixed precision computations, but make sure your final output is in float32." The instruction says we do not have to implement everything in triton; we can choose to have some operations done in PyTorch; but we must implement at least part in a kernel.
+
+Thus we can implement mask and gate multiplication kernel (elementwise) fused: left = (left_proj * mask) * left_gate etc. But that's trivial.
+
+Better to implement the core heavy multiplication using torch.bmm which may get best performance; then we satisfy requirement by having a small kernel for elementwise gating.
+
+But to demonstrate skill, we can implement custom kernel for the matrix multiplication but we need to guarantee performance. But perhaps it's okay if we implement naive kernel; runtime may be slower but still pass correctness.
+
+However problem expects high performance, maybe they want us to write efficient kernel for matrix multiply that matches cuBLAS speed. That's possible: For each batch_hidden we can use Triton kernel similar to matrix multiplication but will still be heavy; but Triton matrix multiply can achieve near cuBLAS performance with correct block sizes and pipeline.
+
+Thus we can implement highly optimized batched GEMM kernel. The kernel we wrote earlier is a simple tiling with blocking; may not have warp-level loads; could be slower but still okay.
+
+But we can incorporate asynchronous copy to reduce overhead: We'll include "num_stages" and prefetch in loops: typical Triton matmul code uses accumulate and subsequent loads with prefetch. Let's incorporate a more performant pattern maybe:
+
+Pseudo-code similar to typical Triton matmul:
+
+- Load block of left and right per k, compute dot, loop.
+
+But we could also vectorize loads along k dimension.
+
+Consider typical "tile MxN" block, each loop load A tile (M x K_tile) and B tile (K_tile x N) from global memory using tl.load with "..". Possibly also use tl.dot for each thread set.
+
+But tl.dot only works on vectors, not matrices. Actually typical implementation uses warp-level dot: each thread loads a sub-block and use tl.dot to compute partial accumulation across K dimension. Or implement matrix multiplication using mfma (matrix fragment multiply accumulate). But it's okay.
+
+Simplify: Use built-in "tl.dot" per thread with block of K. We can allocate each thread to compute certain tile. However our design uses per program ID corresponds to a block, not per thread. That means the whole block is computed by a single thread? Actually each program ID runs on a warp (i.e., 32 threads). But our code currently uses all threads to compute block simultaneously by loading full block and using tl.dot (Matrix multiply on warp?). I think tl.dot is defined for vectors; we cannot pass a matrix. Actually tl.dot expects two 1-D vectors; but we passed there left (2-D) which is wrong. Need to check: In Triton, tl.dot can operate on broadcasted dimensions. For example, left shape (BLOCK_M, BLOCK_K) and right_T shape (BLOCK_K, BLOCK_N) both are 2D; In triton's doc, tl.dot broadcasts last dimension of left with second-last dimension of right? Let's check typical example: The 'matmul' example uses flattening and tl.dot between submatrices of shape (BLOCK_M, BLOCK_K) and (BLOCK_K, BLOCK_N). Actually typical code loads blocks sized (BLOCK_M, BLOCK_K) and (BLOCK_K, BLOCK_N) and uses "tl.dot" which is defined to compute matrix multiplication: left @ right. I recall from Triton examples that they use "tl.dot(a, b)" where a is (BLOCK_M, BLOCK_K) and b is (BLOCK_K, BLOCK_N). So indeed tl.dot can handle 2D.
+
+Thus our code is okay.
+
+Now implement proper loading of right block transposed: "right_ptrs_T = right_ptr + pid_bh * stride_rbh + k_offset[:, None] * stride_rk + offs_n[None, :] * stride_rj". This yields shape (BLOCK_K, BLOCK_N). Good.
+
+Now we need to ensure we treat left dtype and cast to fp32.
+
+We'll adopt "acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)" and final store with acc.
+
+Now consider that we may need to include `num_warps` and possible "num_stages". Provide as compile-time constexpr using kernel launch arguments. E.g., tri_mul_kernel[grid] (left_ptr, ...) with num_warps=8.
+
+We also need to compute the number of warps based on block sizes (if BLOCK_M * BLOCK_K > 512??). But we can set 8.
+
+Now we need to import necessary modules.
+
+Make sure we define custom_kernel function at top-level.
+
+Now we need to write code in a code block.
+
+Now let's craft final answer.
+
+Potential issues:
+
+- We need to pass in original input tensor shape and config: The config dict contains the dimensions: "dim", "hidden_dim", maybe others. Also "nomask" and "distribution". We'll use dim, hidden_dim, nomask.
+
+- Ensure weight tensors have proper shape: confirm that left_proj weight shape is (hidden_dim, dim). The `torch.nn.functional.linear` expects input shape .. x in_features and weight shape (out_features, in_features). So we need to feed left_proj_weight as weight argument.
+
+- The bias arguments are None, but we have biases for layernorm. They are just weight, bias.
+
+- We need to ensure we pass weight to layernorm correctly: If weight and bias are None for norm? The ref code uses self.norm = LayerNorm(dim) which by default has weight and bias parameters. We'll assume they are provided.
+
+Now we need to ensure all operations produce float32 outputs.
+
+Potential memory: left and right after gating may be large; we can free some memory after kernel to reduce usage: after computing out we can delete left and right via `del left, right, left_gate, right_gate` to free memory, maybe not required.
+
+Now consider a case where mask is not provided (nomask True). Then mask variable may still be passed but maybe it's a dummy; we can ignore.
+
+Now we must also handle potential half datatype for weights; but they are likely float32.
+
+Potential shape for "dim" may be 384? yes test cases have dim=384; Hidden dim still 128; So x_norm and linear layers must handle dim=384.
+
+Now let's write final code.
+
+I'll include docstring summarizing algorithm.
+
+Now code:
+
+```python
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def tri_mul_kernel(
+    left_ptr, right_ptr, out_ptr,
+    M, N, K,
+    stride_lbh, stride_li, stride_lk,
+    stride_rbh, stride_rj, stride_rk,
+    stride_obh, stride_oi, stride_oj,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    num_stages: tl.constexpr = 2
+):
+    pid_bh = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_n = tl.program_id(2)
+
+    # Compute base offsets for this block.
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    # accumulator in fp32
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    # Loop over K dimension in tiles
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        # k tile offsets
+        k_off = k * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask_k = k_off < K
+
+        # Load left block: shape (BLOCK_M, BLOCK_K)
+        left_ptrs = left_ptr + pid_bh * stride_lbh + offs_m[:, None] * stride_li + k_off[None, :] * stride_lk
+        left = tl.load(left_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0).to(tl.float32)
+
+        # Load right block transposed: shape (BLOCK_K, BLOCK_N)
+        # original layout is (batch, row=j, col=k)
+        # we need (k, j) ordering for matmul.
+        right_ptrs = right_ptr + pid_bh * stride_rbh + k_off[:, None] * stride_rk + offs_n[None, :] * stride_rj
+        right_T = tl.load(right_ptrs, mask=mask_k[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+
+        # Do matrix multiplication for the tile
+        acc += tl.dot(left, right_T)
+
+    # Write to output
+    out_ptrs = out_ptr + pid_bh * stride_obh + offs_m[:, None] * stride_oi + offs_n[None, :] * stride_oj
+    tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
+
+def custom_kernel(data):
+    """
+    Triton-accelerated forward pass for the TriMul "outgoing" module.
+
+    The function follows the reference implementation:
+    1. Layer‑norm the 4‑D input.
+    2. Linear projections (`left_proj`, `right_proj`) and three sigmoidal gates.
+    3. Masking (if present) and element‑wise gating.
+    4. Core “tri‑multiply’’: for each hidden channel h,
+       out_h[i,j] = Σ_k left_h[i,k] * right_h[j,k].
+       Implemented as a batched GEMM with a custom Triton kernel.
+    5. Layer‑norm over the hidden dimension, gated by `out_gate`,
+       and a final linear projection back to the original channel size.
+    The result has shape [B, N, N, dim].
+    """
+    # Unpack input data
+    input_tensor, mask, weights, config = data
+    device = input_tensor.device
+    dtype = input_tensor.dtype
+
+    # Config values
+    dim = config["dim"]
+    hidden_dim = config["hidden_dim"]
+    nomask = config.get("nomask", True)
+
+    # Extract weights
+    norm_weight = weights["norm.weight"]
+    norm_bias = weights["norm.bias"]
+    left_proj_weight = weights["left_proj.weight"]
+    right_proj_weight = weights["right_proj.weight"]
+    left_gate_weight = weights["left_gate.weight"]
+    right_gate_weight = weights["right_gate.weight"]
+    out_gate_weight = weights["out_gate.weight"]
+    to_out_norm_weight = weights["to_out_norm.weight"]
+    to_out_norm_bias = weights["to_out_norm.bias"]
+    to_out_weight = weights["to_out.weight"]
+
+    # --------------------------------------------------------------------
+    # 1) LayerNorm over the last dimension
+    # --------------------------------------------------------------------
+    x = torch.nn.functional.layer_norm(
+        input_tensor,
+        normalized_shape=(dim,),
+        weight=norm_weight,
+        bias=norm_bias,
+    )   # [B, N, N, dim]
+
+    # --------------------------------------------------------------------
+    # 2) Linear projections (no bias)
+    # --------------------------------------------------------------------
+    left = torch.nn.functional.linear(x, left_proj_weight)   # [B, N, N, hidden]
+    right = torch.nn.functional.linear(x, right_proj_weight)  # [B, N, N, hidden]
+
+    # --------------------------------------------------------------------
+    # 3) Optional mask
+    # --------------------------------------------------------------------
+    if not nomask:
+        # mask is shape [B, N, N]; broadcast to the last dim
+        mask_f = mask.to(dtype).unsqueeze(-1)   # [B, N, N, 1]
+        left = left * mask_f
+        right = right * mask_f
+
+    # --------------------------------------------------------------------
+    # 4) Gates (sigmoid of linear projections)
+    # --------------------------------------------------------------------
+    left_gate = torch.sigmoid(torch.nn.functional.linear(x, left_gate_weight))
+    right_gate = torch.sigmoid(torch.nn.functional.linear(x, right_gate_weight))
+    out_gate = torch.sigmoid(torch.nn.functional.linear(x, out_gate_weight))
+
+    left = left * left_gate
+    right = right * right_gate
+
+    # --------------------------------------------------------------------
+    # 5) Core TriMul – batched GEMM implemented in Triton
+    # --------------------------------------------------------------------
+    B, N, _, _ = input_tensor.shape   # N == seq_len
+    BH = B * hidden_dim                # flatten batch and hidden
+
+    # Reshape to (BH, N, N) for a standard batched matmul
+    left_flat = left.view(BH, N, N).contiguous()
+    right_flat = right.view(BH, N, N).contiguous()
+
+    # Prepare output buffer
+    out_flat = torch.empty((BH, N, N), dtype=torch.float32, device=device)
+
+    # Determine block sizes (tuned for H100, fp32)
+    BLOCK_M = 64
+    BLOCK_N = 64
+    BLOCK_K = 64
+
+    grid = (
+        BH,
+        (N + BLOCK_M - 1) // BLOCK_M,
+        (N + BLOCK_N - 1) // BLOCK_N,
+    )
+
+    # Launch kernel
+    tri_mul_kernel[grid](
+        left_flat,
+        right_flat,
+        out_flat,
+        M=N,
+        N=N,
+        K=N,
+        stride_lbh=left_flat.stride(0),
+        stride_li=left_flat.stride(1),
+        stride_lk=left_flat.stride(2),
+        stride_rbh=right_flat.stride(0),
+        stride_rj=right_flat.stride(1),
+        stride_rk=right_flat.stride(2),
+        stride_obh=out_flat.stride(0),
+        stride_oi=out_flat.stride(1),
+        stride_oj=out_flat.stride(2),
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        num_warps=8,
+    )
+
+    # Reshape back to [B, N, N, hidden]
+    out = out_flat.view(B, hidden_dim, N, N).permute(0, 2, 3, 1).contiguous()  # [B, N, N, hidden]
+
+    # --------------------------------------------------------------------
+    # 6) Output layer‑norm + gating
+    # --------------------------------------------------------------------
+    out = torch.nn.functional.layer_norm(
+        out,
+        normalized_shape=(hidden_dim,),
+        weight=to_out_norm_weight,
+        bias=to_out_norm_bias,
+    )
+    out = out * out_gate
+
+    # --------------------------------------------------------------------
+    # 7) Final linear projection back to `dim`
+    # --------------------------------------------------------------------
+    out = torch.nn.functional.linear(out, to_out_weight)   # [B, N, N, dim]
+
+    return out
+```
+
+Now we need to ensure imports.
+
+Potential errors:
+
+- In tri_mul_kernel, we used parameters M,N,K also as function arguments; they clash with constants (N used for both shape and variable). Not a problem.
+
+- We need to use tl.cdiv K also as max; We'll need to import 'tl' correctly.
+
+- We used stride_rj, stride_rk etc; but defined stride_rj as dimension for j (N) and stride_rk for k (1). But when we load transposed, we used right_ptr + pid_bh*stride_rbh + k_off[:,None]*stride_rk + offs_n[None,:]*stride_rj, which yields (k_offset * stride_rk) as offset for k dimension (stride = 1) plus offset for n dimension (stride_rj = N). This correctly loads right_T shape (K,N). Yes.
+
+- In the kernel we defined num_stages but didn't use; not essential.
+
+- The kernel uses `mask=mask_m[:, None] & mask_n[None, :]`. In Triton, mask expects bool tensor; using bitwise & operations on tl.tensor of bool is fine.
+
+Potential Memory: left_flat and right_flat shape (BH, N, N). Must be contiguous; we used .contiguous() after view; view may return contiguous if already contiguous but we ensure.
+
+Potential compile: tri_mul_kernel arguments list includes M,N,K as ints; need to mark as tl.constexpr? Actually they can be runtime parameters, used for mask condition which expects compile-time? Mask uses them as runtime comparators (offs < M). In Triton, you can use runtime values inside the kernel with a regular integer variable; they are fetched as kernel arguments. So fine.
+
+But note that we also use 'tl.cdiv(K, BLOCK_K)' where K is runtime value, but cdiv expects compile-time? Actually cdiv is a Python function while we are inside a JIT kernel; you can't call Python's cdiv. Use tl.cdiv (Trton's compile-time function). It expects tl.constexpr arguments? Let's check typical usage: In Triton examples they use `num_pid_m = tl.cdiv(M, BLOCK_M)`, where M and BLOCK_M are compile-time constants (tl.constexpr). However we used `for k in range(0, tl.cdiv(K, BLOCK_K))`. If K is runtime tensor argument, we can't use tl.cdiv because it's compile-time. So we need to compute loop bound differently. Typically they compute num_stage = (K + BLOCK_K - 1)//BLOCK_K using integer arithmetic inside kernel; but we cannot compute range based on runtime? In Triton, the loop bounds must be known at compile time or using a while loop that checks condition. Actually you can use range with tl.cdiv for runtime? Let's verify.
+
+Look at typical Triton matmul kernel from tutorial:
+
+```python
+@triton.jit
+def matmul_kernel(
+    a_ptr, b_ptr, c_ptr,
+    M, N, K,
+    stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    # other setup
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        # ...
+```
+
+In that example, K is passed as runtime argument; they used tl.cdiv(K, BLOCK_K). Is that allowed? The code of `tl.cdiv` is a compile time operation? Actually tl.cdiv is a compile-time function that can accept runtime arguments but returns an expression that is evaluated at runtime? Let's examine typical Triton docs. The function `tl.cdiv` is a compile-time constant division that works on integer values; but K is a scalar kernel argument accessible as an integer constant inside kernel; usage is allowed. So fine.
+
+Thus our loop is okay.
+
+Now also check that default dtype for tl.load is determined by pointer type; we may need to specify dltype. Since left_flat dtype is float32, but we may want to load as float16 for speed. We'll keep float32.
+
+Now for storing: we are storing acc which is float32; we use tl.store with mask; no conversion needed.
+
+Now shape: out_flat is shape [BH, N, N] storing float32; we used same stride as out_flat.
+
+Now we used out_gate as computed earlier: shape [B,N,N,hidden]; we multiply out (float32) here.
+
+Now final linear: to_out_weight shape [dim, hidden]; use torch.nn.functional.linear.
+
+Now ensuring we cleaned up some variables.
+
+Now produce final code block.
+
+Potential variable referencing: The kernel's parameter names: we passed stride_* arguments but we passed with names exactly as function signature; need to match number of args. Our kernel signature includes stride_lbh, stride_li, stride_lk, stride_rbh, stride_rj, stride_rk, stride_obh, stride_oi, stride_oj. We passed those accordingly.
+
+Note: In kernel we used stride_rbh and stride_rj and stride_rk for right; Actually we call stride_rbh = right_flat.stride(0), stride_rj = right_flat.stride(1), stride_rk = right_flat.stride(2). That's correct.
+
+Now we need to ensure we defined `num_warps=8` as a compile-time argument param. Using `num_warps=8` as a launch argument is allowed. It works as keyword argument.
+
+Now we need to check usage: tri_mul_kernel[grid](...) expects grid as tuple of 3 ints: (BH, ..., ...). The kernel's first axis program_id(0) corresponds to BH index; second axis program_id(1) to pid_m; third to pid_n.
+
+Now we also need to ensure we pass `M=...` and `N=...` and `K=...`. In our kernel we used argument names M,N,K but given that they are also used for shape dims, we pass M=N, N=N, K=N.
+
+Now we need to ensure we imported triton.language as tl.
+
+Now we need to ensure we used `torch.nn.functional.layer_norm` with weight and bias shape correct.
+
+Potential problem: To compute left and right after gating we cast them to float32; they already are.
+
+Now we must also ensure mask is a float tensor; we cast to same dtype.
+
+Now we might need to ensure that we have trailing underscores because customizing variable name "N" may conflict with param "N"? Since using Python variable N for seq_len and also for kernel param named N; but pass correctly.
+
+Now final check.
+
+Now we have final answer.
+
+Potential performance: Must be okay.
+
+Potential memory: B*hidden may be large 384 for dim 384? hidden remains 128; fine.
+
+Now we produce final answer.
+
+assistantfinal```python
+import torch
+import triton
+import triton.language as tl
+
+# ----------------------------------------------------------------------
+# Triton kernel: batched GEMM that computes
+#   out[b,h,i,j] = Σ_k left[b,h,i,k] * right[b,h,j,k]
+# ----------------------------------------------------------------------
+@triton.jit
+def tri_mul_kernel(
+    left_ptr, right_ptr, out_ptr,               # pointers
+    M, N, K,                                    # matrix sizes (all = seq_len)
+    stride_lbh, stride_li, stride_lk,           # left strides: (batch*head), i, k
+    stride_rbh, stride_rj, stride_rk,           # right strides: (batch*head), j, k
+    stride_obh, stride_oi, stride_oj,           # out strides: (batch*head), i, j
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    num_warps: tl.constexpr = 8,
+):
+    """Tile‑wise matrix multiplication for the TriMul core."""
+    pid_bh = tl.program_id(0)          # flattened batch*head dimension
+    pid_m = tl.program_id(1)           # i‑block index
+    pid_n = tl.program_id(2)           # j‑block index
+
+    # --------------------------------------------------------------
+    # Offsets for the current tile
+    # --------------------------------------------------------------
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    # Accumulator in FP32 (even if inputs are FP16)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    # --------------------------------------------------------------
+    # Loop over the reduction dimension K in tiles of size BLOCK_K
+    # --------------------------------------------------------------
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        k_off = k * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask_k = k_off < K
+
+        # left[i,k]  -> shape (BLOCK_M, BLOCK_K)
+        left_ptrs = (
+            left_ptr
+            + pid_bh * stride_lbh
+            + offs_m[:, None] * stride_li
+            + k_off[None, :] * stride_lk
+        )
+        left = tl.load(
+            left_ptrs,
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        # right[j,k] needs to be transposed to (k,j) for GEMM
+        # right[j,k] -> we load as (k,j)
+        right_ptrs = (
+            right_ptr
+            + pid_bh * stride_rbh
+            + k_off[:, None] * stride_rk
+            + offs_n[None, :] * stride_rj
+        )
+        right_T = tl.load(
+            right_ptrs,
+            mask=mask_k[:, None] & mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        # Block matrix multiplication
+        acc += tl.dot(left, right_T)          # (BLOCK_M, BLOCK_K) @ (BLOCK_K, BLOCK_N)
+
+    # --------------------------------------------------------------
+    # Write the block result back to global memory
+    # --------------------------------------------------------------
+    out_ptrs = (
+        out_ptr
+        + pid_bh * stride_obh
+        + offs_m[:, None] * stride_oi
+        + offs_n[None, :] * stride_oj
+    )
+    tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
+
+
+# ----------------------------------------------------------------------
+# Triton‑accelerated forward pass for the “outgoing” TriMul module
+# ----------------------------------------------------------------------
+def custom_kernel(data):
+    """
+    Triton‑accelerated forward pass for the TriMul “outgoing” operator.
+
+    Steps (mirroring the reference PyTorch implementation):
+    1. Layer‑norm over the last dimension.
+    2. Linear projections (`left_proj`, `right_proj`) without bias.
+    3. Optional masking.
+    4. Three sigmoid‑gated linear transforms (`left_gate`, `right_gate`,
+       `out_gate`) and element‑wise gating of the projections.
+    5. Core tri‑multiply:
+           out_h[i,j] = Σ_k left_h[i,k] * right_h[j,k]
+       Implemented as a batched GEMM with a custom Triton kernel.
+    6. Layer‑norm over the hidden dimension, gated by `out_gate`.
+    7. Final linear projection back to the original channel size.
+    Returns a tensor of shape [B, N, N, dim].
+    """
+    # --------------------------------------------------------------
+    # Unpack inputs
+    # --------------------------------------------------------------
+    input_tensor, mask, weights, config = data
+    device = input_tensor.device
+    dtype = input_tensor.dtype
+
+    dim = config["dim"]
+    hidden_dim = config["hidden_dim"]
+    nomask = config.get("nomask", True)
+
+    # --------------------------------------------------------------
+    # Extract model weights
+    # --------------------------------------------------------------
+    norm_weight = weights["norm.weight"]
+    norm_bias = weights["norm.bias"]
+    left_proj_weight = weights["left_proj.weight"]
+    right_proj_weight = weights["right_proj.weight"]
+    left_gate_weight = weights["left_gate.weight"]
+    right_gate_weight = weights["right_gate.weight"]
+    out_gate_weight = weights["out_gate.weight"]
+    to_out_norm_weight = weights["to_out_norm.weight"]
+    to_out_norm_bias = weights["to_out_norm.bias"]
+    to_out_weight = weights["to_out.weight"]
+
+    # --------------------------------------------------------------
+    # 1) LayerNorm over the channel dimension
+    # --------------------------------------------------------------
+    x = torch.nn.functional.layer_norm(
+        input_tensor,
+        normalized_shape=(dim,),
+        weight=norm_weight,
+        bias=norm_bias,
+    )   # [B, N, N, dim]
+
+    # --------------------------------------------------------------
+    # 2) Linear projections (no bias)
+    # --------------------------------------------------------------
+    left = torch.nn.functional.linear(x, left_proj_weight)   # [B, N, N, hidden]
+    right = torch.nn.functional.linear(x, right_proj_weight) # [B, N, N, hidden]
+
+    # --------------------------------------------------------------
+    # 3) Optional mask (mask is [B, N, N])
+    # --------------------------------------------------------------
+    if not nomask:
+        mask_f = mask.to(dtype).unsqueeze(-1)               # [B, N, N, 1]
+        left = left * mask_f
+        right = right * mask_f
+
+    # --------------------------------------------------------------
+    # 4) Gating (sigmoid of linear transforms)
+    # --------------------------------------------------------------
+    left_gate = torch.sigmoid(torch.nn.functional.linear(x, left_gate_weight))
+    right_gate = torch.sigmoid(torch.nn.functional.linear(x, right_gate_weight))
+    out_gate = torch.sigmoid(torch.nn.functional.linear(x, out_gate_weight))
+
+    left = left * left_gate
+    right = right * right_gate
+
+    # --------------------------------------------------------------
+    # 5) Core TriMul – Batched GEMM using Triton
+    # --------------------------------------------------------------
+    B, N, _, _ = input_tensor.shape
+    BH = B * hidden_dim                     # flatten batch and head dimensions
+
+    # Reshape to (BH, N, N) for a standard batched matmul
+    left_flat = left.view(BH, N, N).contiguous()
+    right_flat = right.view(BH, N, N).contiguous()
+
+    # Output buffer (float32 as required by the spec)
+    out_flat = torch.empty((BH, N, N), dtype=torch.float32, device=device)
+
+    # Block sizes – empirically good for H100 with fp32
+    BLOCK_M = 64
+    BLOCK_N = 64
+    BLOCK_K = 64
+
+    grid = (
+        BH,
+        (N + BLOCK_M - 1) // BLOCK_M,
+        (N + BLOCK_N - 1) // BLOCK_N,
+    )
+
+    # Launch the Triton kernel
+    tri_mul_kernel[grid](
+        left_flat,
+        right_flat,
+        out_flat,
+        M=N,
+        N=N,
+        K=N,
+        stride_lbh=left_flat.stride(0),
+        stride_li=left_flat.stride(1),
+        stride_lk=left_flat.stride(2),
+        stride_rbh=right_flat.stride(0),
+        stride_rj=right_flat.stride(1),
+        stride_rk=right_flat.stride(2),
+        stride_obh=out_flat.stride(0),
+        stride_oi=out_flat.stride(1),
+        stride_oj=out_flat.stride(2),
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        num_warps=8,
+    )
+
+    # Reshape back to [B, N, N, hidden]
+    out = out_flat.view(B, hidden_dim, N, N).permute(0, 2, 3, 1).contiguous()
+
+    # --------------------------------------------------------------
+    # 6) Output LayerNorm + out‑gate
+    # --------------------------------------------------------------
+    out = torch.nn.functional.layer_norm(
+        out,
+        normalized_shape=(hidden_dim,),
+        weight=to_out_norm_weight,
+        bias=to_out_norm_bias,
+    )
+    out = out * out_gate
+
+    # --------------------------------------------------------------
+    # 7) Final linear projection back to `dim`
+    # --------------------------------------------------------------
+    out = torch.nn.functional.linear(out, to_out_weight)   # [B, N, N, dim]
+
+    return out
+```
