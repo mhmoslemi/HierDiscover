@@ -23,6 +23,7 @@ Evaluation diagnostics and isolation:
 """
 
 from __future__ import annotations
+from dataclasses import replace
 import math
 import multiprocessing as mp
 import os
@@ -557,6 +558,9 @@ class GpuMode(Problem):
     # ------------------------------------------------------------------
     def build_prompt(self, parent: ParentContext) -> List[dict]:
         task = trimul if self.problem_type == "trimul" else mla_decode_nvidia
+        if task is trimul and parent.raw_score is None and not parent.code.strip():
+            # TTT-Discover displays a synthetic runtime for the empty seed.
+            parent = replace(parent, raw_score=1_000_000.0)
         state_ctx = render_state_context(
             self.metric_name, task.TARGET, parent, maximize=self.maximize,
         )
