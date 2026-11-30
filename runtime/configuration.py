@@ -963,10 +963,11 @@ def load_config():
 
     # 4) Provide attribute access after the YAML's shared and problem-specific
     # keys have passed their ownership contract.
-    # Resumes must keep the reward units stored in the archive and SPO-RS tracker.
+    # Resumes must keep the reward units stored in the archive and training state.
     from problems.base import ERDOS_REWARD_ANCHORS, TRIMUL_REWARD_POINTS
     reward_task = str(merged.get("problem_type", merged["problem"])).lower()
-    if hybrid_loss:
+    if hybrid_loss or (reward_task == "trimul" and not saved
+                       and advantage_mode in ("entropic", HINGE_MODE)):
         merged["fail_score"] = 0.0
         if reward_task in {"trimul", "mla_decode_nvidia"}:
             merged["score_scale"] = 1500.0 if reward_task == "trimul" else 5000.0
