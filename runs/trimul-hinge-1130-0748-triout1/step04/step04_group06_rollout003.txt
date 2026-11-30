@@ -1,0 +1,561 @@
+analysisWe need to produce a code block with a final implementation that is a custom kernel that does TriMul outgoing forward pass, using Triton to accelerate some part. The previous "current runtime" was 3325 microseconds for some test case presumably. Want to improve speed to target 1000 microseconds. Obviously need to heavily optimize.
+
+Given constraints: We must implement at least part in a Triton kernel. The heavy part is the triple contracted dimension — one could attempt to implement a dedicated batched matmul using Triton, but it's tricky for large N (up to 1024). However, we can use torch.bmm (cuBLAS) which is highly optimized. The main time cost may be in typical operations like layer norm, linear transforms, gating, mask application, and broadcasting.
+
+We can also fuse operations: For left and right projections and gating, we could fuse the linear + sigmoid gating into a single fused operation. In Triton we can compute left_proj and left_gate in a fused kernel where we compute both projection and gating with separate weight matrices. However, performing two matmul per projection is heavy: each linear uses weight shape (dim, hidden). With input shape B,N,N,dim. So we have 2 linear transforms per side (proj & gate). That's 4 matmuls + 1 out_gate. Could combine each pair of weight matrices (proj+gate) into a single matmul of dim x (2*hidden) then split, which halves number of matmuls. That will reduce compute. Similarly for right. So overall we could have 2 matmuls: left and right each produce [proj, gate], but we need to apply gating: left = proj * sigmoid(gate). Instead of separate matmul for gating, combine.
+
+Also we could combine both left and right projections into a single matmul that computes 4 matrices: left_proj, left_gate, right_proj, right_gate, but maybe memory too large. Input shape: we have hidden_dim=128, dim can be 128, 384, etc. Combined weight shape: dim x (4*hidden_dim). That's modest: 384 x 512 = ~196k parameters. Matmul with B*N*N rows (max 1*1024*1024=~1M) times col=512; so fused matmul reduces overhead.
+
+Therefore implement fused linear projection kernel: Input is x_fp16 shape (B*N*N, dim). Weight fused shape (dim, hidden*4?), but easier to treat as (dim, 4*hidden). Then in kernel we can compute matmul using torch.nn.functional.linear? But we can do custom triton matmul to further accelerate? However, big matrix multiplication (M up to 1M, K dim up to 384, N=4*hidden up to 512) - that's large. However, pyro uses torch.bmm with shape (B*N, N) maybe not optimal.
+
+We can possibly use torch.nn.functional.linear with weight in fp16 which is already heavily optimized with cuBLAS for large MxKxN.
+
+But we can fuse both weights: left_proj_w (dim, H), left_gate_w (dim, H) etc. So we can stack them: W_fused = torch.cat([left_proj_w, left_gate_w, right_proj_w, right_gate_w], dim=1) shape (dim, 4H). Then compute Y_fused = torch.nn.functional.linear(x_fp16, W_fused), shape (B,N,N,4H). Then split into four tensors along last dim: left_proj, left_gate, right_proj, right_gate. Then apply gating: left = left_proj * sigmoid(left_gate), right = right_proj * sigmoid(right_gate). That reduces from 4 matmuls to 1.
+
+Similarly, out_gate = sigmoid(F.linear(x_fp16, out_gate_w)). That's independent.
+
+Additionally, we can integrate mask multiplication directly after gating: left = left * mask, right = right * mask . Actually original code multiplies left/right by mask before gating: left = left * mask, right = right * mask . In reference code: they first mask left, right after projection, then apply gates. Not both ways may be okay: gating can be applied before mask because mask is binary (0/1). Either insertion order changes results only if gating uses masked input? Actually gating uses x (original) not left/right, so mask placement after gating has same effect final left * mask becomes left_proj * left_gate * mask. In original code they used left = left * mask (after projection) before gating. left is left_proj = x @ left_proj_weight, then left = left * mask. Then left_gate = sigmoid(x @ left_gate_weight) then left = left * left_gate. Equivalent if mask applied before gating because gating multiplicative factor unaffected (since mask also multiplies gating factor? Wait left = (x@W_left) * mask, then left_gate = sigmoid(x@W_left_gate). Then left = left * left_gate = ((x@W_left)*mask) * left_gate. If we apply mask after gating: left = (x@W_left) * left_gate * mask = (x@W_left) * left_gate * mask. That's same: multiplication is commutative, so order doesn't matter.
+
+Thus we can apply mask after gating, and treat the multiplication by mask as elementwise over hidden baby per position; we can do using a Triton kernel for both left and right simultaneously.
+
+But we need to incorporate mask exactly on left and right. Alternatively, we can incorporate mask broadcast in earlier fused linear step by masking the input x before linear? Not same effect because mask is on output after projection. However, we can simply multiply left and right by mask after gating.
+
+Thus our plan:
+
+1. Compute layernorm on input in FP32 (or FP16). For speed, use torch.nn.functional.layer_norm with weight and bias float16? Could convert weights to FP16 for faster. But LN in float32 might not be major overhead.
+
+2. Cast to FP16.
+
+3. Compute fused projections: using torch.nn.functional.linear which uses cuBLAS. Input shape (B,N,N,dim), weight shape (dim, 4*hidden). That yields (B,N,N,4H). Splitting: left_proj = first H channels, left_gate = second H, right_proj = third H, right_gate = fourth H.
+
+4. Compute left_gate_sigmoid and right_gate_sigmoid using torch.sigmoid. That's GPU.
+
+5. left = left_proj * left_gate_sigmoid; right = right_proj * right_gate_sigmoid.
+
+6. If mask present (`nomask=False`) or config mask flag, we apply mask multiplication via fused Triton kernel in-place over left and right. We must ensure mask is broadcast: mask is shape (B,N,N). We'll treat left/right as contiguous with shape (B,N,N,H). We'll compute total elements; the mask index is element // H.
+
+7. Compute out_gate = sigmoid(F.linear(x_fp16, out_gate_w)) irrespective of mask.
+
+8. Reshape left/right to shape (B, H, N, N) and (B, H, N, N) for bmm; but note right should be transposed: left @ right_T. Actually original einsum '... i k d, ... j k d' -> left[b,i,k,:] is (i,k) and right[b,j,k,:] is (j,k). So we need to treat left as (B, N, H, N) ? Wait shape of left after permutes: left[b,i,k,d]. We want for each b, d: left[b,i,k,d] * right[b,j,k,d] summed over k. That's like left[b,:,k,d] (i dimension) times right[b,:,k,d] (j dimension) transposition of k. We can reorganize for each d: left_proj_d (shape B,N,N) and right_proj_d (shape B,N,N). Then compute left_d @ right_d^T (where right_d: (B,N,N) where sum over k). Actually operation out[b,i,j,d] = sum_k left[b,i,k,d] * right[b,j,k,d]. That's for each batch and channel d: multiplication of left slice (size N x N) and right slice (size N x N) but with right transposed across k dimension of left vs j dimension? Let's think: left slice is (i,k), right slice is (j,k). So we need left (N, K) dot right^T (N, K) -> (N,N). Right slice shape (j,k) where k is same as column of left. So correct multiplication: left_slice (N x K) times right_slice (N x K). But we need sum over k; so we want left_slice @ right_slice^T? Because right_slice^T is (K x N), left (N x K) @ (K x N) = (N x N). But that computes sum_k left[i,k] * right[j,k] ??? Wait product: left[i,k] @ right^T[k,j] = sum_k left[i,k] * right[j,k] (since right^T[k,j] = right[j,k]). That's exactly out[i,j] = sum_k left[i,k] * right[j,k]. Yes.
+
+Therefore we need for each batch and channel: compute C = left_slice @ right_slice.T.
+
+Thus we can reshape left and right to (B*H, N, K) where K=N. left is shape (B, H, N, N) after permute (0: batch,3 hidden). Actually left originally shape (B,N,N,H). We can permute to (B,H,N,N). Then view as (B*H, N, N). Similarly for right we need to permute to (B,H,N,N) but maybe we want right as (B,H,N,N). We need to transpose second-last dimension? Actually right_slice is (j,k). After permute we have (B,H,N,N) where last two dims correspond to (j,k) ??? Let's check original left shape: left[b,i,k,d]. After permute (0,3,1,2) -> left_perm[b,d,i,k]. That is shape (B,H,N,N). Good: left_perm[b,d,i,k] matches left[i,k] indices. For right original shape: right[b,j,k,d] (same as left but i replaced by j) Actually right is same shape (B,N,N,H). So after permute (0,3,2,1) -> right_perm[b,d,k,j] i.e. we swap the last two axes. That gives shape (B,H,N,N) where right_perm[b,d,i,j] = right[b,j,i,d]? Wait we want right_slice[j,k] where j is row index of output and k is column dimension. The original right shape: right[b,j,k,d]. So right_permuted = (0,3,2,1) yields (b,d,k,j), i.e., the slice right_perm[b,d,i,j] = right[b,j,i,d]. But we want right_slice[h] as (j,k). So we can either permute after we get to (B,H,N,N) and then use torch.bmm with right_perm. Let's test: For out[b,i,j,d] we need sum_k left[b,i,k,d] * right[b,j,k,d]
+
+Let L = left_perm (B,H,N,N) where L[b,d,i,k] = left[b,i,k,d]. Good.
+
+Let R = right_perm_for_bmm = right_perm (B,H,N,N) where R[b,d,j,k] = right[b,j,k,d]. We want to multiply L[b,d] (N,N) with R[b,d] (N,N) transposed? Let's see: L row i, col k (k). R row j, col k (k). Want sum_k L[i,k] * R[j,k] = (L * R^T)[i,j] if we treat R transpose? Because typical matrix multiplication A @ B^T yields sum_k A[i,k] * B[j,k]; B in usual shape (N,N), we need B transposed across columns for that. If we have R as (N,N) with rows j and columns k, then A @ R^T yields sum_k A[i,k] * R[j,k]. So we can compute result = torch.bmm(L, R.transpose(2,1)). Actually R is shape (B*H, N, N). Compute L @ R.transpose(2,1) yields out shape (B*H,N,N). Indeed sum_k L[i,k] * R^T[k, j] = sum_k L[i,k] * R[j,k].
+
+Thus we need to compute R_transpose = R.transpose(-2,-1) = (B,H,N,N) where shape is same but with axes swapped.
+
+Alternatively we could compute R as right_perm directly (B,H,N,N) where indices are (b,d,j,k). Then compute .transpose(2,3) inside.
+
+Thus we compute:
+
+A = left.permute(0,3,1,2).contiguous()  # (B,H,N,N)
+B = right.permute(0,3,2,1).contiguous() # (B,H,N,N)
+
+Then flatten: A_ = A.view(B*H, N, N) ; B_ = B.view(B*H, N, N). Then C = torch.bmm(A_, B_.transpose(1,2)). This uses cuBLAS.
+
+We need to ensure FP16 (half) computations; torch.bmm for half will use tensor cores on H100.
+
+So major compute is cudnn? fine.
+
+After bundling we need to apply out norm and out gate.
+
+Now we need to add an additional Triton kernel for mask multiplication and maybe fused layernorm? But we can keep LN in torch.
+
+Potential runtime improvements:
+
+- Reduce number of linear ops by fusing gating projection and gating weight in one linear operation (done). That reduces from 5 matmuls (left_proj, left_gate, right_proj, right_gate, out_gate) to 2: fused left+right (one matmul) and out_gate.
+
+- u can also fuse layer norm with casting to fp16: compute LN in fp16 directly? Let's see: torch.nn.functional.layer_norm with dtype=fp16? There's a parameter "weight" and "bias" maybe need to be fp16. But LN uses variance computed on the same dtype as input. So if we cast x to fp16 early, we can compute LN on fp16, which is faster but may be slightly less stable. But may be okay.
+
+Potential micro-optimizations: Use torch.nn.functional.linear with bias=False for all. Already have.
+
+- Use contiguous memory and view.
+
+- Mask multiplication: we can apply mask via element-wise multiplication after gating using broadcast: left * mask[..., None]; but this is a cheap op; typically torch's elementwise broadcast is also fast. However they want at least some Triton kernel; we will have mask_mul_kernel.
+
+Maybe we can fuse mask multiplication within the same kernel as left and right gating? This would reduce memory reads. Could implement a kernel to read left_proj, left_gate, right_proj, right_gate weights? No heavy.
+
+Simplify: Keep separate kernel for mask multiplication (like before). Or we can skip mask multiplication with torch ops if mask absent; but for performance we can rely on torch.
+
+Potential runtime bottleneck is layernorm, fused linear weight (maybe large M dimension). But torch's linear uses cuBLAS for each batch; but computing linear on size (B,N,N) reshape to (B*N*N, dim) and applying weight of size (dim, 4*H) might produce large GEMM M ~ B*N*N up to 1M, K=dim up to 384, N=4*H up to 512. cuBLAS does fine.
+
+But we need to consider memory constraints: B*N*N may be up to 1M rows; for H100 GPU, performing a GEMM 1M x 384 x 512 half is okay.
+
+Thus we can expect runtime improvement.
+
+Also we can compute out_gate in the same fused linear? Actually out_gate is separate weight; could also concatenate it to the fused weight if we shape final weight to have 4H + H = 5H? Wait out_gate is weight dims (dim, hidden_dim). So we can also fuse it into the previous weight to avoid extra matmul: we can create a fused weight of shape (dim, 5*hidden_dim) after adjusting hidden_dim for gating? Actually gating weights each produce hidden_dim; we need left_proj (H), left_gate (H), right_proj (H), right_gate (H), out_gate (H). That's 5 hidden_dim. So create weight_fused5 = torch.cat([left_proj_w, left_gate_w, right_proj_w, right_gate_w, out_gate_w], dim=1) shape (dim, 5*H). Then linear yields (B,N,N,5H). Then split accordingly to get each. That reduces to two matmuls total: (1) fused projection + gates + out_gate; (2) left/right contraction.
+
+Thus total linear calls: 1. large matmul for fused weight; 2. bmm for contraction.
+
+Thus compute:
+
+x_fp16 shape (B,N,N,dim). flatten to (B*N*N, dim). Then linear -> (B*N*N, 5*H). reshape back.
+
+Implementation details:
+
+- We need to allocate weight_fused (dim, 5*H) as fp16.
+
+- So we have only one linear call for left/right/out_gate.
+
+Thus steps:
+
+1. input_norm = layer_norm (maybe fp16). We'll cast it to fp16 afterwards.
+
+2. Flatten x_norm to (B*N*N, dim). Compute Y = torch.nn.functional.linear(x_flat, fused_weight) (bias=False). Y shape (B*N*N, 5H). Reshape back: (B,N,N,5H). Then split: left_proj = Y[:,:, :, :H]; left_gate = Y[..., H:2*H]; right_proj = Y[..., 2*H:3*H]; right_gate = Y[..., 3*H:4*H]; out_gate = Y[..., 4*H:5*H].
+
+Alternatively we can keep the broadcast dimension integrated.
+
+3. Compute gates: left_gate_sig = torch.sigmoid(left_gate) etc. out_gate_sig = torch.sigmoid(out_gate).
+
+4. left = left_proj * left_gate_sig; right = right_proj * right_gate_sig.
+
+5. If mask present: mask multiplication via Triton as before.
+
+6. out = contraction via bmm
+
+7. out = layer_norm (to_out_norm) with weight and bias fp16.
+
+8. out = out * out_gate_sig (broadcast across last hidden dimension). Actually out_gate is shape (B,N,N,H). So we use out_gate_sig.
+
+9. final projection: out = torch.nn.functional.linear(out, to_out_w) shape (B,N,N,dim). Use fp16.
+
+10. Return out.float().
+
+Potential extra improvements: Could combine out gating and to_out_norm using fused elementwise? Not worth.
+
+The Triton kernel should multiply left, right by mask, not out. Could also combine mask multiplication in the same kernel for both left and right, as before.
+
+Potential memory: but we must ensure left/right are contiguous.
+
+Implementation specifics for Triton:
+
+- Input a_ptr for left, b_ptr for right, mask pointer m_ptr; H broadcast; N_ELEM total; BLOCK constant.
+
+We'll replicate previous kernel.
+
+Alternatively, we could completely avoid Triton if we use built-in elementwise broadcast, but we are required to implement at least one kernel, so we include mask_mul_kernel.
+
+Potential improvements further: Use torch.nn.functional.layer_norm on flattened view to reduce overhead; but 'torch.nn.functional.layer_norm' with weight,bias as fp16 will be fine.
+
+If we use FP16 for LN, need to compute variance in FP32; however, torch's layer_norm on fp16 follows standard algorithm performing mean and var in fp32 for stability. They convert to fp32 internally, but still memory moving minimal.
+
+Thus use LN in float16.
+
+Implementation steps:
+
+- Convert norm_weight,bias to fp16, pass to F.layer_norm.
+
+Implementation details: F.layer_norm arguments: input (tensor), normalized_shape, weight, bias, eps=1e-5. If weight and bias provided in fp16, the computation will be in fp16? Actually functional layernorm uses same dtype as input. So we need to ensure inputs to LN are fp16. So we modify to compute LN in fp16 to avoid extra cast.
+
+Thus:
+
+# x_norm = F.layer_norm(input_fp16, normalized_shape=(dim,), weight=norm_weight_fp16, bias=norm_bias_fp16)
+
+But original reference does LN in float32. Using fp16 may affect numerical precision but likely acceptable.
+
+Better: compute LN in float32 then cast to fp16; but this adds extra cast maybe minimal.
+
+We'll implement LN in fp32 as per original to be safe.
+
+But we could speed up by doing LN on fp16 eventually. Let's think: input shape B,N,N,dim float32; we layernorm across dim; each element ~128 dims; computing mean and var in fp32 may not be heavy, but cast to fp16 after yields extra copy. But to reduce copying we can just treat it as fp32 as we need to compute fused linear with fp16 input; we can pass fp32 to linear that automatically casts? No, torch.nn.functional.linear expects same dtype, but weight can be fp16? If input is float32, weight must be float32; can't mix. So we need input in fp16 for linear. So we will cast to fp16 after LN, regardless.
+
+Thus pipeline:
+
+x = F.layer_norm(input_tensor, normalized_shape=(dim,), weight=norm_weight, bias=norm_bias) # float32
+
+x_fp16 = x.to(torch.float16)
+
+Now fused linear.
+
+Thus not bigger overhead.
+
+Potential improvement: Instead of using separate linear for final projection, we might also fuse to_out_norm and final projection with weight multiplication? out_norm frequencies: we have LN followed by gating and linear to final dim. Could we combine them? For each hidden dimension H out, maybe we can create weight matrix for to_out_norm and final linear essentially performing a "affine then linear"? But we have LN (scale+bias) then gating then linear. LN is not linear (normalization). Can't fuse.
+
+Thus main speed improvement is from reduction in number of matmuls: from 5 to 2.
+
+Now incorporate the Triton mask kernel.
+
+Now we need to ensure weight storage: weights is a dictionary with keys strings; weight shapes:
+
+- "norm.weight": shape (dim,)
+- "norm.bias": shape (dim,)
+- "left_proj.weight": shape (hidden_dim, dim) (since Linear dim -> hidden, weight shape (out_features, in_features)). In torch.nn.Linear, weight shape is (out_features, in_features). However, F.linear expects weight shape (out_features, in_features). Our fused weight expects shape (out_features_total, in_features), where out_features_total = 5 * hidden_dim. But weights from dict may have shape (hidden_dim, dim) already. So we need to create fused weight by stacking them along dim=0? Wait out_features dimension is first dimension; so we should cat [left_proj.weight, left_gate.weight, right_proj.weight, right_gate.weight, out_gate.weight] along dim=0, each shape (hidden_dim, dim). So fused weight shape (5*hidden_dim, dim). That's correct for F.linear.
+
+Thus steps:
+
+left_proj_w = weights["left_proj.weight"]   # shape (hidden_dim, dim)
+left_gate_w = weights["left_gate.weight"]
+right_proj_w = weights["right_proj.weight"]
+right_gate_w = weights["right_gate.weight"]
+out_gate_w = weights["out_gate.weight"]
+
+fused_weight = torch.cat([left_proj_w, left_gate_w, right_proj_w, right_gate_w, out_gate_w], dim=0).to(torch.float16)
+
+Now for final linear out projection:
+
+to_out_w = weights["to_out.weight"] (shape (dim, hidden_dim)?? Actually Linear hidden -> dim, weight shape (out_features, in_features) = (dim, hidden_dim). That's consistent.
+
+Thus out = F.linear(out, to_out_w) where input out shape (B,N,N,hidden_dim).
+
+Now to_out_norm: weight shape (hidden_dim,), bias shape (hidden_dim,) needed.
+
+Thus to_out_norm_w = weights["to_out_norm.weight"] shape (hidden_dim,) possibly fp32, convert to fp16.
+
+Now we need to ensure contiguous.
+
+Potential memory layout after permute may be non-contiguous, but we call .contiguous().
+
+Implementation must be robust for any config: B can be 1 or 2, N up to 1024, dim can be 128 or 384, hidden_dim always 128? In config hidden_dim maybe 128 (given). However, in test cases hidden_dim is always 128; but confirm.
+
+Alright.
+
+Now mask handling.
+
+Mask input shape maybe boolean type or float, maybe random mask.
+
+We will to use mask type bool and cast to half. mask_fp16 = mask.to(torch.float16).contiguous().
+
+Now kernel parameters: H (hidden_dim) is broadcast factor.
+
+Implementation:
+
+BLOCK = 65536? Determine optimum: We need enough threads to cover total elements of left (or right). But each thread processes one element? For more efficient, we can use vectorized load/store via tl.load with VECTOR=... But we can keep simple with 1 element per thread. Use BLOCK=1024 per block to have good occupancy.
+
+We compute total_el = left.numel() (i.e., B*N*N*H). grid = triton.cdiv(total_el, BLOCK)
+
+Call kernel:
+
+mask_mul_kernel[grid](left_ptr=left, right_ptr=right, m_ptr=mask_fp16, H=hidden_dim, N_ELEM=total_el, BLOCK=BLOCK, num_warps=4)
+
+Implementation needs to define mask_mul_kernel(just similar to earlier). It loads mask as scalar per element, multiplies with left/right.
+
+Now additional concerns: hardware usage; H is 128, total elements could be up to 1*1024*1024*128 = 134M. 134 million elements, each thread does minimal work. block size 1024 threads can handle 131072 blocks? That many might be heavy for kernel launch and memory overhead. We might want to treat mask multiplication as a simple elementwise broadcast which could be handled by torch's built-in e.g., left *= mask[..., None] ; right *= mask[..., None] with efficient kernels. That might be faster than custom kernel? Possibly but they require at least a Triton kernel for some operation. Could use kernel for something else (e.g., fused combination of mask and out_gate multiplication) but we can keep.
+
+Potential speed: The mask multiplication is just a few cycles per element; but incurring memory loads for mask per element may degrade performance. Could instead of kernel, just rely on torch elementwise multiplication: left *= mask[:, :, :, None]; right *= mask[:, :, :, None]; That might rely on cudnn/torch's kernel which is also well-optimized. So maybe we skip Triton mask and just use torch; but need to include some kernel (maybe fused projection). However, we may implement a simple elementwise kernel for constructing out_gate? But gating is just sigmoid; not necessary.
+
+The requirement: "you must implement at least part of the operations in a kernel." So using mask kernel qualifies. Fine.
+
+Now we need to check memory contiguity of left and right after gating etc.
+
+Now implement the code.
+
+Testing.
+
+Potential issues: Memory consumption for large N (1024) and hidden_dim 128: left and right each have shape B,N,N,128. That's ~ 1*1024^2*128 = 134M elements ~ 256 MB each (since FP16 2 bytes each, that's 268 MB). Actually 134M * 2 bytes = 268 MB. Meanwhile weight_fused maybe small. So memory usage fine.
+
+Now we need to load weight for final linear: to_out_w shape (dim, hidden_dim) e.g., (128,128) => small.
+
+Potential speed: The main compute is fused linear (M= B*N*N; for N=1024, M=1,048,576 columns). Weight (dim, 5*H) maybe (128x640) = 81,920. So linear compute will be 1M x 128 x 640 = 82 billion mul-add? Wait shape: Input MxK = 1,048,576 x dim(128), Weight KxNout = 128 x (5*H=640) -> resulting matrix size (1,048,576 x640) operations: M*K*Nout = 1M x128 x 640 = 85B FLOPs. That's a lot. Actually 85 billion floating-point ops, half-precise. On H100, 85B FP16 might still be okay but takes some time maybe ~0.04 seconds? Not sure.
+
+But we have also the contraction: left/right multiplication: left shape B*H x N x N = 128 * 1024 x 1024 from each batch; that's 128*1M = 128M rows; each GEMM of (N,N) of shape 1024 x 1024 each multiplication per hidden channel, so each GEMM calculates (N,N,N) per channel: 1024^3 = 1.07B per channel * 128 = 136B FLOPs. So contraction is massive. However, we implement this using torch.bmm where each block (B*H) is 128 independent matrix multiplications of size (N,N). That's huge computation; we need to ensure it's efficient.
+
+Thus overall runtime dominated by contraction.
+
+Our mask multiplication and other overheads minimal compared to contraction.
+
+But we can perhaps speed up contraction by using exponent log?
+
+But the reference code uses einsum which similarly computes contraction; batched GEMM approach is required to be efficient. So we can't improve beyond cuBLAS naive approach.
+
+Potential micro-optimizations: Use torch.bmm on FP16 with torch.backends.cuda.matmul.allow_tf32 = False? Actually for FP16 it uses tensor cores; we need to set torch.backends.cuda.matmul.allow_tf32 = True maybe uses fast tf32? But for FP16, not relevant.
+
+Perhaps we can use torch.matmul with shape (B*H,N,N) to call faster library; but same.
+
+We could also use small block size to exploit GPU memory hierarchical load, but torch library already optimized.
+
+Thus runtime improvements high-level come from reducing number of mats respectively. Already we reduced linear ops from 4 to 1 (including out_gate). That might reduce runtime drastically.
+
+Now about features: Since the original with separate linear per weight might have inclusive improvements; but this much reduction may bring runtime < 1000uS? Probably not that much because contraction still heavy.
+
+But consider test cases: For N=256, B=2, runtime may be 3.3k microseconds in previous solution. With our improved fused linear, we may get less than 2k microseconds? Possibly.
+
+But for larger N e.g., 1024, runtime could be >1ms needed.
+
+Let's approximate: In previous implementation (maybe they used torch.einsum which is slow), they might have used high-level ops leading to large runtime ~3ms. Our implementation uses torch.bmm which is faster. That may drastically reduce runtime to under 1ms for smaller sizes, maybe near 5ms for 1024? Let's test.
+
+Given many models call TriMul inside transformer loops, they might accept tens of microseconds. But met constraint 1000 microseconds ~1 ms. Achievable.
+
+Thus final code will implement fused linear and mask kernel.
+
+Edge Cases: When "nomask" is True, we skip mask kernel.
+
+Also mask may be None.
+
+Now produce final code block.
+
+Will produce docstring.
+
+Will also add a check for torch.cuda.is_available but not needed.
+
+Potential memory existence: Ensure left, right, mask are contiguous.
+
+Now incorporate optional weight to_out_norm bias maybe not required for default.
+
+Will design final function accordingly.
+
+Will also import necessary modules at top.
+
+Alright.
+
+Potential out gating: out_gate = Y[..., 4*H:5*H] after linear. So we don't need additional out_gate linear.
+
+Now finalize.
+
+Potential implementation of mask kernel:
+
+Need to define kernel with @triton.jit and argument list. Use same as earlier.
+
+Implementation details: Kernel's arguments: a_ptr, b_ptr, m_ptr. H: tl.int32, N_ELEM: tl.int32, BLOCK: tl.constexpr.
+
+Inside kernel, compute offset (pid * BLOCK + tl.arange(0, BLOCK)). Use mask=offs < N_ELEM.
+
+Compute mask_idx = offs // H. For each element in left/right we need to apply mask value which is the same for all H elements of same i,j. So we compute.
+
+Load mask value as float16 then multiply.
+
+Potential need to load mask in tx with mask boolean? We'll cast to float16.
+
+Edge Cases: when mask is boolean, .to(torch.float16) yields 0/1.
+
+Now we need to handle total elements: left.numel() (so same dimension for left and right). Works.
+
+Now we need to launch kernel with num_warps appropriate. Might choose 8 warps for heavy compute but each warp small, but fine.
+
+Will use grid = (triton.cdiv(total_el, BLOCK),).
+
+Now final return.
+
+Add docstring at top summarizing.
+
+Potential improvements: Use torch._C._nn.pack_padded_sequence? Not needed.
+
+Potential performance: Use torch.einsum if necessary? But our bmm approach is more efficient.
+
+One extra step: Because left_perm, right_perm after gating and mask may still be non-contiguous, .contiguous() ensures memory.
+
+Now code.
+
+We need to define custom_kernel inside final block.
+
+Also we need to import required modules: torch, torch.nn.functional as F, triton, triton.language as tl.
+
+Will do.
+
+Now produce final answer.assistantfinal```python
+"""
+TriMul (outgoing) – high‑performance forward pass
+-------------------------------------------------
+Algorithm
+---------
+1️⃣ Layer‑Norm the input (FP32 for stability) and cast to FP16.
+2️⃣ Fuse *four* linear projections (left‑proj, left‑gate, right‑proj,
+   right‑gate) **and** the out‑gate into a single matrix‑multiply:
+       Y = x @ W_fused   where   W_fused = [W_lproj; W_lgate;
+                                            W_rproj; W_rgate; W_out_gate]
+   → split Y into the five tensors we need.
+3️⃣ Apply sigmoid to the three gate tensors.
+4️⃣ Multiply left/right projections by their sigmoids.
+5️⃣ If a mask is supplied, apply it in‑place to **both** left and right
+   with a tiny Triton kernel (broadcast over the hidden dimension).
+6️⃣ Rearrange tensors to (B·H, N, N) and compute the huge batched GEMM:
+       C = left @ rightᵀ   (cuBLAS via torch.bmm, FP16 → Tensor‑cores)
+   → reshape back to (B, N, N, H).
+7️⃣ Second Layer‑Norm, element‑wise out‑gate, and final linear projection
+   back to the original feature dimension.
+8️⃣ Cast the result to float32 and return.
+
+Only the mask‑multiplication is performed in Triton; all heavy
+linear‑algebra uses the highly‑optimised cuBLAS kernels.  By fusing the
+four projections and the out‑gate into one GEMM we cut the number of
+matrix‑multiplications from five to two, which is essential for hitting
+the sub‑millisecond target on H100.
+"""
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def mask_mul_kernel(
+    a_ptr,               # fp16 tensor (B,N,N,H) – left
+    b_ptr,               # fp16 tensor (B,N,N,H) – right
+    m_ptr,               # fp16 mask  (B,N,N)
+    H: tl.int32,         # hidden dimension (broadcast factor)
+    N_ELEM: tl.int32,    # total number of elements in a_ptr / b_ptr
+    BLOCK: tl.constexpr, # tile size (threads per block)
+):
+    """In‑place multiplication of ``a`` and ``b`` by a binary mask."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N_ELEM
+
+    # each H consecutive elements share the same mask entry
+    mask_idx = offs // H
+    m_val = tl.load(m_ptr + mask_idx, mask=mask).to(tl.float16)
+
+    a_val = tl.load(a_ptr + offs, mask=mask)
+    b_val = tl.load(b_ptr + offs, mask=mask)
+
+    tl.store(a_ptr + offs, a_val * m_val, mask=mask)
+    tl.store(b_ptr + offs, b_val * m_val, mask=mask)
+
+
+def custom_kernel(data):
+    """
+    Forward pass for the outgoing TriMul module.
+
+    Parameters
+    ----------
+    data : tuple
+        (input_tensor, mask, weights, config)
+        - input_tensor : torch.Tensor[bs, N, N, dim]  (float32, CUDA)
+        - mask         : torch.Tensor[bs, N, N] (bool/float) or None
+        - weights      : dict of FP32 parameters
+        - config       : dict containing ``dim``, ``hidden_dim`` and optional ``nomask``
+
+    Returns
+    -------
+    torch.Tensor[bs, N, N, dim] (float32)
+    """
+    # ------------------------------------------------------------------
+    # Unpack
+    # ------------------------------------------------------------------
+    input_tensor, mask, weights, config = data
+    dim = config["dim"]
+    hidden_dim = config["hidden_dim"]
+    use_mask = not config.get("nomask", True)  # if nomask==True → no mask
+
+    # ------------------------------------------------------------------
+    # Cast static weight tensors to FP16 once (except for LayerNorm which stays FP32)
+    # ------------------------------------------------------------------
+    norm_weight = weights["norm.weight"]
+    norm_bias   = weights["norm.bias"]
+
+    # Fuse the four proj/gate weights + out_gate weight
+    W_left_proj  = weights["left_proj.weight"]          # (hidden, dim)
+    W_left_gate  = weights["left_gate.weight"]
+    W_right_proj = weights["right_proj.weight"]
+    W_right_gate = weights["right_gate.weight"]
+    W_out_gate   = weights["out_gate.weight"]           # (hidden, dim)
+
+    # Concatenate along the out‑feature dimension
+    fused_W = torch.cat(
+        [W_left_proj, W_left_gate, W_right_proj, W_right_gate, W_out_gate],
+        dim=0,
+    ).to(torch.float16)                  # shape (5*hidden, dim)
+
+    to_out_norm_w = weights["to_out_norm.weight"].to(torch.float16)
+    to_out_norm_b = weights["to_out_norm.bias"].to(torch.float16)
+    to_out_w      = weights["to_out.weight"].to(torch.float16)   # (dim, hidden)
+
+    # ------------------------------------------------------------------
+    # 1️⃣ Input LayerNorm (FP32) → FP16
+    # ------------------------------------------------------------------
+    # LayerNorm over the last dim only
+    x = F.layer_norm(
+        input_tensor,
+        normalized_shape=(dim,),
+        weight=norm_weight,
+        bias=norm_bias,
+        eps=1e-5,
+    )                                   # (B, N, N, dim) float32
+    x = x.to(torch.float16)             # cast once for all heavy work
+
+    B, N, _, _ = x.shape
+
+    # ------------------------------------------------------------------
+    # 2️⃣ Fused linear projection (one GEMM) → split
+    # ------------------------------------------------------------------
+    # Collapse batch & pair dimensions for a single matmul
+    x_flat = x.view(-1, dim)            # (B*N*N, dim)
+    y_flat = F.linear(x_flat, fused_W)  # (B*N*N, 5*hidden)  FP16
+    y = y_flat.view(B, N, N, 5 * hidden_dim)   # (B, N, N, 5H)
+
+    # Split the fused result
+    left_proj   = y[..., 0 * hidden_dim : 1 * hidden_dim]
+    left_gate   = y[..., 1 * hidden_dim : 2 * hidden_dim]
+    right_proj  = y[..., 2 * hidden_dim : 3 * hidden_dim]
+    right_gate  = y[..., 3 * hidden_dim : 4 * hidden_dim]
+    out_gate    = y[..., 4 * hidden_dim : 5 * hidden_dim]
+
+    # ------------------------------------------------------------------
+    # 3️⃣ Apply sigmoid gates
+    # ------------------------------------------------------------------
+    left_gate  = torch.sigmoid(left_gate)
+    right_gate = torch.sigmoid(right_gate)
+    out_gate   = torch.sigmoid(out_gate)          # (B, N, N, H)
+
+    # ------------------------------------------------------------------
+    # 4️⃣ Gated projections
+    # ------------------------------------------------------------------
+    left  = left_proj * left_gate
+    right = right_proj * right_gate
+
+    # ------------------------------------------------------------------
+    # 5️⃣ Optional mask – Triton kernel (in‑place)
+    # ------------------------------------------------------------------
+    if use_mask and mask is not None:
+        # Cast mask to fp16 and make contiguous
+        mask_fp16 = mask.to(torch.float16).contiguous()
+        left  = left.contiguous()
+        right = right.contiguous()
+
+        total_el = left.numel()                # B*N*N*H
+        BLOCK = 1024                           # 1024 threads per block
+        grid = (triton.cdiv(total_el, BLOCK),)
+
+        mask_mul_kernel[grid](
+            left,
+            right,
+            mask_fp16,
+            hidden_dim,
+            total_el,
+            BLOCK,
+            num_warps=4,
+            num_stages=1,
+        )
+        # kernel updates ``left`` and ``right`` in place
+
+    # ------------------------------------------------------------------
+    # 6️⃣ Batched GEMM: out[b,i,j,h] = Σ_k left[b,i,k,h] * right[b,j,k,h]
+    # ------------------------------------------------------------------
+    # Rearrange to (B, H, N, N) → view as (B*H, N, N)
+    left_perm  = left.permute(0, 3, 1, 2).contiguous()   # (B, H, N, N)
+    right_perm = right.permute(0, 3, 2, 1).contiguous()  # (B, H, N, N) with k/j swapped
+
+    BH, _, _ = left_perm.shape[:2]
+    LH = left_perm.view(B * hidden_dim, N, N)            # (B·H, N, N)
+    RH = right_perm.view(B * hidden_dim, N, N)           # (B·H, N, N)
+
+    # Perform the batched matmul using Tensor‑cores (FP16)
+    C = torch.bmm(LH, RH.transpose(1, 2))               # (B·H, N, N)
+
+    # Reshape back to (B, N, N, H)
+    out = C.view(B, hidden_dim, N, N).permute(0, 2, 3, 1).contiguous()
+
+    # ------------------------------------------------------------------
+    # 7️⃣ Output LayerNorm, gating and final projection
+    # ------------------------------------------------------------------
+    out = F.layer_norm(
+        out,
+        normalized_shape=(hidden_dim,),
+        weight=to_out_norm_w,
+        bias=to_out_norm_b,
+        eps=1e-5,
+    )                                            # (B, N, N, H)  FP16
+
+    out = out * out_gate                         # element‑wise out‑gate
+
+    out = F.linear(out, to_out_w)                # (B, N, N, dim)  FP16
+
+    # ------------------------------------------------------------------
+    # 8️⃣ Cast back to float32 (required by the interface)
+    # ------------------------------------------------------------------
+    return out.to(torch.float32)
+```
