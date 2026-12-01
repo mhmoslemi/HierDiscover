@@ -12,7 +12,6 @@ from torch.nn import functional as F
 
 
 ATTENTION_AND_HEAD_TARGETS = r"(?:.*\.(?:q_proj|k_proj|v_proj|o_proj)|lm_head)"
-PARAMETERS_PER_RANK = 41_074_624
 
 
 def _gate_up_views(tensor, interleaved):
@@ -219,7 +218,12 @@ def install_shared_expert_lora(model, rank, alpha, dropout, *, expert_chunk_toke
             rank, alpha, dropout, module.gate_up_proj.device)
         module.forward = MethodType(routed_forward, module)
 
-    expected = PARAMETERS_PER_RANK * rank
+    hidden = config.hidden_size
+    expert_per_layer = 3 * (hidden + config.num_local_experts * config.intermediate_size)
+    attention_per_layer = 4 * hidden + 2 * config.head_dim * (
+        config.num_attention_heads + config.num_key_value_heads)
+    head = hidden + config.vocab_size
+    expected = rank * (config.num_hidden_layers * (expert_per_layer + attention_per_layer) + head)
     actual = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
     if actual != expected:
         raise RuntimeError(f"GPT-OSS shared LoRA expected {expected:,} trainable weights, found {actual:,}")

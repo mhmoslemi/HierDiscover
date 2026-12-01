@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-_GPT_OSS_120B_MODEL_BASENAME = "gpt-oss-120b"
+PACKED_GPT_OSS_PROFILES = frozenset({"gpt-oss-20b", "gpt-oss-120b"})
 
 
 def _profile_default(merged, key, value, explicit_keys):
@@ -20,9 +20,9 @@ def _model_basename(model_name):
 def _coder_model_profile(model_name):
     """Return the automatic runtime contract for explicitly supported coders."""
     basename = _model_basename(model_name)
-    if basename == _GPT_OSS_120B_MODEL_BASENAME:
+    if basename in PACKED_GPT_OSS_PROFILES:
         return {
-            "name": "gpt-oss-120b",
+            "name": basename,
             "native_context": 131_072,
             "max_output": 131_072,
             "reasoning_effort": "high",
@@ -40,7 +40,8 @@ def _coder_vllm_persistent_workers(cfg):
     """Release coder engines when requested, or for GPT-OSS adapter training."""
     if bool(getattr(cfg, "reload_coder_between_phases", False)):
         return 0
-    if (str(getattr(cfg, "coder_model_profile", "")) == "gpt-oss-120b" and not bool(getattr(cfg, "no_train", False))):
+    if (getattr(cfg, "coder_model_profile", "") in PACKED_GPT_OSS_PROFILES
+            and not bool(getattr(cfg, "no_train", False))):
         return 0
     return None
 

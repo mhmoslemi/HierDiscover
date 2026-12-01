@@ -45,7 +45,7 @@ from diagnostics.console import (
 )
 from diagnostics.evaluation_progress import CpuEvaluationProgress, write_progress_line
 from models.coder_profiles import (
-    _coder_model_profile as _coder_model_profile,
+    PACKED_GPT_OSS_PROFILES, _coder_model_profile as _coder_model_profile,
     _coder_vllm_persistent_workers, _model_basename as _model_basename,
 )
 from runtime.configuration import (
@@ -3908,7 +3908,7 @@ def _main(trainer_startup):
         f"top_k={getattr(cfg, 'sampling_top_k', None)}, "
         f"min_p={getattr(cfg, 'sampling_min_p', None)}")
     print(f"Max seq length:     {cfg.max_seq_length}")
-    if getattr(cfg, "coder_model_profile", "") == "gpt-oss-120b":
+    if getattr(cfg, "coder_model_profile", "") in PACKED_GPT_OSS_PROFILES:
         fused_attention_label = ('GPT-OSS sink-aware Unsloth path (generic Flash-SDPA prohibited)')
     else:
         fused_attention_label = ("on" if cfg.fused_long_attention else "off")
@@ -3949,7 +3949,7 @@ def _main(trainer_startup):
         backend = load_backend(cfg.backend, cfg)
         model, tokenizer = backend.load()
     effective_4bit = bool(getattr(cfg, "effective_load_in_4bit", cfg.load_in_4bit))
-    if getattr(cfg, "coder_model_profile", "") == "gpt-oss-120b":
+    if getattr(cfg, "coder_model_profile", "") in PACKED_GPT_OSS_PROFILES:
         training_precision = "original packed MXFP4 (no NF4 re-quantization)"
     else:
         training_precision = ("BitsAndBytes 4-bit" if effective_4bit else "checkpoint/default precision")

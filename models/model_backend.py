@@ -5,6 +5,7 @@ import os
 import torch
 import weakref
 import diagnostics.terminal_output as _terminal_output
+from models.coder_profiles import PACKED_GPT_OSS_PROFILES
 
 
 setting_log_only = getattr(
@@ -732,7 +733,7 @@ def _configure_exact_long_training(model, cfg):
 
 def _validate_gpt_oss_training_attention(model, cfg):
     """Refuse attention backends that drop GPT-OSS's pretrained semantics."""
-    if str(getattr(cfg, "coder_model_profile", "")) != "gpt-oss-120b":
+    if getattr(cfg, "coder_model_profile", "") not in PACKED_GPT_OSS_PROFILES:
         return
 
     config = getattr(model, "config", None)
@@ -781,7 +782,7 @@ def _validate_gpt_oss_training_attention(model, cfg):
 
 def _require_packed_mxfp4_training_runtime(cfg):
     """Fail before model loading if exact GPT-OSS training is unavailable."""
-    if str(getattr(cfg, "coder_model_profile", "")) != "gpt-oss-120b":
+    if getattr(cfg, "coder_model_profile", "") not in PACKED_GPT_OSS_PROFILES:
         return
 
     # The training-capable path decodes per layer from Mxfp4ExpertParam.
@@ -843,8 +844,8 @@ class UnslothBackend(_ModelPlacementBackend):
             self.cfg, prequantized_bnb=prequantized_bnb)
         self.cfg.effective_load_in_4bit = use_4bit
         packed_mxfp4 = bool(
-            str(getattr(self.cfg, "coder_model_profile", ""))
-            == "gpt-oss-120b" and not use_4bit)
+            getattr(self.cfg, "coder_model_profile", "") in PACKED_GPT_OSS_PROFILES
+            and not use_4bit)
         shared_lora = packed_mxfp4 and bool(getattr(self.cfg, "gpt_oss_shared_lora", False))
         if packed_mxfp4:
             from models.gpt_oss_training import preserve_mxfp4_allocation_errors
@@ -925,7 +926,7 @@ class UnslothBackend(_ModelPlacementBackend):
                 if hardware_profile == "H100" else None,
                 reentrant_expert_tiles=stream_h100_experts)
         set_gradient_checkpointing(model, False)
-        if str(getattr(self.cfg, "coder_model_profile", "")) == "gpt-oss-120b":
+        if getattr(self.cfg, "coder_model_profile", "") in PACKED_GPT_OSS_PROFILES:
             from models.gpt_oss_training import install_attention_layout_guards
             install_attention_layout_guards(model)
             print("[memory] GPT-OSS compiled rotary/flex attention: "
@@ -973,8 +974,7 @@ class UnslothBackend(_ModelPlacementBackend):
                 hardware_profile="H100", stage="trainer CPU offload")
             return
         if (not getattr(self, "_trainer_is_offloaded", False)
-                and str(getattr(self.cfg, "coder_model_profile", ""))
-                == "gpt-oss-120b"):
+                and getattr(self.cfg, "coder_model_profile", "") in PACKED_GPT_OSS_PROFILES):
             from models.gpt_oss_training import release_checkpoint_workspaces
             release_checkpoint_workspaces()
         if host_admission is not None:

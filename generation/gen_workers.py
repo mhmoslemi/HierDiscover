@@ -1,9 +1,8 @@
 """
 Persistent multi-GPU rollout generation pool.
 
-HF runs one persistent worker process per GPU. vLLM runs one persistent engine
-per configured GPU group; every engine can use tensor and pipeline parallelism
-instead of loading a complete copy of a large model on every GPU. Each worker:
+HF runs one persistent worker process per GPU. vLLM can shard an engine
+across a GPU group or run multiple independent engines on a card. Each worker:
   - loads either a plain Transformers model or a vLLM engine
   - applies the current LoRA adapter saved by the trainer
   - generates its share of rollouts in batches
@@ -68,6 +67,7 @@ import time
 import traceback
 import multiprocessing as mp
 
+from models.coder_profiles import PACKED_GPT_OSS_PROFILES, _model_basename
 from runtime.gpu_runtime import (
     _estimated_weight_gib,
     uses_bounded_gpt_oss_repack,
@@ -803,7 +803,7 @@ def gpt_oss_coder_engine_options(total_rollouts, *, use_cuda_graphs=False):
 
 
 def rollout_engine_options(cfg):
-    return dict(
+    options = dict(
         vllm_gpu_memory_utilization=float(cfg.vllm_gpu_memory_utilization),
         vllm_enforce_eager=cfg.vllm_enforce_eager,
         vllm_enable_prefix_caching=cfg.vllm_enable_prefix_caching,
@@ -813,6 +813,9 @@ def rollout_engine_options(cfg):
         vllm_runtime_reserve_gib=float(cfg.vllm_runtime_reserve_gib),
         hardware_profile=cfg.hardware_profile,
     )
+    if getattr(cfg, "vllm_replicas_per_gpu", 1) > 1:
+        options["vllm_replicas_per_gpu"] = cfg.vllm_replicas_per_gpu
+    return options
 
 
 def _vllm_engine_kwargs(model_name, max_seq_length, load_in_4bit,
@@ -858,20 +861,14 @@ def _vllm_engine_kwargs(model_name, max_seq_length, load_in_4bit,
         "tensor_parallel_size": int(tensor_parallel_size),
         "pipeline_parallel_size": int(pipeline_parallel_size),
     }
-    if "gpt-oss-120b" in str(model_name).lower():
-        # vLLM's default safetensors strategy prefetches the complete
-        # checkpoint into the OS page cache when the Hugging Face cache is on
-        # NFS/Lustre.  That adds roughly another 61 GiB of host-memory pressure
-        # while this model's QLoRA trainer is already offloaded to CPU, and the
-        # scheduler can SIGKILL the parent even though the TP=4 engine fits on
-        # the GPUs.  Lazy mmap loading keeps those cache pages reclaimable and
-        # disables the eager network-filesystem prefetch without changing the
-        # weights or quantization used by vLLM.
+    bounded_repack = uses_bounded_gpt_oss_repack(model_name, quantization)
+    if bounded_repack or "gpt-oss-120b" in str(model_name).lower():
+        # Avoid eagerly prefetching the entire checkpoint from NFS/Lustre
+        # while the trainer's weights are parked in host RAM.
         kwargs["safetensors_load_strategy"] = "lazy"
-        if uses_bounded_gpt_oss_repack(model_name, quantization):
-            # Loaded inside each engine process (also under spawn/TP), so the
-            # bounded conversion runs where the weights are actually loaded.
-            kwargs["worker_cls"] = "vllm_compat.gpt_oss_worker.GptOssWorker"
+    if bounded_repack:
+        # Install bounded conversion and shared LoRA support inside the engine.
+        kwargs["worker_cls"] = "vllm_compat.gpt_oss_worker.GptOssWorker"
     if int(tensor_parallel_size) > 1:
         # LoRA work is otherwise repeated on every TP rank. Sharding it also
         # avoids a large adapter-side memory spike on wide models.
@@ -913,17 +910,14 @@ def _vllm_engine_kwargs(model_name, max_seq_length, load_in_4bit,
             for key in ("max_lora_rank", "max_loras", "max_cpu_loras",
                         "fully_sharded_loras"):
                 kwargs.pop(key, None)
-    if hardware_profile == "B200_full_ram":
-        basename = str(model_name).rstrip("/").rsplit("/", 1)[-1].lower()
-        if basename == "gpt-oss-120b":
+    if _model_basename(model_name) in PACKED_GPT_OSS_PROFILES:
+        if hardware_profile == "B200_full_ram":
             # B200's automatic FlashInfer/TRTLLM path downloads kernels at
             # startup; bundled FlashAttention (FA4 on SM100) works offline.
             attention = dict(kwargs.get("attention_config") or {})
             attention.setdefault("backend", "FLASH_ATTN")
             kwargs["attention_config"] = attention
-    elif hardware_profile in HOPPER_GPU_MEMORY_GIB:
-        basename = str(model_name).rstrip("/").rsplit("/", 1)[-1].lower()
-        if basename == "gpt-oss-120b":
+        elif hardware_profile in HOPPER_GPU_MEMORY_GIB:
             # Hopper's bundled FA3 supports GPT-OSS's learned attention sinks.
             attention = dict(kwargs.get("attention_config") or {})
             attention.setdefault("backend", "FLASH_ATTN")
@@ -1862,7 +1856,7 @@ def _cap_vllm_utilization_for_gpus(utilization, gpu_ids, *, reserve_gib,
 class GenerationPool:
     """
     Manages persistent generation processes. HF uses one engine per GPU. vLLM
-    partitions gpu_ids into TP*PP groups and loads one sharded engine per group.
+    partitions gpu_ids into TP*PP groups. Unsharded engines may share a card.
 
     backend="hf" preserves the original Transformers workers. backend="vllm"
     uses vLLM for rollout inference while keeping exactly the same queue API.
@@ -1887,7 +1881,8 @@ class GenerationPool:
                  vllm_staged_loading=False,
                  vllm_log_path=None, vllm_engine_options=None,
                  vllm_base_policy_only=False,
-                 hardware_profile="RTX6000"):
+                 hardware_profile="RTX6000",
+                 vllm_replicas_per_gpu=1):
         self.model_name = model_name
         self.hardware_profile = hardware_profile
         requested_num_gpus = int(num_workers)
@@ -2006,6 +2001,12 @@ class GenerationPool:
             tp, pp = 1, 1
             gpu_groups = [[gpu_id] for gpu_id in self.gpu_ids]
 
+        replicas_per_gpu = int(vllm_replicas_per_gpu)
+        if replicas_per_gpu != 1:
+            if self.backend != "vllm" or tp * pp != 1 or replicas_per_gpu < 1:
+                raise ValueError("Sharing a GPU requires unsharded vLLM engines")
+            gpu_groups *= replicas_per_gpu
+
         # Jobs are distributed over independent engines, not over TP ranks.
         self.num_workers = len(gpu_groups)
         self.tensor_parallel_size = int(tp)
@@ -2074,8 +2075,7 @@ class GenerationPool:
         throughput = self.backend == "vllm" and uses_throughput_profile(hardware_profile)
         self._worker_options = {
             "lora_rank": int(lora_rank),
-            "gpu_memory_utilization": float(
-                self.vllm_gpu_memory_utilization),
+            "gpu_memory_utilization": self.vllm_gpu_memory_utilization / replicas_per_gpu,
             "enforce_eager": effective_enforce_eager,
             "enable_prefix_caching": bool(vllm_enable_prefix_caching),
             "gen_micro_batch": self.gen_micro_batch,
@@ -2113,17 +2113,22 @@ class GenerationPool:
         self._ready_worker_ids = set()
 
         # Large first loads are optionally serialized by independent engine.
-        # This prevents concurrent checkpoint materialization/page-cache spikes
-        # from exhausting host RAM before steady-state GPU residency is reached.
+        # Colocated engines must also profile available memory one at a time.
         staged = bool(
-            self.backend == "vllm" and self.vllm_staged_loading
+            self.backend == "vllm" and (self.vllm_staged_loading or replicas_per_gpu > 1)
             and self.num_workers > 1)
         mode = " one at a time" if staged else ""
         setting_log_only(f"[pool] loading {self.num_workers} {self.backend} engine(s){mode} "
                          f"for {self.model_name} (TP={tp}, PP={pp}) on "
                          f"{requested_num_gpus} GPU(s) ...", flush=True)
         self._staged_loading = staged
-        self._start_workers(range(self.num_workers), initial=True)
+        try:
+            self._start_workers(range(self.num_workers), initial=True)
+        except BaseException:
+            # A colocated sibling may already be resident if spawning fails.
+            if replicas_per_gpu > 1:
+                self.shutdown()
+            raise
         self.sleep_supported = bool(
             self.backend == "vllm" and self.sleep_requested
             and self.persistent_workers > 0
@@ -3166,6 +3171,7 @@ class PhasedVLLMGenerationPool:
             engines = cards // (tp * pp) if tp > 0 else 1
             if (self._shared_gpt_oss and engines > 1
                     and uses_throughput_profile(self._pool_kwargs.get("hardware_profile"))
+                    and self._pool_kwargs.get("vllm_replicas_per_gpu", 1) == 1
                     and self._pool_kwargs.get("vllm_staged_loading")):
                 # Reserve a complete model's host footprint for each parallel
                 # load in addition to the small per-rank staging estimate.

@@ -12,6 +12,7 @@ import numpy as np
 
 from config_validation import uses_ttt_policy_loss
 from diagnostics.console import setting_log_only
+from models.coder_profiles import PACKED_GPT_OSS_PROFILES
 from runtime.configuration import (
     SPO_RS_CLIP_EPSILON_DEFAULT, SPO_RS_CLIP_EPSILON_HIGH_DEFAULT,
     SPO_RS_CLIP_EPSILON_LOW_DEFAULT,
@@ -1560,8 +1561,8 @@ class ProcessDistributedTrainer:
             for example in copied:
                 example["_cooperative_overflow"] = bool(
                     int(example["prompt_ids"].shape[1] + example["response_ids"].shape[1]) >= overflow_floor)
-        # GPT-OSS-120B's attention sinks and sliding attention require independent batch rows.
-        shared_prefix_packing = getattr(self.cfg, "coder_model_profile", "") != "gpt-oss-120b"
+        # GPT-OSS's attention sinks and sliding attention require independent batch rows.
+        shared_prefix_packing = getattr(self.cfg, "coder_model_profile", "") not in PACKED_GPT_OSS_PROFILES
         for example in copied:
             example["_shared_prefix_packing_allowed"] = shared_prefix_packing
 

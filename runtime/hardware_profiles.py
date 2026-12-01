@@ -4,6 +4,8 @@ from itertools import zip_longest
 import os
 from pathlib import Path
 
+from models.coder_profiles import PACKED_GPT_OSS_PROFILES
+
 
 B200_MODEL_DIR = Path("/root/nas/Mohammad/models")
 HOPPER_GPU_MEMORY_GIB = {"H100": 80.0, "H200": 140.0}
@@ -14,8 +16,9 @@ def uses_throughput_profile(profile):
 
 
 def local_checkpoint(model_name, profile):
-    if profile == "B200_full_ram" and str(model_name).lower() == "openai/gpt-oss-120b":
-        path = B200_MODEL_DIR / "gpt-oss-120b"
+    owner, _, name = str(model_name).lower().partition("/")
+    if profile == "B200_full_ram" and owner == "openai" and name in PACKED_GPT_OSS_PROFILES:
+        path = B200_MODEL_DIR / name
         if path.is_dir():
             print(f"[hardware] local checkpoint: {path}")
             return str(path)

@@ -25,7 +25,8 @@ from runtime.hardware_profiles import (
 
 from prompts.base import UPSTREAM_COMMIT
 from models.coder_profiles import (
-    _apply_coder_model_profile, _model_basename, _resolve_coder_token_limits,
+    PACKED_GPT_OSS_PROFILES, _apply_coder_model_profile, _model_basename,
+    _resolve_coder_token_limits,
 )
 from training.exact_overflow import (
     _clear_exact_sharded_recovery, _infer_exact_sharded_recovery, _read_exact_sharded_recovery,
@@ -634,11 +635,18 @@ def load_config():
     if not isinstance(coder_name, str) or not coder_name.strip():
         raise ValueError("coder_model_name must be a non-empty checkpoint name or path")
     coder_name = local_checkpoint(coder_name.strip(), merged["hardware_profile"])
-    if not _model_basename(coder_name).startswith("gpt-oss-"):
+    coder_basename = _model_basename(coder_name)
+    if not coder_basename.startswith("gpt-oss-"):
         raise ValueError("coder_model_name must select a GPT-OSS checkpoint")
+    if saved:
+        saved_basename = _model_basename(saved["coder_model_name"])
+        if ({saved_basename, coder_basename} <= PACKED_GPT_OSS_PROFILES
+                and saved_basename != coder_basename):
+            raise ValueError("--resume requires the same GPT-OSS model size as the saved run")
     merged["coder_model_name"] = coder_name
     _apply_coder_model_profile(merged, profile_explicit_keys)
-    if merged.get("coder_model_profile") == "gpt-oss-120b":
+    packed_gpt_oss = merged.get("coder_model_profile") in PACKED_GPT_OSS_PROFILES
+    if packed_gpt_oss:
         # Saved attention-only runs keep their original parameter/optimizer layout.
         merged["gpt_oss_shared_lora"] = (
             bool(saved.get("gpt_oss_shared_lora", False)) if resume_dir is not None
@@ -840,12 +848,12 @@ def load_config():
         print("[backend] GPT-OSS Unsloth BNB checkpoints require the patched "
               f"expert loader; switching {requested_backend} -> "
               f"{merged['backend']}")
-    if merged.get("coder_model_profile") == "gpt-oss-120b":
+    if packed_gpt_oss:
         if bool(merged.get("load_in_4bit", False)):
             raise ValueError(
-                "GPT-OSS-120B uses packed MXFP4 for LoRA training. Set load_in_4bit: false.")
+                f"{coder_basename.upper()} uses packed MXFP4 for LoRA training. Set load_in_4bit: false.")
         if merged["backend"] != "unsloth":
-            raise ValueError("GPT-OSS-120B aligned training requires backend: unsloth")
+            raise ValueError(f"{coder_basename.upper()} aligned training requires backend: unsloth")
     training_memory_fraction = float(merged.get("training_memory_fraction", 0.80))
     if not 0.0 < training_memory_fraction <= 0.90:
         raise ValueError("training_memory_fraction must be in (0, 0.90]")
@@ -861,13 +869,12 @@ def load_config():
     if not merged["no_train"]:
         process_backend_supported = (
             merged["backend"] == "hf"
-            or (merged["backend"] == "unsloth"
-                and merged.get("coder_model_profile") == "gpt-oss-120b"))
+            or (merged["backend"] == "unsloth" and packed_gpt_oss))
         if (len(training_gpu_ids) < 1 or not process_backend_supported
                 or generation_backend != "vllm"):
             raise ValueError(
                 "Training requires vLLM generation and at least one training GPU "
-                "with an HF LoRA or GPT-OSS-120B packed-MXFP4 Unsloth replica on each GPU.")
+                "with an HF LoRA or packed-MXFP4 GPT-OSS Unsloth replica on each GPU.")
 
     if (resume_dir is not None and not merged["no_train"]
             and _uses_replayable_policy_update(advantage_mode)):
@@ -906,6 +913,7 @@ def load_config():
     # If a complete model plus one full-context request would not fit per
     # replica, turn the replica factor into PP so the weights and KV cache are
     # sharded across the exact same GPU inventory.
+    replicas_per_gpu = 1
     if generation_backend == "vllm":
         automatic_runtime_reserve = vllm_runtime_reserve_gib(
             token_scoring=not bool(merged["no_train"]),
@@ -919,6 +927,9 @@ def load_config():
         known_heads = detect_attention_heads(coder_name)
         layout = derive_vllm_parallel_layout(
             merged, roles, memory, known_heads, model_name=coder_name)
+        replicas_per_gpu = layout.replicas_per_gpu
+        # Each co-resident engine needs the same allowance for scoring scratch.
+        merged["vllm_runtime_reserve_gib"] *= replicas_per_gpu
         if (merged["hardware_profile"] in HOPPER_GPU_MEMORY_GIB
                 and advantage_mode == LLM_CRITIC_MODE
                 and layout.tensor_parallel_size * layout.pipeline_parallel_size > 1):
@@ -935,6 +946,9 @@ def load_config():
                   f"the {layout.budget_gib:.1f} GiB vLLM budget; using one "
                   f"sharded engine with TP={layout.tensor_parallel_size}, "
                   f"PP={layout.pipeline_parallel_size}")
+        elif replicas_per_gpu > 1:
+            print(f"[config] {len(gpu_ids)} rollout GPUs host {layout.replicas} "
+                  f"vLLM replicas ({replicas_per_gpu} per GPU)")
         elif layout.replicas > 1:
             print(f"[config] {len(gpu_ids)} rollout GPUs form {layout.replicas} "
                   f"parallel vLLM replicas at compatible "
@@ -945,7 +959,8 @@ def load_config():
                   f"about {layout.unsharded_stage_required_gib:.1f} GiB/GPU "
                   f"within the {layout.budget_gib:.1f} GiB budget")
 
-    for note in resolve_memory_settings(merged, roles, memory, model_name=coder_name):
+    for note in resolve_memory_settings(
+            merged, roles, memory, model_name=coder_name, replicas_per_gpu=replicas_per_gpu):
         print(f"[memory] auto: {note}")
 
     if (merged.get("problem") in {"ac1", "ac2"}
@@ -984,6 +999,8 @@ def load_config():
                                           else ERDOS_REWARD_ANCHORS[reward_task])
     merged["target_modules"] = tuple(merged["target_modules"])
     cfg = SimpleNamespace(**merged)
+    if replicas_per_gpu > 1:
+        cfg.vllm_replicas_per_gpu = replicas_per_gpu
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
     if cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation:
         _isolated_ac1_cpu_pairs(cfg)
@@ -1001,7 +1018,8 @@ def load_config():
             raise ValueError(
                 f"num_gpus={cfg.num_gpus} cannot form complete vLLM groups of "
                 f"TP={resolved_tp} * PP={pp}")
-        print(f"[config] vLLM engines: {int(cfg.num_gpus or 0) // engine_gpus} "
+        replicas = replicas_per_gpu * (int(cfg.num_gpus or 0) // engine_gpus)
+        print(f"[config] vLLM engines: {replicas} "
               f"replica(s), TP={resolved_tp}, PP={pp}, "
               f"{engine_gpus} GPU(s)/engine")
     merged["_resume_dir"] = str(resume_dir) if resume_dir is not None else None

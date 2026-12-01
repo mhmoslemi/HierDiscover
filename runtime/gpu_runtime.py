@@ -16,6 +16,7 @@ import re
 import subprocess
 from typing import Dict, Iterable, List, Optional
 
+from models.coder_profiles import _model_basename
 from runtime.hardware_profiles import HOPPER_GPU_MEMORY_GIB
 
 
@@ -122,6 +123,7 @@ class VLLMParallelLayout:
     replicas: int
     unsharded_stage_required_gib: float
     budget_gib: float
+    replicas_per_gpu: int = 1
 
 
 def query_gpu_memory() -> Dict[int, GPUMemory]:
@@ -201,6 +203,9 @@ def _known_vllm_runtime_weight_floor_gib(model_name: str) -> Optional[float]:
 
 def _kv_bytes_per_token(model_name: str) -> int:
     name = str(model_name or "").lower()
+    if _model_basename(name) == "gpt-oss-20b":
+        # 12 full-attention layers, 8 KV heads of width 64, BF16 keys and values.
+        return 24_576
     if "gpt-oss" in name:
         # GPT-OSS alternates 18 full-attention layers with 18 locally banded
         # layers (window 128). Only the full-attention half grows linearly with
@@ -285,16 +290,17 @@ def _resolved_vllm_utilization(raw_value, total_gib: float,
 
 
 def _effective_vllm_budget_gib(cfg: dict, total_gib: float,
-                               utilization: float) -> float:
+                               utilization: float, *, replicas_per_gpu: int = 1) -> float:
     """Mirror GenerationPool's allocator cap during layout planning."""
     reserve = max(0.0, float(cfg.get("vllm_runtime_reserve_gib", 0.0) or 0.0))
     return min(float(total_gib) * float(utilization),
-               max(0.0, float(total_gib) - reserve))
+               max(0.0, float(total_gib) - reserve * replicas_per_gpu))
 
 
 def uses_bounded_gpt_oss_repack(model_name, quantization=None) -> bool:
     """Single contract shared by layout admission and the actual worker."""
-    return ("gpt-oss-120b" in str(model_name).lower()
+    return (("gpt-oss-120b" in str(model_name).lower()
+             or _model_basename(model_name) == "gpt-oss-20b")
             and str(quantization or "").strip().lower()
             in ("", "auto", "none", "mxfp4", "gpt_oss_mxfp4"))
 
@@ -334,7 +340,8 @@ def _minimum_vllm_gib_per_gpu(cfg: dict, model_name: str, parallel_size: int) ->
 
 
 def resolve_memory_settings(cfg: dict, roles: GPURoles,
-                            memory: Dict[int, GPUMemory], *, model_name: str) -> List[str]:
+                            memory: Dict[int, GPUMemory], *, model_name: str,
+                            replicas_per_gpu: int = 1) -> List[str]:
     """Resolve auto knobs in-place and return human-readable decisions.
 
     These are admission limits, not promises that arbitrary generated programs
@@ -380,8 +387,9 @@ def resolve_memory_settings(cfg: dict, roles: GPURoles,
         notes.append(
             f"vLLM layout budget={effective_budget:.1f} GiB/GPU after "
             f"{reserve_gib:.1f} GiB runtime reserve")
+    engine_budget = effective_budget / replicas_per_gpu
     kv_budget = max(
-        0.0, effective_budget - weight_gib_per_gpu - 4.0)
+        0.0, engine_budget - weight_gib_per_gpu - 4.0)
     estimated_sequences = int(kv_budget / max(kv_gib_per_seq_gpu, 0.01))
     # A synthetic fallback keeps auto knobs deterministic on CPU-only hosts,
     # but it is not evidence for rejecting a run. Hard admission failures are
@@ -392,7 +400,7 @@ def resolve_memory_settings(cfg: dict, roles: GPURoles,
             f"{model_name} is estimated to require at least "
             f"{required:.1f} GiB per generation GPU for one "
             f"{max_len}-token request, but the vLLM budget is "
-            f"{effective_budget:.1f} GiB. "
+            f"{engine_budget:.1f} GiB. "
             "Use a checkpoint-native/explicit vllm_quantization, reduce "
             "max_seq_length, choose generation_backend=hf, or provide a "
             "larger compatible TP*PP group.")
@@ -561,7 +569,7 @@ def derive_vllm_parallel_layout(cfg: dict, roles: GPURoles,
     first one whose model and minimum KV-cache estimate fit becomes the engine
     size; all remaining cards form independent replicas.  Only when no
     compatible TP group fits do the remaining cards become pipeline stages.
-    In every case ``replicas * TP * PP`` consumes the exact GPU inventory.
+    On B200, a full GPT-OSS-20B replica can share its card with another replica.
     """
     num_gpus = len(roles.generation)
     max_compatible_tp = derive_vllm_tensor_parallel_size(
@@ -601,10 +609,21 @@ def derive_vllm_parallel_layout(cfg: dict, roles: GPURoles,
             replicas = num_gpus // candidate_tp
             break
 
+    replicas_per_gpu = 1
+    if (tp == pp == 1 and cfg.get("hardware_profile") == "B200_full_ram"
+            and _model_basename(model_name) == "gpt-oss-20b"
+            and uses_bounded_gpt_oss_repack(model_name, cfg.get("vllm_quantization"))):
+        shared_budget = _effective_vllm_budget_gib(cfg, min_total, util, replicas_per_gpu=2)
+        if 2 * required <= shared_budget:
+            replicas_per_gpu = 2
+            replicas *= replicas_per_gpu
+            budget = shared_budget
+
     return VLLMParallelLayout(
         tensor_parallel_size=tp,
         pipeline_parallel_size=pp,
         replicas=replicas,
         unsharded_stage_required_gib=required,
         budget_gib=budget,
+        replicas_per_gpu=replicas_per_gpu,
     )
