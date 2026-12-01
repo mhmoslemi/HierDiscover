@@ -4,9 +4,9 @@ set -eu
 # Resolve project paths from the repository root.
 CDPATH= cd -- "$(dirname -- "$0")/../.."
 config_path="${TTT_CONFIG:-configs/erdos.yaml}"
-export AVAILABLE_GPUS=5,6
+export AVAILABLE_GPUS=7
 export TTT_LAUNCH_ADVANTAGE_DEFAULT=entropic
-export TRIOUT=1  # Directory label only.
+export TRIOUT=2  # Directory label only.
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
