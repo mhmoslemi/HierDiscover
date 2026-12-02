@@ -1984,7 +1984,9 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
 
     if getattr(cfg, "os_scheduled_cpu_evaluation", False):
         n_reward_workers = max(1, rollout_count)
-        memory_limit_bytes = _automatic_sandbox_memory_limit_bytes(n_reward_workers)
+        memory_limit_bytes = (
+            None if getattr(cfg, "cpu_pool_eval", False)
+            else _automatic_sandbox_memory_limit_bytes(n_reward_workers))
 
         def evaluate(text, parent_ctx, **answer_options):
             return problem.compute_reward(
@@ -3843,7 +3845,9 @@ def _main(trainer_startup):
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
-    if cfg.os_scheduled_cpu_evaluation:
+    if getattr(cfg, "cpu_pool_eval", False):
+        evaluation_mode = "OS-scheduled, one sandbox per rollout with inherited CPU settings"
+    elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
     elif cfg.isolate_eval and cfg.problem == "ac1":
         unit = "CPU" if cfg.eval_cpus == 1 else "CPU pair"
@@ -4282,7 +4286,12 @@ def _main(trainer_startup):
             vllm_staged_loading=cfg.vllm_staged_loading,
             vllm_log_path=vllm_log_path,
         )
-        if getattr(model, "_ttt_gpt_oss_shared_lora", False):
+        shared_lora = getattr(model, "_ttt_gpt_oss_shared_lora", False)
+        unsharded_20b = (
+            cfg.hardware_profile == "B200_full_ram" and cfg.generation_backend == "vllm"
+            and getattr(cfg, "coder_model_profile", None) == "gpt-oss-20b"
+            and cfg.vllm_tensor_parallel_size == cfg.vllm_pipeline_parallel_size == 1)
+        if shared_lora or unsharded_20b:
             from generation.gen_workers import gpt_oss_coder_engine_options
             capture_rollouts = cfg.groups_per_step * cfg.group_size
             if cfg.hardware_profile in HOPPER_GPU_MEMORY_GIB and cfg.gen_micro_batch > 0:
@@ -4290,6 +4299,9 @@ def _main(trainer_startup):
             pool_options["vllm_engine_options"] = gpt_oss_coder_engine_options(
                 capture_rollouts,
                 use_cuda_graphs=uses_throughput_profile(cfg.hardware_profile),
+                shared_lora=shared_lora,
+                rollout_workers=(cfg.num_gpus if unsharded_20b else 0),
+                micro_batch=cfg.gen_micro_batch,
             )
         if cfg.generation_backend == "vllm":
             from runtime.host_memory import HostMemoryAdmission

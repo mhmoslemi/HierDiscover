@@ -117,10 +117,12 @@ class Problem(ABC):
         self.eval_cpus = int(self.cfg.get("eval_cpus", 1))
         if self.eval_cpus < 1:
             raise ValueError("eval_cpus must be >= 1")
-        # H100 schedules sandboxes without pinning, but native thread pools
-        # still have to fit inside each sandbox's address-space limit.
-        self.sandbox_max_cpus = (
-            1 if self.cfg.get("os_scheduled_cpu_evaluation") else self.eval_cpus)
+        if self.cfg.get("cpu_pool_eval"):
+            self.sandbox_max_cpus = None
+        else:
+            # The legacy H100 mode sizes native thread pools to fit its RAM cap.
+            self.sandbox_max_cpus = (
+                1 if self.cfg.get("os_scheduled_cpu_evaluation") else self.eval_cpus)
 
     # ---- prompt / sandbox program / scoring (subclasses implement) ----
     @abstractmethod

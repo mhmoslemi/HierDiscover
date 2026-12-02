@@ -628,6 +628,10 @@ def load_config():
     merged.pop("measure_entropy", None)
     merged["no_train"] = bool(args.no_train)
     merged["isolate_eval"] = bool(args.isolate_eval or ydict.get("isolate_eval"))
+    if "cpu_pool_eval" in ydict:
+        merged["cpu_pool_eval"] = ydict["cpu_pool_eval"]
+    else:
+        merged.pop("cpu_pool_eval", None)
     merged["eval_progress_interval_s"] = ydict.get(
         "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
     merged.pop("coder_retry", None)
@@ -752,7 +756,8 @@ def load_config():
     available_gpu_ids = parse_gpu_ids(inventory_value, field=inventory_source)
     roles = allocate_gpu_roles(
         available_gpu_ids, merged["problem"], merged.get("problem_type"))
-    os_scheduled_cpu_evaluation = merged["hardware_profile"] == "H100" and not roles.gpu_problem
+    os_scheduled_cpu_evaluation = not roles.gpu_problem and (
+        merged.get("cpu_pool_eval", False) or merged["hardware_profile"] == "H100")
     if merged["isolate_eval"] and roles.gpu_problem:
         if str(merged.get("problem_type") or "").lower() == "trimul":
             # run.sh enables CPU isolation for ordinary problems. TriMul has
@@ -913,7 +918,6 @@ def load_config():
     # If a complete model plus one full-context request would not fit per
     # replica, turn the replica factor into PP so the weights and KV cache are
     # sharded across the exact same GPU inventory.
-    replicas_per_gpu = 1
     if generation_backend == "vllm":
         automatic_runtime_reserve = vllm_runtime_reserve_gib(
             token_scoring=not bool(merged["no_train"]),
@@ -927,9 +931,6 @@ def load_config():
         known_heads = detect_attention_heads(coder_name)
         layout = derive_vllm_parallel_layout(
             merged, roles, memory, known_heads, model_name=coder_name)
-        replicas_per_gpu = layout.replicas_per_gpu
-        # Each co-resident engine needs the same allowance for scoring scratch.
-        merged["vllm_runtime_reserve_gib"] *= replicas_per_gpu
         if (merged["hardware_profile"] in HOPPER_GPU_MEMORY_GIB
                 and advantage_mode == LLM_CRITIC_MODE
                 and layout.tensor_parallel_size * layout.pipeline_parallel_size > 1):
@@ -946,9 +947,6 @@ def load_config():
                   f"the {layout.budget_gib:.1f} GiB vLLM budget; using one "
                   f"sharded engine with TP={layout.tensor_parallel_size}, "
                   f"PP={layout.pipeline_parallel_size}")
-        elif replicas_per_gpu > 1:
-            print(f"[config] {len(gpu_ids)} rollout GPUs host {layout.replicas} "
-                  f"vLLM replicas ({replicas_per_gpu} per GPU)")
         elif layout.replicas > 1:
             print(f"[config] {len(gpu_ids)} rollout GPUs form {layout.replicas} "
                   f"parallel vLLM replicas at compatible "
@@ -959,8 +957,7 @@ def load_config():
                   f"about {layout.unsharded_stage_required_gib:.1f} GiB/GPU "
                   f"within the {layout.budget_gib:.1f} GiB budget")
 
-    for note in resolve_memory_settings(
-            merged, roles, memory, model_name=coder_name, replicas_per_gpu=replicas_per_gpu):
+    for note in resolve_memory_settings(merged, roles, memory, model_name=coder_name):
         print(f"[memory] auto: {note}")
 
     if (merged.get("problem") in {"ac1", "ac2"}
@@ -999,8 +996,6 @@ def load_config():
                                           else ERDOS_REWARD_ANCHORS[reward_task])
     merged["target_modules"] = tuple(merged["target_modules"])
     cfg = SimpleNamespace(**merged)
-    if replicas_per_gpu > 1:
-        cfg.vllm_replicas_per_gpu = replicas_per_gpu
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
     if cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation:
         _isolated_ac1_cpu_pairs(cfg)
@@ -1018,7 +1013,7 @@ def load_config():
             raise ValueError(
                 f"num_gpus={cfg.num_gpus} cannot form complete vLLM groups of "
                 f"TP={resolved_tp} * PP={pp}")
-        replicas = replicas_per_gpu * (int(cfg.num_gpus or 0) // engine_gpus)
+        replicas = int(cfg.num_gpus or 0) // engine_gpus
         print(f"[config] vLLM engines: {replicas} "
               f"replica(s), TP={resolved_tp}, PP={pp}, "
               f"{engine_gpus} GPU(s)/engine")
