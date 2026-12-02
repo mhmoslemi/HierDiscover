@@ -24,23 +24,23 @@ With dx = 2.0 / n_points:
 
 The evaluation computes: C₅ = max(np.correlate(h, 1-h, mode="full") * dx)
 
-Smaller sequences with less than 1k samples are preferred - they are faster to optimize and evaluate.
+Smaller sequences with less than 2500 samples are preferred - they are faster to optimize and evaluate.
 
 **Lower C₅ values are better** - they provide tighter upper bounds on the Erdős constant.
 
 ## Budget & Resources
-- **Time budget**: 1000s for your code to run
+- **Time budget**: 1800s for your code to run
 - **CPUs**: 2 available
 
 ## Rules
-- Define `run(seed=42, budget_s=1000, **kwargs)` that returns `(h_values, c5_bound, n_points)`
+- Define `run(seed=42, budget_s=1800, **kwargs)` that returns `(h_values, c5_bound, n_points)`
 - Use scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math
 - Make all helper functions top level, no closures or lambdas
 - No filesystem or network IO
 - `evaluate_erdos_solution()` and `initial_h_values` (an initial construction, if available) are pre-imported
 - Your function must complete within budget_s seconds and return the best solution found
 
-**Lower is better**. Current record: C₅ ≤ 0.38092. Our goal is to find a construction that shows C₅ ≤ 0.38080.
+**Lower is better**. Current record: C₅ ≤ 0.38086. Our goal is to find a construction that shows C₅ ≤ 0.38085.
 
 {state_ctx}
 {construction_section}

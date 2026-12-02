@@ -36,4 +36,4 @@ mkdir -p "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" \
     "$FLASHINFER_WORKSPACE_BASE" "$MPLCONFIGDIR"
 
 exec python3 runtime/run_supervisor.py -- python3 orchestrator.py \
-    --config "$config_path" --fused-long-attention "$@"
+    --config "$config_path" --coder-model-name openai/gpt-oss-20b --fused-long-attention "$@"
