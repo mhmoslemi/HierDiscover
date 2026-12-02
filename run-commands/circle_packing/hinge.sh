@@ -4,7 +4,7 @@ set -eu
 # Resolve project paths from the repository root.
 CDPATH= cd -- "$(dirname -- "$0")/../.."
 config_path="${TTT_CONFIG:-configs/circle_packing.yaml}"
-export AVAILABLE_GPUS=6
+export AVAILABLE_GPUS=6,7
 export TTT_LAUNCH_ADVANTAGE_DEFAULT=hinge
 export TRIOUT=1  # Directory label only.
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
@@ -36,4 +36,4 @@ mkdir -p "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" \
     "$FLASHINFER_WORKSPACE_BASE" "$MPLCONFIGDIR"
 
 exec python3 runtime/run_supervisor.py -- python3 orchestrator.py \
-    --config "$config_path" --coder-model-name openai/gpt-oss-20b --fused-long-attention "$@"
+    --config "$config_path" --fused-long-attention "$@"
