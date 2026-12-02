@@ -27,10 +27,12 @@ def local_checkpoint(model_name, profile):
 
 def hardware_profile(value):
     name = str(value).strip().upper()
-    if name == "B200_FULL_RAM":
+    # B300 uses the same runtime policy, including every B200-specific path.
+    if name in {"B200", "B200_FULL_RAM", "B300", "B300_FULL_RAM"}:
         return "B200_full_ram"
     if name != "RTX6000" and name not in HOPPER_GPU_MEMORY_GIB:
-        raise ValueError("hardware_profile must be RTX6000, B200_full_ram, H100, or H200")
+        raise ValueError(
+            "hardware_profile must be RTX6000, B200_full_ram, B300_full_ram, H100, or H200")
     return name
 
 

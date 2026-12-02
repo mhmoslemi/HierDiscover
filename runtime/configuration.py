@@ -160,8 +160,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "erdos, erdos-c4, ac1, ac2, denoising, gpu_mode.")
     p.add_argument("--config", default=None, help="Explicit path to a YAML config (overrides the --problem lookup).")
     p.add_argument("--hardware-profile", type=hardware_profile, default=None,
-                   metavar="{RTX6000,B200_full_ram,H100,H200}",
-                   help="Override the YAML hardware profile for this launch.")
+                   metavar="{RTX6000,B200_full_ram,B300_full_ram,H100,H200}",
+                   help="Override the YAML hardware profile for this launch. "
+                        "B300 and B300_full_ram use B200_full_ram behavior.")
     p.add_argument("--resume", "--resume-from", dest="resume", default=None,
                    metavar="RUN_DIR",
                    help="Continue an existing run directory from its latest "
