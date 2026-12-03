@@ -214,7 +214,7 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
         self.assertFalse(cfg["vulcan"])
         self.assertEqual(cfg["nibi_job_ids"], [29403095, 29403362])
         self.assertEqual(cfg["nibi_python"], "/home/mmoslem3/scratch/unsloth_env/bin/python")
-        self.assertEqual(cfg["nibi_tail_evals"], 30)
+        self.assertEqual(cfg["nibi_tail_evals"], 0)
         self.assertFalse(cfg["nibi_retry_local_timeouts"])
         self.assertEqual(cfg["budget_s"], 1900)
         self.assertEqual(cfg["sandbox_timeout_s"], 2000)
@@ -258,11 +258,13 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
         self.assertNotIn("nibi_job_ids", merged)
         self.assertNotIn("vulcan", merged)
         merged["nibi_retry_local_timeouts"] = True
-        exec(code, {"merged": merged, "ydict": yaml.safe_load(Path("configs/erdos.yaml").read_text())})
-        self.assertEqual(merged["nibi_job_ids"], [29404936])
+        erdos = yaml.safe_load(Path("configs/erdos.yaml").read_text())
+        exec(code, {"merged": merged, "ydict": erdos})
+        self.assertEqual(merged["nibi_job_ids"], erdos["nibi_job_ids"])
         self.assertFalse(merged["nibi_retry_local_timeouts"])
         exec(code, {"merged": merged, "ydict": self.config()})
         self.assertFalse(merged["nibi_retry_local_timeouts"])
+        self.assertEqual(merged["nibi_tail_evals"], 0)
 
     def test_nibi_factory_uses_nibi_not_vulcan_endpoint_without_connecting(self):
         cfg = self.config()
@@ -338,10 +340,51 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
         self.assertEqual(remote_calls[0][:3], ("tail", parent, 2000))
         self.assertIs(remote_calls[0][3]["sandbox_runner"], remote.run_code)
 
+    def test_ac2_all_submissions_prefer_local_and_nibi_only_takes_overflow(self):
+        function = next(node for node in ast.parse(Path("orchestrator.py").read_text()).body
+                        if isinstance(node, ast.FunctionDef) and node.name == "_evaluation_pool")
+        started, release = threading.Event(), threading.Event()
+        local_pool = ThreadPoolExecutor(1)
+        remote_calls = []
+
+        def local_evaluate(text, parent, **options):
+            if text == "busy":
+                started.set()
+                release.wait(2)
+            return result(0, failure="timeout")
+
+        def remote_evaluate(text, parent, timeout, **options):
+            remote_calls.append(text)
+            return result(9)
+
+        namespace = {"_standard_evaluation_pool": lambda *args, **kwargs:
+                     (local_pool, local_evaluate, {"evaluation_workers": 1}),
+                     "setting_log_only": lambda *args, **kwargs: None}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "orchestrator.py", "exec"), namespace)
+        pool, evaluate, _ = namespace["_evaluation_pool"](
+            SimpleNamespace(**self.config()), SimpleNamespace(
+                nibi_evaluator=SimpleNamespace(capacity=50, run_code=object()),
+                compute_reward=remote_evaluate), 33, 0, None)
+        try:
+            for index in range(31):
+                value = pool.submit(evaluate, str(index), None).result(timeout=1)
+                self.assertEqual(value.evaluation_site, "local")
+                self.assertEqual(value.failure_kind, "timeout")
+            self.assertEqual(remote_calls, [])
+            busy = pool.submit(evaluate, "busy", None)
+            self.assertTrue(started.wait(1))
+            overflow = pool.submit(evaluate, "overflow", None).result(timeout=1)
+            self.assertEqual(overflow.evaluation_site, "nibi")
+            self.assertEqual(remote_calls, ["overflow"])
+            release.set()
+            self.assertEqual(busy.result(timeout=1).evaluation_site, "local")
+        finally:
+            release.set()
+            pool.shutdown()
+
     def test_erdos_launch_keeps_local_timeout_and_routes_final_thirty_to_nibi(self):
         config = yaml.safe_load(Path("configs/erdos.yaml").read_text())
         validate_problem_config(config, source="configs/erdos.yaml")
-        self.assertEqual(config["nibi_job_ids"], [29404936])
         tree = ast.parse(Path("orchestrator.py").read_text())
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                         and node.name == "_evaluation_pool")

@@ -9,7 +9,7 @@ nibi: true
 nibi_host: Nibi
 nibi_job_ids: [29403095, 29403362]
 nibi_python: /home/mmoslem3/scratch/unsloth_env/bin/python
-nibi_tail_evals: 30
+nibi_tail_evals: 0
 nibi_retry_local_timeouts: false
 vulcan: false
 ```
@@ -37,11 +37,14 @@ current step finishes. These remote settings follow the launch YAML on resume;
 the saved model, optimizer, search state, and advantage settings retain their
 existing resume behavior. Set `nibi: false` to return to local-only evaluation.
 
-Before the final 30 submissions of each step, available local and remote slots
-both take work. The final 30 submissions go directly to Nibi. This means order
-of submission, rather than which programs finish last; a batch with 30 or fewer
-rollouts uses Nibi for all of them. Malformed responses still count toward the
-batch position but do not launch a sandbox.
+AC2 fills available local evaluation slots first for every submission. Nibi takes
+overflow when local slots are occupied. Its `nibi_tail_evals: 0` disables forced
+remote placement for the end of a batch.
+
+Erdős retains `nibi_tail_evals: 30`: its final 30 submissions go directly to Nibi.
+This means order of submission, rather than which programs finish last; an Erdős
+batch with 30 or fewer rollouts uses Nibi for all of them. Malformed responses
+still count toward the batch position but do not launch a sandbox.
 
 With `nibi_retry_local_timeouts: true`, a local sandbox timeout releases its local
 slot and queues the same candidate on Nibi with the full configured sandbox timeout. That rollout stays pending
