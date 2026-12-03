@@ -44,6 +44,7 @@ class _VulcanSession:
         self._stopping = threading.Event()
         self._last_event = time.monotonic()
         self._heartbeat_timeout = None
+        self.cluster_name = cfg.get("_remote_label", "Vulcan")
         self.host = cfg.get("vulcan_host", "Vulcan")
         self.job_ids = list(cfg["vulcan_job_ids"])
         self.timeout_s = cfg["sandbox_timeout_s"]
@@ -84,7 +85,7 @@ class _VulcanSession:
             if self._error is not None:
                 raise VulcanEvaluationError(str(self._error))
             if self._closed:
-                raise VulcanEvaluationError("Vulcan evaluator is closed")
+                raise VulcanEvaluationError(f"{self.cluster_name} evaluator is closed")
             self._outbound.put_nowait(encoded)
 
     def _write(self):
@@ -100,7 +101,7 @@ class _VulcanSession:
                         raise OSError("SSH request pipe stopped accepting data")
                     remaining = remaining[written:]
         except (OSError, ValueError) as error:
-            self._fail(VulcanEvaluationError(f"Vulcan SSH write failed: {error}"))
+            self._fail(VulcanEvaluationError(f"{self.cluster_name} SSH write failed: {error}"))
         finally:
             try:
                 self._process.stdin.close()
@@ -111,7 +112,7 @@ class _VulcanSession:
         while not self._stopping.wait(2):
             if (self._heartbeat_timeout is not None
                     and time.monotonic() - self._last_event > self._heartbeat_timeout):
-                self._fail(VulcanEvaluationError("Vulcan broker heartbeat stalled; reconnecting"))
+                self._fail(VulcanEvaluationError(f"{self.cluster_name} broker heartbeat stalled; reconnecting"))
                 self._outbound.put(None)
                 return
 
@@ -125,7 +126,7 @@ class _VulcanSession:
         with self._lock:
             if self._error is not None:
                 return str(self._error)
-            return f"Vulcan SSH exited {self._process.poll()}: {self._diagnostics}"
+            return f"{self.cluster_name} SSH exited {self._process.poll()}: {self._diagnostics}"
 
     def _fail(self, error):
         with self._lock:
@@ -151,7 +152,7 @@ class _VulcanSession:
             if not self._closed:
                 self._stderr.join(timeout=2)
                 raise VulcanEvaluationError(
-                    f"Vulcan SSH disconnected (jobs {self.job_ids}): {self._diagnostics}")
+                    f"{self.cluster_name} SSH disconnected (jobs {self.job_ids}): {self._diagnostics}")
         except Exception as error:
             self._fail(error if isinstance(error, VulcanEvaluationError)
                        else VulcanEvaluationError(str(error)))
@@ -220,7 +221,7 @@ class _VulcanSession:
             self._closed = True
             self._stopping.set()
         self._outbound.put(None)
-        self._fail(VulcanEvaluationError("Vulcan evaluator closed"))
+        self._fail(VulcanEvaluationError(f"{self.cluster_name} evaluator closed"))
         try:
             self._process.wait(timeout=_CLOSE_GRACE_S)
         except subprocess.TimeoutExpired:
@@ -241,6 +242,7 @@ class VulcanEvaluator:
     """Retry infrastructure failures without turning them into program rewards."""
 
     def __init__(self, cfg):
+        self.cluster_name = cfg.get("_remote_label", "Vulcan")
         self.host = cfg.get("vulcan_host", "Vulcan")
         self.job_ids = list(cfg["vulcan_job_ids"])
         self._cfg = dict(cfg)
@@ -248,7 +250,7 @@ class VulcanEvaluator:
         self._closed = threading.Event()
         self._session = None
         self._connecting = False
-        self._alerts = VulcanAlerts(self.host, self.job_ids)
+        self._alerts = VulcanAlerts(self.host, self.job_ids, cluster_name=self.cluster_name)
         atexit.register(self.close)
         try:
             self._get_session()
@@ -256,11 +258,16 @@ class VulcanEvaluator:
             self.close()
             raise
 
+    @classmethod
+    def for_nibi(cls, cfg):
+        return cls({**cfg, "_remote_label": "Nibi", "vulcan_host": cfg["nibi_host"],
+                    "vulcan_job_ids": cfg["nibi_job_ids"], "vulcan_python": cfg["nibi_python"]})
+
     def _get_session(self):
         with self._condition:
             while True:
                 if self._closed.is_set():
-                    raise VulcanEvaluationError("Vulcan evaluator is closed")
+                    raise VulcanEvaluationError(f"{self.cluster_name} evaluator is closed")
                 if self._session is not None and self._session.healthy:
                     return self._session
                 if not self._connecting:
@@ -299,7 +306,7 @@ class VulcanEvaluator:
             if session is None or closed:
                 if session is not None:
                     session.close()
-                raise VulcanEvaluationError("Vulcan evaluator is closed")
+                raise VulcanEvaluationError(f"{self.cluster_name} evaluator is closed")
             if previous is not None or attempt:
                 self._alerts.report("connection_recovered", "Connection restored; pending evaluations will resume.")
             return session
@@ -339,7 +346,7 @@ class VulcanEvaluator:
                         error_key=str(error))
                     self._closed.wait(delay)
                     delay = min(_RETRY_MAX_S, delay * 2)
-            raise VulcanEvaluationError("Vulcan evaluator is closed")
+            raise VulcanEvaluationError(f"{self.cluster_name} evaluator is closed")
         finally:
             if on_sandbox_deadline is not None:
                 on_sandbox_deadline(None)
@@ -393,7 +400,7 @@ if __name__ == "__main__":
     cfg = yaml.safe_load(Path(args.config).read_text())
     from config_validation import validate_problem_config
     validate_problem_config(cfg, source=args.config, require_complete=False)
-    evaluator = VulcanEvaluator(cfg)
+    evaluator = VulcanEvaluator.for_nibi(cfg) if cfg.get("nibi") else VulcanEvaluator(cfg)
     try:
         from concurrent.futures import ThreadPoolExecutor
         code = ("import os,socket,numpy as np\ndef run():\n"
@@ -403,7 +410,7 @@ if __name__ == "__main__":
         with ThreadPoolExecutor(max_workers=len(evaluator.job_ids)) as pool:
             results = list(pool.map(
                 lambda _job: evaluator.run_code(code, "run", 30), evaluator.job_ids))
-        print(f"Vulcan jobs {evaluator.job_ids}: {evaluator.capacity} two-CPU slots "
+        print(f"{evaluator.cluster_name} jobs {evaluator.job_ids}: {evaluator.capacity} two-CPU slots "
               f"on {evaluator.nodes}")
         for result in results:
             if not result["ok"]:

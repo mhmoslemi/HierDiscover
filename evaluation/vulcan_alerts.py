@@ -39,9 +39,10 @@ def _send(token, chat, message, *, silent=False):
 
 
 class VulcanAlerts:
-    def __init__(self, host, job_ids):
+    def __init__(self, host, job_ids, *, cluster_name="Vulcan"):
         self._token, self._chat = _credentials()
-        self._prefix = f"HierDiscover on {socket.gethostname()} — Vulcan {host}, jobs {job_ids}"
+        self._prefix = f"HierDiscover on {socket.gethostname()} — {cluster_name} {host}, jobs {job_ids}"
+        self._tag = cluster_name.lower()
         self._lock = threading.Lock()
         self._last_log = {}
         self._last_alert = {}
@@ -52,7 +53,7 @@ class VulcanAlerts:
             self._thread = threading.Thread(target=self._deliver, daemon=True)
             self._thread.start()
         else:
-            print("[vulcan] Phone alerts disabled; configure Telegram credentials to enable them.",
+            print(f"[{self._tag}] Phone alerts disabled; configure Telegram credentials to enable them.",
                   file=sys.stderr, flush=True)
 
     def bind_run(self, run_dir):
@@ -70,7 +71,7 @@ class VulcanAlerts:
             if self._closed:
                 return
             if now - self._last_log.get(key, -float("inf")) >= 30:
-                print(f"[vulcan] {message}", file=sys.stderr, flush=True)
+                print(f"[{self._tag}] {message}", file=sys.stderr, flush=True)
                 self._last_log[key] = now
             self._last_log = {key: sent for key, sent in self._last_log.items() if now - sent < 30}
             if self._thread is None:
@@ -96,7 +97,7 @@ class VulcanAlerts:
             except Exception as error:
                 # Exception URLs can contain the bot token. Never print them.
                 status = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else type(error).__name__
-                print(f"[vulcan] Telegram alert delivery failed ({status}); evaluation recovery continues.",
+                print(f"[{self._tag}] Telegram alert delivery failed ({status}); evaluation recovery continues.",
                       file=sys.stderr, flush=True)
 
     def fatal(self, error):
@@ -108,7 +109,7 @@ class VulcanAlerts:
                   f"🔴 {self._prefix}\nRUN FAILED\n{type(error).__name__}: {error}", silent=False)
         except Exception as failure:
             status = f"HTTP {failure.code}" if isinstance(failure, urllib.error.HTTPError) else type(failure).__name__
-            print(f"[vulcan] Fatal-error Telegram alert delivery failed ({status}).",
+            print(f"[{self._tag}] Fatal-error Telegram alert delivery failed ({status}).",
                   file=sys.stderr, flush=True)
 
     def close(self, *, wait=False):
