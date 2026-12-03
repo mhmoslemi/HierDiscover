@@ -1246,6 +1246,8 @@ def _finalize_pending_spo_rs_artifacts(
                 artifacts_already_saved=True)
             item["meta"] = evaluated_meta
     finally:
+        if getattr(cfg, "vulcan", False) and sys.exc_info()[0] is not None:
+            problem.vulcan_evaluator.close()
         evaluation_pool.shutdown(wait=True, cancel_futures=False)
         if cpu_eval_progress is not None:
             cpu_eval_progress.close()
@@ -1981,6 +1983,25 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                      parallel_trainer=None, *, recovering=False):
     from concurrent.futures import ThreadPoolExecutor
     from queue import Queue
+
+    if getattr(cfg, "vulcan", False):
+        remote = problem.vulcan_evaluator
+        n_reward_workers = max(1, min(rollout_count, remote.capacity))
+
+        def evaluate(text, parent_ctx, **answer_options):
+            return problem.compute_reward(
+                text, parent_ctx, cfg.sandbox_timeout_s, **answer_options)
+
+        setting_log_only(
+            f"[step {step_idx}] Vulcan evaluation: {remote.host}, jobs {remote.job_ids}, "
+            f"{remote.nodes}; up to {remote.capacity} exclusive two-CPU sandboxes; "
+            "sandbox time starts after Slurm assigns CPUs", flush=True)
+        return ThreadPoolExecutor(max_workers=n_reward_workers), evaluate, {
+            "evaluation_isolated": True,
+            "evaluation_workers": n_reward_workers,
+            "evaluation_cpu_count": remote.capacity * 2,
+            "evaluation_processes_per_cpu": 0.5,
+        }
 
     if getattr(cfg, "os_scheduled_cpu_evaluation", False):
         n_reward_workers = max(1, rollout_count)
@@ -3122,6 +3143,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 eval_bar.close()
                 eval_bar_closed = True
     finally:
+        if getattr(cfg, "vulcan", False) and sys.exc_info()[0] is not None:
+            problem.vulcan_evaluator.close()
         reward_pool.shutdown(wait=True)
         if cpu_eval_progress is not None:
             cpu_eval_progress.close()
@@ -3845,7 +3868,11 @@ def _main(trainer_startup):
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
-    if getattr(cfg, "cpu_pool_eval", False):
+    if getattr(cfg, "vulcan", False):
+        remote = problem.vulcan_evaluator
+        evaluation_mode = (f"Vulcan jobs {remote.job_ids}: up to {remote.capacity} "
+                           "sandboxes, two exclusive CPUs each")
+    elif getattr(cfg, "cpu_pool_eval", False):
         evaluation_mode = "OS-scheduled, one sandbox per rollout with inherited CPU settings"
     elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
@@ -4786,6 +4813,8 @@ def _main(trainer_startup):
         # Finish queued figures on normal completion; cancel pending work when
         # the training loop exits with an exception or interruption.
         step_plotter.close(wait=sys.exc_info()[0] is None and generation_restart_reason is None)
+        if problem.vulcan_evaluator is not None:
+            problem.vulcan_evaluator.close()
         if gen_pool is not None:
             setting_log_only("[shutdown] stopping generation pool ...")
             gen_pool.shutdown()

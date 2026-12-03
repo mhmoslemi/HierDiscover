@@ -123,6 +123,10 @@ class Problem(ABC):
             # The legacy H100 mode sizes native thread pools to fit its RAM cap.
             self.sandbox_max_cpus = (
                 1 if self.cfg.get("os_scheduled_cpu_evaluation") else self.eval_cpus)
+        self.vulcan_evaluator = None
+        if self.cfg.get("vulcan", False):
+            from evaluation.vulcan import VulcanEvaluator
+            self.vulcan_evaluator = VulcanEvaluator(self.cfg)
 
     # ---- prompt / sandbox program / scoring (subclasses implement) ----
     @abstractmethod
@@ -174,7 +178,9 @@ class Problem(ABC):
         res.code = stored_code
 
         full_code = self.preprocess(code, parent)
-        out = run_code(
+        sandbox = (self.vulcan_evaluator.run_code if self.vulcan_evaluator is not None
+                   else run_code)
+        out = sandbox(
             full_code,
             entrypoint=self.entrypoint,
             timeout_s=timeout_s,

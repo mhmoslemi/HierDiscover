@@ -61,6 +61,7 @@ COMMON_OPTIONAL_KEYS = frozenset({
     "coder_reasoning_effort",
     "max_seq_length", "max_new_tokens",  # Otherwise derived from the coder.
     "advantage_mode", "isolate_eval", "cpu_pool_eval", "eval_progress_interval_s",
+    "vulcan", "vulcan_host", "vulcan_job_ids", "vulcan_python",
     "fused_long_attention",
     "min_p", "uct", "parent_selection",
     "spo_rs_d_half", "spo_rs_rho_min", "spo_rs_rho_max",
@@ -132,6 +133,10 @@ EXCLUSIVE_KEY_OWNERS = {
     "budget_s": frozenset({"erdos", "erdos-c4", "ac1", "ac2", "circle_packing"}),
     "eval_cpus": CPU_PROBLEMS,
     "cpu_pool_eval": CPU_PROBLEMS,
+    "vulcan": CPU_PROBLEMS,
+    "vulcan_host": CPU_PROBLEMS,
+    "vulcan_job_ids": CPU_PROBLEMS,
+    "vulcan_python": CPU_PROBLEMS,
     "max_coeff_count": frozenset({"erdos-c4"}),
     "benchmark_c4": frozenset({"erdos-c4"}),
     "problem_type": frozenset({"ac1", "ac2", "gpu_mode"}),
@@ -300,6 +305,20 @@ def validate_problem_config(
         _positive_int(data, "eval_cpus", source)
     if "cpu_pool_eval" in data and not isinstance(data["cpu_pool_eval"], bool):
         raise ValueError(f"{_label(source)}: cpu_pool_eval must be true or false")
+    if "vulcan" in data and not isinstance(data["vulcan"], bool):
+        raise ValueError(f"{_label(source)}: vulcan must be true or false")
+    if data.get("vulcan") or "vulcan_job_ids" in data:
+        jobs = data.get("vulcan_job_ids")
+        if (not isinstance(jobs, list) or not jobs
+                or any(type(job) is not int or job <= 0 for job in jobs)
+                or len(set(jobs)) != len(jobs)):
+            raise ValueError(
+                f"{_label(source)}: vulcan_job_ids must be a non-empty list of distinct positive integers")
+    for key in ("vulcan_host", "vulcan_python"):
+        if key in data or data.get("vulcan"):
+            value = data.get(key)
+            if not isinstance(value, str) or not value.strip() or value.startswith("-"):
+                raise ValueError(f"{_label(source)}: {key} must be a non-empty host/path")
     if "eval_progress_interval_s" in data:
         value = data["eval_progress_interval_s"]
         if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value <= 0:
