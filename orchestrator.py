@@ -1146,7 +1146,7 @@ def _finalize_pending_spo_rs_artifacts(
         answer_options = {} if final_text is None else {"final_answer_text": final_text}
         if on_sandbox_deadline is not None:
             answer_options["on_sandbox_deadline"] = on_sandbox_deadline
-        if getattr(cfg, "nibi", False):
+        if getattr(cfg, "nibi", False) and not getattr(cfg, "vulcan", False):
             answer_options["evaluation_site"] = evaluation_site
         parent_context = parent_contexts[int(meta["parent_group"])]
         return evaluate_response(response_text, parent_context, **answer_options)
@@ -1993,7 +1993,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                      parallel_trainer=None, *, recovering=False):
     local_pool, local_evaluate, stats = _standard_evaluation_pool(
         cfg, problem, rollout_count, step_idx, gen_pool, parallel_trainer, recovering=recovering)
-    if not getattr(cfg, "nibi", False):
+    if not getattr(cfg, "nibi", False) or getattr(cfg, "vulcan", False):
         return local_pool, local_evaluate, stats
 
     from concurrent.futures import ThreadPoolExecutor
@@ -2036,11 +2036,18 @@ def _standard_evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         n_reward_workers = max(1, min(rollout_count, remote.capacity))
 
         def evaluate(text, parent_ctx, **answer_options):
-            return problem.compute_reward(
-                text, parent_ctx, cfg.sandbox_timeout_s, **answer_options)
+            if not getattr(cfg, "nibi", False):
+                return problem.compute_reward(
+                    text, parent_ctx, cfg.sandbox_timeout_s, **answer_options)
+            # Keep the construction and AC1's independent verifier on one site.
+            with remote.evaluation_slot() as client:
+                result = problem.compute_reward(
+                    text, parent_ctx, cfg.sandbox_timeout_s, **answer_options)
+                result.evaluation_site = client.cluster_name.lower()
+                return result
 
         setting_log_only(
-            f"[step {step_idx}] Vulcan evaluation: {remote.host}, jobs {remote.job_ids}, "
+            f"[step {step_idx}] {remote.cluster_name} evaluation: {remote.host}, jobs {remote.job_ids}, "
             f"{remote.nodes}; up to {remote.capacity} exclusive two-CPU sandboxes; "
             "sandbox time starts after Slurm assigns CPUs", flush=True)
         return ThreadPoolExecutor(max_workers=n_reward_workers), evaluate, {
@@ -2176,7 +2183,7 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
 
     def submit(text, parent_ctx, final_text, format_issue):
         if format_issue is not None:
-            if getattr(cfg, "nibi", False):
+            if getattr(cfg, "nibi", False) and not getattr(cfg, "vulcan", False):
                 reward_pool.skip()
             future = Future()
             future.set_result(RewardResult(
@@ -3921,7 +3928,11 @@ def _main(trainer_startup, run_notifications):
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
-    if getattr(cfg, "nibi", False):
+    if getattr(cfg, "nibi", False) and getattr(cfg, "vulcan", False):
+        remote = problem.remote_evaluator
+        evaluation_mode = (f"Vulcan + Nibi jobs {remote.job_ids}: up to {remote.capacity} "
+                           "sandboxes, two exclusive CPUs each; remote only")
+    elif getattr(cfg, "nibi", False):
         remote = problem.nibi_evaluator
         evaluation_mode = (f"local CPUs + Nibi jobs {remote.job_ids}: up to {remote.capacity} "
                            f"remote sandboxes; final {getattr(cfg, 'nibi_tail_evals', 30)} "

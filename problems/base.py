@@ -127,10 +127,13 @@ class Problem(ABC):
                 1 if self.cfg.get("os_scheduled_cpu_evaluation") else self.eval_cpus)
         self.vulcan_evaluator = None
         self.nibi_evaluator = None
-        if self.cfg.get("vulcan", False):
+        if self.cfg.get("vulcan", False) and self.cfg.get("nibi", False):
+            from evaluation.remote_cpu import RemoteCpuEvaluator
+            self.vulcan_evaluator = RemoteCpuEvaluator(self.cfg)
+        elif self.cfg.get("vulcan", False):
             from evaluation.vulcan import VulcanEvaluator
             self.vulcan_evaluator = VulcanEvaluator(self.cfg)
-        if self.cfg.get("nibi", False):
+        elif self.cfg.get("nibi", False):
             from evaluation.vulcan import VulcanEvaluator
             self.nibi_evaluator = VulcanEvaluator.for_nibi(self.cfg)
 

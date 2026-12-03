@@ -139,10 +139,10 @@ EXCLUSIVE_KEY_OWNERS = {
     "vulcan_host": CPU_PROBLEMS,
     "vulcan_job_ids": CPU_PROBLEMS,
     "vulcan_python": CPU_PROBLEMS,
-    "nibi": frozenset({"ac2", "erdos"}),
-    "nibi_host": frozenset({"ac2", "erdos"}),
-    "nibi_job_ids": frozenset({"ac2", "erdos"}),
-    "nibi_python": frozenset({"ac2", "erdos"}),
+    "nibi": frozenset({"ac1", "ac2", "erdos"}),
+    "nibi_host": frozenset({"ac1", "ac2", "erdos"}),
+    "nibi_job_ids": frozenset({"ac1", "ac2", "erdos"}),
+    "nibi_python": frozenset({"ac1", "ac2", "erdos"}),
     "nibi_tail_evals": frozenset({"ac2", "erdos"}),
     "nibi_retry_local_timeouts": frozenset({"ac2", "erdos"}),
     "max_coeff_count": frozenset({"erdos-c4"}),
@@ -319,8 +319,10 @@ def validate_problem_config(
         raise ValueError(f"{_label(source)}: nibi must be true or false")
     if "nibi_retry_local_timeouts" in data and not isinstance(data["nibi_retry_local_timeouts"], bool):
         raise ValueError(f"{_label(source)}: nibi_retry_local_timeouts must be true or false")
-    if data.get("nibi") and data.get("vulcan"):
+    if data.get("nibi") and data.get("vulcan") and problem != "ac1":
         raise ValueError(f"{_label(source)}: nibi hybrid evaluation and vulcan-only evaluation are mutually exclusive")
+    if problem == "ac1" and data.get("nibi") and not data.get("vulcan"):
+        raise ValueError(f"{_label(source)}: AC1 nibi requires vulcan: true for remote-only evaluation")
     if data.get("nibi") or "nibi_job_ids" in data:
         jobs = data.get("nibi_job_ids")
         if (not isinstance(jobs, list) or not jobs

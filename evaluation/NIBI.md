@@ -1,4 +1,6 @@
-# Local + Nibi CPU evaluation
+# Nibi CPU evaluation
+
+## AC2 and Erdős: local + Nibi
 
 The AC2 launch YAML enables both the existing local evaluator and Nibi:
 
@@ -70,11 +72,55 @@ owns these selected evaluation pools at a time. Remote startup waits and retries
 until the connection and worker pools are ready. The existing optional Telegram
 alerts identify the cluster as Nibi.
 
+## AC1: Vulcan + Nibi, remote only
+
+`configs/ac1.yaml` keeps the existing Vulcan allocation and adds three Nibi jobs:
+
+```yaml
+vulcan: true
+vulcan_host: Vulcan
+vulcan_job_ids: [2734895]
+vulcan_python: /home/mmoslem3/scratch/unsloth_env/bin/python
+nibi: true
+nibi_host: Nibi
+nibi_job_ids: [29409241, 29409056, 29409057]
+nibi_python: /home/mmoslem3/scratch/unsloth_env/bin/python
+```
+
+The 100-CPU Vulcan allocation provides 50 sandbox slots. Each 60-CPU Nibi
+allocation provides 30, giving 140 concurrent evaluations across 280 cores.
+Actual capacity is read from the running allocations. Neither construction nor
+independent verification launches a local sandbox.
+
+Evaluations take an available slot from a shared queue. When a cluster finishes
+an evaluation, its slot can take the next candidate immediately; there are no
+fixed per-cluster batches or final-30 rule for AC1. Within Nibi, the existing
+broker distributes work across whichever of the three allocations have idle
+workers. Each candidate retains its cluster slot through AC1's independent
+verification, so Nibi candidates do not queue their verification on Vulcan.
+
+Both clusters retain the existing sandbox timeout, two-core placement, reward
+formula, and infrastructure retries. A generated program error or timeout keeps
+its ordinary failure result. An infrastructure retry holds only that cluster's
+slot; healthy slots can continue evaluating other candidates. Step-best
+notifications are sent once, and transport alerts identify their own cluster.
+
+The GPU server needs both noninteractive SSH aliases, `Vulcan` and `Nibi`.
+All four allocations must be running and available to this run. Stop the old
+run after its step checkpoint completes, deploy the updated code and YAML, and
+resume using the same AC1 launcher. Remote settings come from the launch YAML
+even when the saved run previously used only Vulcan. Set `nibi: false` to return
+AC1 to its existing Vulcan-only mode. Cleanup closes this run's worker steps,
+not the allocation jobs.
+
+## Local validation
+
 Local checks, with simulated transports and no server connections:
 
 ```sh
 python3.11 -m unittest discover -s tests -p 'test_hybrid_cpu.py'
 python3.11 -m unittest discover -s tests -p 'test_vulcan*.py'
+python3.11 -m unittest discover -s tests -p 'test_remote_cpu.py'
 ```
 
 Live Nibi execution was not validated as part of this change.
