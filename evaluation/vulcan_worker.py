@@ -115,6 +115,7 @@ def broker():
         job_id = available.get()
         process = None
         stderr_reader = None
+        diagnostics = []
         try:
             command = [
                 "srun", f"--jobid={job_id}", "--exact", "--nodes=1",
@@ -132,7 +133,6 @@ def broker():
                     start_new_session=True)
                 active.add(process)
             # Drain Slurm diagnostics while waiting for resources, with a bound.
-            diagnostics = []
 
             def drain_stderr():
                 while True:
@@ -163,7 +163,15 @@ def broker():
                     f"{''.join(diagnostics)[-4000:]}")
             send({**terminal, "id": request_id})
         except Exception as error:
-            send({"id": request_id, "event": "error", "error": str(error)})
+            # A failed stdin write must retain the Slurm reason, too.
+            if process is not None:
+                stop_step(process)
+                if stderr_reader is not None:
+                    stderr_reader.join()
+            send({"id": request_id, "event": "error", "error":
+                  f"Slurm job {job_id} evaluation failed: {error}; "
+                  f"exit={process.returncode if process is not None else 'not launched'}; "
+                  f"{''.join(diagnostics)[-4000:]}"})
         finally:
             try:
                 if process is not None:
@@ -171,7 +179,10 @@ def broker():
                     if stderr_reader is not None:
                         stderr_reader.join()
                     for stream in (process.stdin, process.stdout, process.stderr):
-                        stream.close()
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
                     with lock:
                         active.discard(process)
             finally:

@@ -44,8 +44,9 @@ class CpuEvaluationProgress:
                 if deadline is None:
                     self._deadlines.pop(job, None)
                 else:
-                    launched = True
-                    self._queued -= 1
+                    if not launched:
+                        launched = True
+                        self._queued -= 1
                     self._deadlines[job] = deadline
                     if self._queued == 0:
                         self._condition.notify()

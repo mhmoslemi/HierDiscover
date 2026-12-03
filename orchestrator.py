@@ -3712,11 +3712,11 @@ def _require_h100_generation_memory(cfg, gpu_ids):
 
 
 def main():
-    with ExitStack() as trainer_startup:
-        return _main(trainer_startup)
+    with ExitStack() as run_notifications, ExitStack() as trainer_startup:
+        return _main(trainer_startup, run_notifications)
 
 
-def _main(trainer_startup):
+def _main(trainer_startup, run_notifications):
     _install_console_timestamps()
     terminal_log = _install_terminal_log()
     from builtins import print as console_print
@@ -3840,6 +3840,9 @@ def _main(trainer_startup):
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
+    if problem.vulcan_evaluator is not None:
+        problem.vulcan_evaluator.bind_run(exp_dir)
+        run_notifications.push(problem.vulcan_evaluator.notify_error_on_exit)
     if getattr(problem, "problem_type", "") == "trimul":
         from problems.gpu_mode import verify_benchmark_environment
         for gpu_id in problem.kernel_gpu_ids:
@@ -4612,6 +4615,10 @@ def _main(trainer_startup):
         for step in range(start_step, cfg.num_steps):
             active_step = int(step)
             step_cfg = cfg
+            if problem.vulcan_evaluator is not None:
+                notification_best = sampler.best_raw_state(maximize=bool(problem.maximize))
+                notification_previous_best = (
+                    float(notification_best.raw_score) if notification_best is not None else None)
             setting_log_only(
                 f"[step {step}] batch: G={cfg.groups_per_step} K={cfg.group_size} "
                 f"({cfg.groups_per_step * cfg.group_size} coder rollouts)", flush=True)
@@ -4737,6 +4744,8 @@ def _main(trainer_startup):
                 setting_log_only(f"[checkpoint] removed {len(removed_adapters)} "
                                  f"superseded adapter snapshot(s); retained {retained}", flush=True)
             print(f"[checkpoint] completed step {step}; resume at step {step + 1}")
+            if problem.vulcan_evaluator is not None:
+                problem.vulcan_evaluator.notify_step_best(step, stats, notification_previous_best)
             if (stats.get("exact_overflow_inprocess", False)
                     or getattr(cfg, "_exact_inprocess_recovery_step", None) == step):
                 # Keep partial gradients until the *full* optimizer/sampler
