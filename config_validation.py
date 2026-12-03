@@ -63,6 +63,7 @@ COMMON_OPTIONAL_KEYS = frozenset({
     "advantage_mode", "isolate_eval", "cpu_pool_eval", "eval_progress_interval_s",
     "vulcan", "vulcan_host", "vulcan_job_ids", "vulcan_python",
     "nibi", "nibi_host", "nibi_job_ids", "nibi_python", "nibi_tail_evals",
+    "nibi_retry_local_timeouts",
     "fused_long_attention",
     "min_p", "uct", "parent_selection",
     "spo_rs_d_half", "spo_rs_rho_min", "spo_rs_rho_max",
@@ -138,11 +139,12 @@ EXCLUSIVE_KEY_OWNERS = {
     "vulcan_host": CPU_PROBLEMS,
     "vulcan_job_ids": CPU_PROBLEMS,
     "vulcan_python": CPU_PROBLEMS,
-    "nibi": frozenset({"ac2"}),
-    "nibi_host": frozenset({"ac2"}),
-    "nibi_job_ids": frozenset({"ac2"}),
-    "nibi_python": frozenset({"ac2"}),
-    "nibi_tail_evals": frozenset({"ac2"}),
+    "nibi": frozenset({"ac2", "erdos"}),
+    "nibi_host": frozenset({"ac2", "erdos"}),
+    "nibi_job_ids": frozenset({"ac2", "erdos"}),
+    "nibi_python": frozenset({"ac2", "erdos"}),
+    "nibi_tail_evals": frozenset({"ac2", "erdos"}),
+    "nibi_retry_local_timeouts": frozenset({"ac2", "erdos"}),
     "max_coeff_count": frozenset({"erdos-c4"}),
     "benchmark_c4": frozenset({"erdos-c4"}),
     "problem_type": frozenset({"ac1", "ac2", "gpu_mode"}),
@@ -315,6 +317,8 @@ def validate_problem_config(
         raise ValueError(f"{_label(source)}: vulcan must be true or false")
     if "nibi" in data and not isinstance(data["nibi"], bool):
         raise ValueError(f"{_label(source)}: nibi must be true or false")
+    if "nibi_retry_local_timeouts" in data and not isinstance(data["nibi_retry_local_timeouts"], bool):
+        raise ValueError(f"{_label(source)}: nibi_retry_local_timeouts must be true or false")
     if data.get("nibi") and data.get("vulcan"):
         raise ValueError(f"{_label(source)}: nibi hybrid evaluation and vulcan-only evaluation are mutually exclusive")
     if data.get("nibi") or "nibi_job_ids" in data:

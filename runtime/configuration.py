@@ -636,7 +636,8 @@ def load_config():
     # Remote allocation and environment belong to this launch, including resumes.
     merged.pop("vulcan_job_id", None)
     for key in ("vulcan", "vulcan_host", "vulcan_job_ids", "vulcan_python",
-                "nibi", "nibi_host", "nibi_job_ids", "nibi_python", "nibi_tail_evals"):
+                "nibi", "nibi_host", "nibi_job_ids", "nibi_python", "nibi_tail_evals",
+                "nibi_retry_local_timeouts"):
         merged.pop(key, None)
         if key in ydict:
             merged[key] = ydict[key]

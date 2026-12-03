@@ -18,6 +18,7 @@ from evaluation.hybrid_cpu import HybridCpuPool
 from evaluation.vulcan import VulcanEvaluator
 from problems.ac_inequalities import ACInequalities
 from problems.base import Problem, ParentContext, RewardResult
+from problems.erdos import ErdosMinOverlap
 
 
 def result(value=1, *, failure=""):
@@ -25,10 +26,11 @@ def result(value=1, *, failure=""):
 
 
 class RoutingTests(unittest.TestCase):
-    def pool(self, total, *, local=1, remote=2, tail=30):
+    def pool(self, total, *, local=1, remote=2, tail=30, retry_timeouts=True):
         pool = HybridCpuPool(ThreadPoolExecutor(local), ThreadPoolExecutor(remote),
                              local_workers=local, remote_workers=remote,
-                             rollout_count=total, remote_tail=tail)
+                             rollout_count=total, remote_tail=tail,
+                             retry_local_timeouts=retry_timeouts)
         self.addCleanup(pool.shutdown)
         return pool
 
@@ -60,6 +62,23 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(final.local_timeout_retry)
         self.assertEqual(calls.count((0, "local")), 1)
         self.assertEqual(calls.count((0, "nibi")), 1)
+
+    def test_disabled_retries_leave_timeouts_final_on_either_site(self):
+        pool = self.pool(2, tail=1, retry_timeouts=False)
+        calls = []
+
+        def evaluate(index, *, evaluation_site):
+            calls.append((index, evaluation_site))
+            return result(0, failure="timeout")
+
+        local = pool.submit(evaluate, 0).result(timeout=1)
+        remote = pool.submit(evaluate, 1).result(timeout=1)
+        self.assertEqual(calls, [(0, "local"), (1, "nibi")])
+        for value, site in ((local, "local"), (remote, "nibi")):
+            self.assertEqual(value.reward, 0)
+            self.assertEqual(value.failure_kind, "timeout")
+            self.assertEqual(value.evaluation_site, site)
+            self.assertFalse(value.local_timeout_retry)
 
     def test_final_thirty_submissions_go_only_to_nibi(self):
         pool = self.pool(36)
@@ -205,7 +224,8 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
 
     def test_invalid_remote_configuration_is_rejected(self):
         for key, value in (("nibi", "true"), ("nibi_job_ids", [1, 1]),
-                           ("nibi_job_ids", []), ("nibi_tail_evals", -1), ("nibi_python", "")):
+                           ("nibi_job_ids", []), ("nibi_tail_evals", -1), ("nibi_python", ""),
+                           ("nibi_retry_local_timeouts", "false"), ("nibi_retry_local_timeouts", 0)):
             with self.subTest(key=key, value=value):
                 cfg = self.config();cfg[key] = value
                 with self.assertRaises(ValueError):validate_problem_config(cfg)
@@ -234,6 +254,12 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
         self.assertFalse(merged["nibi"])
         self.assertNotIn("nibi_job_ids", merged)
         self.assertNotIn("vulcan", merged)
+        merged["nibi_retry_local_timeouts"] = True
+        exec(code, {"merged": merged, "ydict": yaml.safe_load(Path("configs/erdos.yaml").read_text())})
+        self.assertEqual(merged["nibi_job_ids"], [29404936])
+        self.assertFalse(merged["nibi_retry_local_timeouts"])
+        exec(code, {"merged": merged, "ydict": self.config()})
+        self.assertNotIn("nibi_retry_local_timeouts", merged)
 
     def test_nibi_factory_uses_nibi_not_vulcan_endpoint_without_connecting(self):
         cfg = self.config()
@@ -308,6 +334,65 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
         self.assertEqual(local_calls[0][:2], ("first", parent))
         self.assertEqual(remote_calls[0][:3], ("tail", parent, 2000))
         self.assertIs(remote_calls[0][3]["sandbox_runner"], remote.run_code)
+
+    def test_erdos_launch_keeps_local_timeout_and_routes_final_thirty_to_nibi(self):
+        config = yaml.safe_load(Path("configs/erdos.yaml").read_text())
+        validate_problem_config(config, source="configs/erdos.yaml")
+        self.assertEqual(config["nibi_job_ids"], [29404936])
+        tree = ast.parse(Path("orchestrator.py").read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "_evaluation_pool")
+        local_pool = ThreadPoolExecutor(1)
+        local_calls, remote_calls = [], []
+
+        def local_evaluate(text, parent, **options):
+            local_calls.append(text)
+            return result(0, failure="timeout")
+
+        def compute_reward(text, parent, timeout, **options):
+            remote_calls.append((text, timeout))
+            return result(9)
+
+        namespace = {"_standard_evaluation_pool": lambda *args, **kwargs:
+                     (local_pool, local_evaluate, {"evaluation_workers": 1}),
+                     "setting_log_only": lambda *args, **kwargs: None}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "orchestrator.py", "exec"), namespace)
+        pool, evaluate, stats = namespace["_evaluation_pool"](
+            SimpleNamespace(**config), SimpleNamespace(
+                nibi_evaluator=SimpleNamespace(capacity=50, run_code=object()),
+                compute_reward=compute_reward), 31, 0, None)
+        try:
+            local = pool.submit(evaluate, "local", object()).result(timeout=1)
+            self.assertEqual(local.failure_kind, "timeout")
+            self.assertEqual(local.reward, 0)
+            self.assertFalse(local.local_timeout_retry)
+            tail = [pool.submit(evaluate, str(index), object()) for index in range(30)]
+            self.assertTrue(all(future.result(timeout=1).evaluation_site == "nibi" for future in tail))
+        finally:
+            pool.shutdown()
+        self.assertEqual(local_calls, ["local"])
+        self.assertEqual(len(remote_calls), 30)
+        self.assertTrue(all(timeout == config["sandbox_timeout_s"] for _, timeout in remote_calls))
+        self.assertEqual(stats["evaluation_local_workers"], 1)
+        self.assertEqual(stats["evaluation_remote_workers"], 31)
+
+    def test_actual_erdos_prompt_preprocessing_and_scoring_match_across_sites(self):
+        config = yaml.safe_load(Path("configs/erdos.yaml").read_text())
+        baseline = ErdosMinOverlap({**config, "nibi": False})
+        remote = SimpleNamespace(run_code=lambda *args, **kwargs: {
+            "ok": True, "value": ([0.5] * 4, 0.5, 4), "stdout": ""})
+        with patch.object(VulcanEvaluator, "for_nibi", return_value=remote):
+            hybrid = ErdosMinOverlap(config)
+        parent = ParentContext(code="parent", construction=[0.5] * 4, raw_score=0.5)
+        code = "def run(): return [0.5] * 4, 0.5, 4"
+        self.assertEqual(baseline.build_prompt(parent), hybrid.build_prompt(parent))
+        self.assertEqual(baseline.preprocess(code, parent), hybrid.preprocess(code, parent))
+        text = "```python\n" + code + "\n```"
+        with patch("problems.base.run_code", side_effect=remote.run_code):
+            local_result = baseline.compute_reward(text, parent, 2000)
+        remote_result = hybrid.compute_reward(text, parent, 2000, sandbox_runner=remote.run_code)
+        self.assertTrue(local_result.valid)
+        self.assertEqual(local_result, remote_result)
 
     def test_disabling_nibi_returns_original_local_executor_and_evaluate(self):
         tree = ast.parse(Path("orchestrator.py").read_text())

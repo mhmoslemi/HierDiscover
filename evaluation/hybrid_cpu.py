@@ -20,7 +20,7 @@ class HybridCpuPool:
     """Keep both sites busy without holding a local worker during remote retry."""
 
     def __init__(self, local_pool, remote_pool, *, local_workers, remote_workers,
-                 rollout_count, remote_tail=30):
+                 rollout_count, remote_tail=30, retry_local_timeouts=True):
         self._pools = {"local": local_pool, "nibi": remote_pool}
         self._free = {"local": local_workers, "nibi": remote_workers}
         self._condition = threading.Condition()
@@ -30,6 +30,7 @@ class HybridCpuPool:
         self._submitted = 0
         self._total = rollout_count
         self._tail_start = max(0, rollout_count - remote_tail)
+        self._retry_local_timeouts = retry_local_timeouts
         self._closing = False
         self._pumping = False
 
@@ -101,7 +102,7 @@ class HybridCpuPool:
             result = future.result()
         except BaseException as failure:
             error = failure
-        retry = (error is None and site == "local"
+        retry = (self._retry_local_timeouts and error is None and site == "local"
                  and not getattr(result, "valid", False)
                  and getattr(result, "failure_kind", "") == "timeout")
         with self._condition:

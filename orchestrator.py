@@ -2000,12 +2000,13 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     from evaluation.hybrid_cpu import HybridCpuPool
 
     remote = problem.nibi_evaluator
+    retry_timeouts = getattr(cfg, "nibi_retry_local_timeouts", True)
     remote_workers = max(1, min(rollout_count, remote.capacity))
     remote_pool = ThreadPoolExecutor(max_workers=remote_workers)
     pool = HybridCpuPool(
         local_pool, remote_pool, local_workers=stats["evaluation_workers"],
         remote_workers=remote_workers, rollout_count=rollout_count,
-        remote_tail=getattr(cfg, "nibi_tail_evals", 30))
+        remote_tail=getattr(cfg, "nibi_tail_evals", 30), retry_local_timeouts=retry_timeouts)
 
     def evaluate(text, parent_ctx, *, evaluation_site="local", **answer_options):
         if evaluation_site == "nibi":
@@ -2017,7 +2018,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     setting_log_only(
         f"[step {step_idx}] local + Nibi evaluation: {stats['evaluation_workers']} local "
         f"workers + {remote_workers} Nibi workers; final {min(rollout_count, getattr(cfg, 'nibi_tail_evals', 30))} "
-        "submissions and local timeout retries go to Nibi", flush=True)
+        f"submissions go to Nibi; local timeouts {'retry on Nibi' if retry_timeouts else 'are final'}",
+        flush=True)
     return pool, evaluate, {**stats,
                             "evaluation_local_workers": stats["evaluation_workers"],
                             "evaluation_remote_workers": remote_workers,
@@ -3923,7 +3925,8 @@ def _main(trainer_startup, run_notifications):
         remote = problem.nibi_evaluator
         evaluation_mode = (f"local CPUs + Nibi jobs {remote.job_ids}: up to {remote.capacity} "
                            f"remote sandboxes; final {getattr(cfg, 'nibi_tail_evals', 30)} "
-                           "and local timeouts use Nibi")
+                           "submissions use Nibi; local timeouts "
+                           f"{'retry on Nibi' if getattr(cfg, 'nibi_retry_local_timeouts', True) else 'are final'}")
     elif getattr(cfg, "vulcan", False):
         remote = problem.remote_evaluator
         evaluation_mode = (f"Vulcan jobs {remote.job_ids}: up to {remote.capacity} "
