@@ -215,6 +215,7 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
         self.assertEqual(cfg["nibi_job_ids"], [29403095, 29403362])
         self.assertEqual(cfg["nibi_python"], "/home/mmoslem3/scratch/unsloth_env/bin/python")
         self.assertEqual(cfg["nibi_tail_evals"], 30)
+        self.assertFalse(cfg["nibi_retry_local_timeouts"])
         self.assertEqual(cfg["budget_s"], 1900)
         self.assertEqual(cfg["sandbox_timeout_s"], 2000)
         self.assertEqual(cfg["eval_cpus"], 2)
@@ -242,12 +243,14 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
                                for value in node.iter.elts))
         code = compile(ast.Module(body=[overlay], type_ignores=[]), "runtime/configuration.py", "exec")
         saved = {"nibi": False, "nibi_job_ids": [1], "nibi_host": "old-host",
-                 "vulcan": True, "reward_scale": 7, "advantage_mode": "hinge"}
+                 "vulcan": True, "nibi_retry_local_timeouts": True,
+                 "reward_scale": 7, "advantage_mode": "hinge"}
         merged = dict(saved)
         exec(code, {"merged": merged, "ydict": self.config()})
         self.assertTrue(merged["nibi"])
         self.assertFalse(merged["vulcan"])
         self.assertEqual(merged["nibi_job_ids"], [29403095, 29403362])
+        self.assertFalse(merged["nibi_retry_local_timeouts"])
         self.assertEqual(merged["reward_scale"], saved["reward_scale"])
         self.assertEqual(merged["advantage_mode"], saved["advantage_mode"])
         exec(code, {"merged": merged, "ydict": {"nibi": False}})
@@ -259,7 +262,7 @@ class ConfigurationAndSandboxTests(unittest.TestCase):
         self.assertEqual(merged["nibi_job_ids"], [29404936])
         self.assertFalse(merged["nibi_retry_local_timeouts"])
         exec(code, {"merged": merged, "ydict": self.config()})
-        self.assertNotIn("nibi_retry_local_timeouts", merged)
+        self.assertFalse(merged["nibi_retry_local_timeouts"])
 
     def test_nibi_factory_uses_nibi_not_vulcan_endpoint_without_connecting(self):
         cfg = self.config()

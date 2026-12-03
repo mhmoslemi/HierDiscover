@@ -10,6 +10,7 @@ nibi_host: Nibi
 nibi_job_ids: [29403095, 29403362]
 nibi_python: /home/mmoslem3/scratch/unsloth_env/bin/python
 nibi_tail_evals: 30
+nibi_retry_local_timeouts: false
 vulcan: false
 ```
 
@@ -28,7 +29,8 @@ vulcan: false
 
 This one 100-CPU allocation provides up to 50 remote sandboxes in addition to
 local evaluation. Program timeouts on either site are final for this preset.
-The timeout retry option defaults to `true`, preserving AC2's existing behavior.
+Both AC2 and Erdős explicitly disable local program timeout retries. The timeout
+retry option defaults to `true` only when omitted from a custom launch YAML.
 
 Resume the run with its usual command and `--resume runs/<run-name>` after the
 current step finishes. These remote settings follow the launch YAML on resume;
