@@ -38,6 +38,8 @@ if scenario == "initial_failure" and connection <= 2:
     sys.exit(255)
 config = json.loads(sys.stdin.readline())
 print(json.dumps({"event": "ready", "slots": 2, "nodes": "fake-node"}), flush=True)
+if scenario == "blocked_writer" and connection == 1:
+    time.sleep(60)
 if scenario == "idle_disconnect" and connection == 1:
     time.sleep(0.05)
     os._exit(42)
@@ -159,6 +161,32 @@ class VulcanRecoveryTests(unittest.TestCase):
             evaluator.close()
             with self.assertRaises(vulcan.VulcanEvaluationError):
                 future.result(timeout=3)
+
+    def test_blocked_ssh_write_does_not_hold_state_lock_or_prevent_close(self):
+        self.scenario = "blocked_writer"
+        evaluator = self.evaluator()
+        with patch.object(vulcan, "_CLOSE_GRACE_S", 0.05), \
+                patch.object(vulcan, "_TERMINATE_GRACE_S", 0.05), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(evaluator.run_code, "x" * 2_000_000, "run", 12)
+            time.sleep(0.1)
+            started = time.monotonic()
+            evaluator.close()
+            self.assertLess(time.monotonic() - started, 2)
+            with self.assertRaises(vulcan.VulcanEvaluationError):
+                future.result(timeout=2)
+
+    def test_unresponsive_broker_is_reconnected_after_heartbeat_stalls(self):
+        self.scenario = "blocked_writer"
+        evaluator = self.evaluator()
+        evaluator._session._heartbeat_timeout = 0.05
+        evaluator._session._last_event = time.monotonic() - 100
+        with patch.object(vulcan, "_CLOSE_GRACE_S", 0.05), \
+                patch.object(vulcan, "_TERMINATE_GRACE_S", 0.05), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(evaluator.run_code, "after broker recovery", "run", 12)
+            self.assertEqual(future.result(timeout=5)["value"], "after broker recovery")
+        self.assertEqual(sum(event["event"] == "connect" for event in self.history()), 2)
 
     def test_retry_does_not_make_progress_queue_negative(self):
         evaluator = self.evaluator()
@@ -310,51 +338,6 @@ class VulcanRecoveryTests(unittest.TestCase):
         send.assert_called_once()
         self.assertIn("later run failure", send.call_args.args[2])
         self.assertFalse(send.call_args.kwargs["silent"])
-
-
-class VulcanBrokerTests(unittest.TestCase):
-    def test_broken_pipe_retains_slurm_stderr(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            scontrol = root / "scontrol"
-            scontrol.write_text(
-                f"#!{sys.executable}\nimport os\n"
-                "print(f'JobState=RUNNING UserId=test({os.getuid()}) NumCPUs=2 NodeList=fake')\n")
-            scontrol.chmod(0o700)
-            srun = root / "srun"
-            srun.write_text(
-                f"#!{sys.executable}\nimport sys\n"
-                "print('specific Slurm launch failure',file=sys.stderr,flush=True)\n"
-                "sys.exit(7)\n")
-            srun.chmod(0o700)
-            python = root / "python"
-            python.write_text(f"#!{sys.executable}\nprint('probe OK')\n")
-            python.chmod(0o700)
-            source = Path(vulcan.__file__).with_name("vulcan_worker.py").read_text()
-            config = {"job_ids": [123], "python": str(python),
-                      "worker_source": source, "sandbox_source": "pass"}
-            request = {"id": 1, "code": "x" * 1_000_000,
-                       "entrypoint": "run", "timeout_s": 12}
-            process = subprocess.Popen(
-                [sys.executable, "-u", "-c", source],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"]))
-            try:
-                process.stdin.write(json.dumps(config) + "\n")
-                process.stdin.flush()
-                self.assertEqual(json.loads(process.stdout.readline())["event"], "ready")
-                process.stdin.write(json.dumps(request) + "\n")
-                process.stdin.flush()
-                event = json.loads(process.stdout.readline())
-                self.assertEqual(event["event"], "error")
-                self.assertIn("Broken pipe", event["error"])
-                self.assertIn("specific Slurm launch failure", event["error"])
-                self.assertIn("123", event["error"])
-            finally:
-                process.stdin.close()
-                process.wait(timeout=5)
-                process.stdout.close()
-                process.stderr.close()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import pickle
+from queue import Queue
 import shlex
 import subprocess
 import threading
@@ -17,6 +18,8 @@ from evaluation.vulcan_alerts import VulcanAlerts
 
 _RETRY_INITIAL_S = 2.0
 _RETRY_MAX_S = 60.0
+_CLOSE_GRACE_S = 15.0
+_TERMINATE_GRACE_S = 5.0
 
 
 class VulcanEvaluationError(RuntimeError):
@@ -26,7 +29,7 @@ class VulcanEvaluationError(RuntimeError):
 class _VulcanSession:
     """One SSH connection; request failures are isolated from transport failures."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, report=None):
         worker = Path(__file__).with_name("vulcan_worker.py").read_text()
         sandbox = Path(__file__).with_name("sandbox.py").read_text()
         self._lock = threading.Lock()
@@ -36,6 +39,11 @@ class _VulcanSession:
         self._closed = False
         self._diagnostics = ""
         self._ready = Future()
+        self._report = report
+        self._outbound = Queue()
+        self._stopping = threading.Event()
+        self._last_event = time.monotonic()
+        self._heartbeat_timeout = None
         self.host = cfg.get("vulcan_host", "Vulcan")
         self.job_ids = list(cfg["vulcan_job_ids"])
         self.timeout_s = cfg["sandbox_timeout_s"]
@@ -44,12 +52,15 @@ class _VulcanSession:
              "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
              self.host, "python3 -u -c " + shlex.quote(worker)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1)
+            bufsize=0)
         self._stderr = threading.Thread(target=self._read_stderr, daemon=True)
         self._reader = threading.Thread(target=self._read, daemon=True)
-        self._stderr.start()
-        self._reader.start()
+        self._writer = threading.Thread(target=self._write, daemon=True)
+        self._monitor = threading.Thread(target=self._watchdog, daemon=True)
+        self._threads = (self._stderr, self._reader, self._writer, self._monitor)
         try:
+            for thread in self._threads:
+                thread.start()
             self._send({"job_ids": self.job_ids,
                         "python": cfg["vulcan_python"],
                         "worker_source": worker, "sandbox_source": sandbox})
@@ -65,21 +76,44 @@ class _VulcanSession:
             chunk = self._process.stderr.read(4096)
             if not chunk:
                 return
-            self._diagnostics = (self._diagnostics + chunk)[-8000:]
+            self._diagnostics = (self._diagnostics + chunk.decode(errors="replace"))[-8000:]
 
     def _send(self, message):
+        encoded = json.dumps(message).encode() + b"\n"
+        with self._lock:
+            if self._error is not None:
+                raise VulcanEvaluationError(str(self._error))
+            if self._closed:
+                raise VulcanEvaluationError("Vulcan evaluator is closed")
+            self._outbound.put_nowait(encoded)
+
+    def _write(self):
         try:
-            with self._lock:
-                if self._error is not None:
-                    raise VulcanEvaluationError(str(self._error))
-                if self._closed:
-                    raise VulcanEvaluationError("Vulcan evaluator is closed")
-                self._process.stdin.write(json.dumps(message) + "\n")
-                self._process.stdin.flush()
+            while True:
+                data = self._outbound.get()
+                if data is None or self._stopping.is_set():
+                    return
+                remaining = memoryview(data)
+                while remaining:
+                    written = self._process.stdin.write(remaining)
+                    if not written:
+                        raise OSError("SSH request pipe stopped accepting data")
+                    remaining = remaining[written:]
         except (OSError, ValueError) as error:
-            failure = VulcanEvaluationError(f"Vulcan SSH write failed: {error}")
-            self._fail(failure)
-            raise failure from error
+            self._fail(VulcanEvaluationError(f"Vulcan SSH write failed: {error}"))
+        finally:
+            try:
+                self._process.stdin.close()
+            except OSError:
+                pass
+
+    def _watchdog(self):
+        while not self._stopping.wait(2):
+            if (self._heartbeat_timeout is not None
+                    and time.monotonic() - self._last_event > self._heartbeat_timeout):
+                self._fail(VulcanEvaluationError("Vulcan broker heartbeat stalled; reconnecting"))
+                self._outbound.put(None)
+                return
 
     @property
     def healthy(self):
@@ -105,37 +139,15 @@ class _VulcanSession:
             future.set_exception(VulcanEvaluationError(str(error)))
 
     def _read(self):
+        buffer = bytearray()
         try:
-            for line in self._process.stdout:
-                event = json.loads(line)
-                if event["event"] == "ready":
-                    with self._lock:
-                        if not self._ready.done():
-                            self._ready.set_result(event)
-                    continue
-                if "id" not in event:
-                    raise VulcanEvaluationError(event.get("error", str(event)))
-                with self._lock:
-                    pending = self._pending.get(event["id"])
-                    if pending is None:
-                        continue
-                    future, callback = pending
-                    if event["event"] != "deadline":
-                        del self._pending[event["id"]]
-                if event["event"] == "deadline":
-                    if callback is not None:
-                        remaining = event["remaining"]
-                        callback(None if remaining is None else time.monotonic() + remaining)
-                elif event["event"] == "result":
-                    try:
-                        future.set_result(pickle.loads(base64.b64decode(event["payload"])))
-                    except Exception as error:
-                        failure = VulcanEvaluationError(
-                            f"Could not decode Vulcan sandbox result: {error}")
-                        future.set_exception(failure)
-                else:
-                    error = VulcanEvaluationError(event["error"])
-                    future.set_exception(error)
+            while chunk := self._process.stdout.read(64 * 1024):
+                self._last_event = time.monotonic()
+                buffer.extend(chunk)
+                while (newline := buffer.find(b"\n")) >= 0:
+                    line = bytes(buffer[:newline])
+                    del buffer[:newline + 1]
+                    self._event(json.loads(line))
             if not self._closed:
                 self._stderr.join(timeout=2)
                 raise VulcanEvaluationError(
@@ -143,11 +155,43 @@ class _VulcanSession:
         except Exception as error:
             self._fail(error if isinstance(error, VulcanEvaluationError)
                        else VulcanEvaluationError(str(error)))
-            # EOF tells the broker to cancel only this evaluator's job steps.
+            self._outbound.put(None)
+
+    def _event(self, event):
+        kind = event["event"]
+        if kind == "heartbeat":
+            return
+        if kind == "notice":
+            if self._report is not None:
+                self._report(event["category"], event["message"], error_key=event["message"])
+            return
+        if kind == "ready":
+            if "heartbeat_interval_s" in event:
+                self._heartbeat_timeout = max(45.0, 4 * float(event["heartbeat_interval_s"]))
+            with self._lock:
+                if not self._ready.done():
+                    self._ready.set_result(event)
+            return
+        if "id" not in event:
+            raise VulcanEvaluationError(event.get("error", str(event)))
+        with self._lock:
+            pending = self._pending.get(event["id"])
+            if pending is None:
+                return
+            future, callback = pending
+            if kind != "deadline":
+                del self._pending[event["id"]]
+        if kind == "deadline":
+            if callback is not None:
+                remaining = event["remaining"]
+                callback(None if remaining is None else time.monotonic() + remaining)
+        elif kind == "result":
             try:
-                self._process.stdin.close()
-            except OSError:
-                pass
+                future.set_result(pickle.loads(base64.b64decode(event["payload"])))
+            except Exception as error:
+                future.set_exception(VulcanEvaluationError(f"Could not decode Vulcan sandbox result: {error}"))
+        else:
+            future.set_exception(VulcanEvaluationError(event["error"]))
 
     def run_code(self, code, entrypoint, timeout_s, max_cpus=2, *, cpu_id=None,
                  memory_limit_bytes=None, on_sandbox_deadline=None,
@@ -174,22 +218,20 @@ class _VulcanSession:
             if self._closed:
                 return
             self._closed = True
-            try:
-                self._process.stdin.close()
-            except OSError:
-                pass
+            self._stopping.set()
+        self._outbound.put(None)
         self._fail(VulcanEvaluationError("Vulcan evaluator closed"))
         try:
-            self._process.wait(timeout=15)
+            self._process.wait(timeout=_CLOSE_GRACE_S)
         except subprocess.TimeoutExpired:
             self._process.terminate()
             try:
-                self._process.wait(timeout=5)
+                self._process.wait(timeout=_TERMINATE_GRACE_S)
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait()
-        for thread in (self._reader, self._stderr):
-            if thread is not threading.current_thread():
+        for thread in self._threads:
+            if thread.ident is not None and thread is not threading.current_thread():
                 thread.join(timeout=2)
         self._process.stdout.close()
         self._process.stderr.close()
@@ -237,7 +279,7 @@ class VulcanEvaluator:
             attempt = 0
             while not self._closed.is_set():
                 try:
-                    session = _VulcanSession(self._cfg)
+                    session = _VulcanSession(self._cfg, report=self._alerts.report)
                     break
                 except Exception as error:
                     attempt += 1
