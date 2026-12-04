@@ -3712,11 +3712,11 @@ def _require_h100_generation_memory(cfg, gpu_ids):
 
 
 def main():
-    with ExitStack() as trainer_startup:
-        return _main(trainer_startup)
+    with ExitStack() as run_resources, ExitStack() as trainer_startup:
+        return _main(trainer_startup, run_resources)
 
 
-def _main(trainer_startup):
+def _main(trainer_startup, run_resources):
     _install_console_timestamps()
     terminal_log = _install_terminal_log()
     from builtins import print as console_print
@@ -3766,7 +3766,7 @@ def _main(trainer_startup):
         if cfg.evaluation_backend == "nibi" and restart_step < cfg.num_steps:
             from evaluation.nibi import NibiEvaluator
             nibi_evaluator = NibiEvaluator(cfg, exp_dir)
-            trainer_startup.callback(nibi_evaluator.close)
+            run_resources.callback(nibi_evaluator.close)
         supervisor_run_file = os.environ.get("TTT_SUPERVISOR_RUN_FILE")
         if supervisor_run_file:
             run_file = Path(supervisor_run_file)

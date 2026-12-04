@@ -275,13 +275,20 @@ def make_experiment_dir(cfg, root: str = "runs", resume_dir=None,
         name_parts.append(f"triout{triout}")
     name = "-".join(name_parts)
     path = Path(root) / name
-    try:
-        path.mkdir(parents=True)
-    except FileExistsError:
-        raise FileExistsError(
-            f"Run directory already exists: {path}. "
-            "Choose a different TRIOUT for a new run or use --resume for the existing run."
-        ) from None
+    suffix = 1
+    while True:
+        try:
+            path.mkdir(parents=True)
+            break
+        except FileExistsError:
+            if getattr(cfg, "evaluation_backend", "local") == "nibi":
+                suffix += 1
+                path = Path(root) / f"{name}-{suffix}"
+                continue
+            raise FileExistsError(
+                f"Run directory already exists: {path}. "
+                "Choose a different TRIOUT for a new run or use --resume for the existing run."
+            ) from None
 
     if config_dict is not None:
         cfg_dict = dict(config_dict)

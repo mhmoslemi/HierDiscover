@@ -209,7 +209,15 @@ def pool_health(root, allocation):
         return "starting"
     state = read(path)
     if state.get("error") or time.time() - state["time"] > 90:
-        raise InfrastructureError(f"Nibi allocation {allocation['job']} stopped: {state}; inspect {directory / 'srun.log'}")
+        log_path = directory / "srun.log"
+        detail = ""
+        if log_path.exists():
+            with log_path.open("rb") as log:
+                log.seek(max(0, log_path.stat().st_size - 4000))
+                detail = log.read().decode("utf-8", errors="replace").strip()
+        raise InfrastructureError(
+            f"Nibi worker pool for allocation {allocation['job']} stopped: {state}; "
+            f"log: {log_path}" + (f"\nSlurm output:\n{detail}" if detail else ""))
     ready = list(directory.glob("rank-*.json"))
     if len(ready) != allocation["slots"]:
         return "starting"
@@ -217,6 +225,28 @@ def pool_health(root, allocation):
     if len(cpus) != len(set(cpus)):
         raise InfrastructureError(f"Overlapping CPU bindings on allocation {allocation['job']}")
     return "ready"
+
+
+def stop_idle(root, contract):
+    root = Path(root)
+    path = root / "contract.json"
+    if path.exists() and read(path) != contract:
+        raise InfrastructureError(f"Cannot release a pool with a different contract: {root}")
+    if next((root / "tasks").glob("*/request.json"), None) is not None:
+        return {"stop_requested": False}
+    # This tombstone also prevents a delayed startup RPC from reserving CPUs.
+    publish(root / "stop.json", {})
+    return {"stop_requested": True}
+
+
+def retire_idle(root, runs):
+    results = {}
+    for run in runs:
+        identity = run["run_id"]
+        if not re.fullmatch(r"[0-9a-f]{32}", identity) or identity == Path(root).name:
+            raise ValueError("Invalid previous Nibi run ID")
+        results[identity] = stop_idle(Path(root).parent / identity, run["contract"])
+    return results
 
 
 def start(root, contract, *, recover=False):
@@ -264,6 +294,9 @@ def start(root, contract, *, recover=False):
 def supervise(root, job):
     allocation = next(row for row in read(root / "allocations.json") if row["job"] == job)
     directory = root / "pools" / job
+    if (root / "stop.json").exists():
+        publish(directory / "supervisor.json", {"time": time.time(), "error": "Stopped before srun launch"})
+        return
     # Strip inherited job-step settings from the SSH login environment.
     env = {key: value for key, value in os.environ.items() if not key.startswith("SLURM_")}
     command = ["srun", f"--jobid={job}", "--exact", "--exclusive", "--immediate=15", "--kill-on-bad-exit=1",
@@ -292,10 +325,10 @@ def worker(root, job):
         "rank": rank, "cpus": sorted(os.sched_getaffinity(0)), "node": socket.gethostname(),
     }, immutable=True)
     while True:
+        if (root / "stop.json").exists():
+            return
         directory = claim(root, job, rank)
         if directory is None:
-            if (root / "stop.json").exists():
-                return
             time.sleep(2)
         else:
             execute(directory)
@@ -344,6 +377,10 @@ def main():
                 result = start(root, payload["contract"], recover=payload.get("recover", False))
             elif payload["action"] == "sync":
                 result = sync(root, payload["requests"], payload["wanted"])
+            elif payload["action"] == "stop_idle":
+                result = stop_idle(root, payload["contract"])
+            elif payload["action"] == "retire_idle":
+                result = retire_idle(root, payload["runs"])
             elif payload["action"] == "stop":
                 publish(root / "stop.json", {})
                 result = {}

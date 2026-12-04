@@ -71,6 +71,19 @@ and the allocation's `pools/<job>/srun.log`. Successful completion asks the work
 steps to exit; interruption keeps them available for resume. Extending a run after
 its worker steps were released requires a new run.
 
+If you stop during initial model loading, before a checkpoint or rollout exists,
+the controller asks its unused worker steps to exit. A fresh launch also finds
+abandoned startups in the same local `runs` directory and releases their unused
+pools, including pools left by older versions or interrupted cleanup. It checks
+the previous controller's lock, matching connection settings and allocations,
+and both local and remote requests before doing so. Existing evaluations and
+the Slurm allocations themselves are retained. Startup failures release any
+unused sibling pools and include the last part of `srun.log` in the error.
+
+Rerunning the plain launcher creates a fresh run, with a numeric suffix when
+necessary to avoid a directory collision within the same minute. Once rollouts
+exist, use `--resume` to continue that run and reuse its saved evaluations.
+
 Pure remote evaluation still waits for results during an outage; it cannot
 guarantee uninterrupted training. The protocol and AC1 resume paths are covered
 by local fault tests. Actual Slurm behavior, authentication, filesystem visibility,

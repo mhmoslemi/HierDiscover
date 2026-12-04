@@ -68,6 +68,10 @@ class SpoolTransport:
     def rpc(self, payload):
         if self.offline:
             raise OSError("simulated disconnected transport")
+        if payload["action"] == "stop_idle":
+            return worker.stop_idle(self.root, payload["contract"])
+        if payload["action"] == "retire_idle":
+            return worker.retire_idle(self.root, payload["runs"])
         if payload["action"] == "start":
             worker.publish(self.root / "contract.json", payload["contract"], immutable=True)
             self.allocations = [{"job": job, "slots": (50 if i < 4 else 30)}
@@ -445,3 +449,186 @@ def test_finished_step_releases_memory_but_retains_cached_result(tmp_path):
         assert transport.attempts == {identity: 1}
     finally:
         evaluator.close()
+
+
+def test_stopping_before_first_rollout_releases_idle_pool(tmp_path):
+    transport = SpoolTransport(tmp_path / "cluster")
+    evaluator = client(tmp_path, transport)
+    evaluator.close()
+    assert (transport.root / "stop.json").exists()
+
+
+def test_evaluator_lives_beyond_model_loading_cleanup():
+    import orchestrator
+    closed = []
+
+    def training(startup, run_resources=None):
+        (run_resources if run_resources is not None else startup).callback(lambda: closed.append(True))
+        startup.close()
+        assert not closed, "Model loading cleanup stopped the evaluator before training"
+
+    with patch.object(orchestrator, "_main", side_effect=training):
+        orchestrator.main()
+    assert closed == [True]
+
+
+class AllocationSimulator:
+    """Reserve real spool files against a simulated exclusive Slurm allocation."""
+
+    def __init__(self, root):
+        self.root = root
+        self.owners = {}
+        self.fail_job = None
+        self.transports = []
+
+    def reap_stopped_pools(self):
+        for job, root in list(self.owners.items()):
+            if (root / "stop.json").exists():
+                worker.publish(root / "pools" / job / "supervisor.json",
+                               {"time": time.time(), "error": "srun exited 0"})
+                self.owners.pop(job)
+
+    def factory(self, cfg, identity, files):
+        simulator = self
+
+        class Transport:
+            timeout = 0.1
+            root = simulator.root / "runs" / identity
+
+            def bootstrap(self):
+                pass
+
+            def rpc(self, payload):
+                if payload["action"] == "retire_idle":
+                    result = worker.retire_idle(self.root, payload["runs"])
+                elif payload["action"] == "stop_idle":
+                    result = worker.stop_idle(self.root, payload["contract"])
+                elif payload["action"] == "start":
+                    def scontrol(args, **kwargs):
+                        return (f"JobId={args[-1]} UserId={getpass.getuser()}(1) JobState=RUNNING "
+                                "NumNodes=1 NodeList=c506 AllocTRES=cpu=4,mem=6G "
+                                "RunTime=00:00:00 TimeLimit=1-00:00:00")
+
+                    def spawn(command, **kwargs):
+                        root, job = Path(command[-2]), command[-1]
+                        directory = root / "pools" / job
+                        simulator.reap_stopped_pools()
+                        if job in simulator.owners or job == simulator.fail_job:
+                            (directory / "srun.log").write_text("srun: Requested nodes are busy")
+                            worker.publish(directory / "supervisor.json",
+                                           {"time": time.time(), "error": "srun exited 1"})
+                        else:
+                            simulator.owners[job] = root
+                            worker.publish(directory / "supervisor.json", {"time": time.time()})
+                            for rank in range(2):
+                                worker.publish(directory / f"rank-{rank}.json",
+                                               {"cpus": [rank * 2, rank * 2 + 1]})
+                        return SimpleNamespace(pid=123)
+
+                    with patch.object(worker.subprocess, "check_output", side_effect=scontrol), \
+                            patch.object(worker.subprocess, "Popen", side_effect=spawn):
+                        result = worker.start(self.root, payload["contract"], recover=payload["recover"])
+                else:
+                    raise AssertionError(f"Unexpected transport action: {payload['action']}")
+                simulator.reap_stopped_pools()
+                return result
+
+        transport = Transport()
+        self.transports.append(transport)
+        return transport
+
+    def client(self, path):
+        with patch.object(NibiEvaluator, "_run", return_value=None):
+            return NibiEvaluator(config(), path, transport_factory=self.factory)
+
+
+def test_plain_restart_reclaims_pools_left_by_legacy_interrupted_startup(tmp_path):
+    simulator = AllocationSimulator(tmp_path / "cluster")
+    runs = tmp_path / "trainer" / "runs"
+    old = simulator.client(runs / "old")
+    old_root = old.transport.root
+    # Reproduce the previous implementation: the trainer exits but its pool stays.
+    with patch.object(old, "_stop_idle_workers", return_value=None):
+        old.close()
+    assert len(simulator.owners) == 7
+    with patch.object(NibiEvaluator, "_release_abandoned_startups", return_value=None), \
+            patch.object(NibiEvaluator, "_stop_idle_workers", return_value=None):
+        with pytest.raises(worker.InfrastructureError, match="Requested nodes are busy"):
+            simulator.client(runs / "failed-attempt")
+    failed_root = simulator.transports[-1].root
+
+    restarted = simulator.client(runs / "restarted")
+    try:
+        assert (old_root / "stop.json").exists()
+        assert (failed_root / "stop.json").exists()
+        assert set(simulator.owners.values()) == {restarted.transport.root}
+        assert len(simulator.owners) == 7
+    finally:
+        restarted.close()
+    assert simulator.owners == {}
+
+
+@pytest.mark.parametrize("has_work", [False, True])
+def test_restart_does_not_take_pools_from_live_controller_or_saved_work(tmp_path, has_work):
+    simulator = AllocationSimulator(tmp_path / "cluster")
+    runs = tmp_path / "trainer" / "runs"
+    old = simulator.client(runs / "old")
+    try:
+        if has_work:
+            old.submit("step0-group0-rollout0", CODE, ParentContext(), CODE)
+            old.close()
+        with pytest.raises(worker.InfrastructureError, match="Requested nodes are busy"):
+            simulator.client(runs / "new")
+        assert not (old.transport.root / "stop.json").exists()
+        assert set(simulator.owners.values()) == {old.transport.root}
+    finally:
+        if not has_work:
+            old.close()
+
+
+def test_failed_startup_releases_successfully_started_sibling_pools(tmp_path):
+    simulator = AllocationSimulator(tmp_path / "cluster")
+    simulator.fail_job = DEFAULT_JOBS.split(",")[3]
+    with pytest.raises(worker.InfrastructureError, match="Slurm output:"):
+        simulator.client(tmp_path / "run")
+    assert simulator.owners == {}
+    assert (simulator.transports[-1].root / "stop.json").exists()
+
+
+def test_idle_cleanup_refuses_remote_work_even_without_local_requests(tmp_path):
+    simulator = AllocationSimulator(tmp_path / "cluster")
+    runs = tmp_path / "trainer" / "runs"
+    old = simulator.client(runs / "old")
+    worker.ingest(old.transport.root, request())
+    with patch.object(old, "_stop_idle_workers", return_value=None):
+        old.close()
+    with pytest.raises(worker.InfrastructureError, match="Remote work exists"):
+        simulator.client(runs / "new")
+    assert not (old.transport.root / "stop.json").exists()
+    assert (old.transport.root / "tasks" / "step0-group0-rollout0" / "request.json").exists()
+
+
+def test_fresh_nibi_relaunch_within_same_minute_gets_unique_directory(tmp_path):
+    from experiment_io import make_experiment_dir
+    cfg = config(evaluation_backend="nibi")
+    with patch("experiment_io.time.strftime", return_value="1204-1048"):
+        first = make_experiment_dir(cfg, root=tmp_path, config_dict={})
+        second = make_experiment_dir(cfg, root=tmp_path, config_dict={})
+    assert first != second
+    assert first.is_dir() and second.is_dir()
+
+
+def test_second_interrupt_during_cleanup_does_not_block_next_launch(tmp_path):
+    simulator = AllocationSimulator(tmp_path / "cluster")
+    runs = tmp_path / "trainer" / "runs"
+    old = simulator.client(runs / "old")
+    with patch.object(old, "_fail", side_effect=KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            old.close()
+    assert old.lock_file.closed
+    assert len(simulator.owners) == 7
+    restarted = simulator.client(runs / "new")
+    try:
+        assert set(simulator.owners.values()) == {restarted.transport.root}
+    finally:
+        restarted.close()

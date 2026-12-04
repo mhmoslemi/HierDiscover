@@ -1,6 +1,7 @@
 """Nibi-only AC1 evaluation: one bounded transfer loop, durable task identities."""
 
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import asdict
 import fcntl
 import json
@@ -105,6 +106,7 @@ class NibiEvaluator:
         self.error = None
         self.stop = threading.Event()
         self.thread = None
+        self.remote_started = False
         self.outage_s = float(cfg.nibi_outage_s)
         self.poll_s = 3
         files = source_bundle()
@@ -129,6 +131,8 @@ class NibiEvaluator:
                     request = read(path)
                     self.requests[request["id"]] = request
             self.transport.bootstrap()
+            self.remote_started = True
+            self._release_abandoned_startups(Path(run_dir), cfg)
             started = time.monotonic()
             while True:
                 reply = self.transport.rpc({"action": "start", "contract": self.contract,
@@ -146,8 +150,57 @@ class NibiEvaluator:
             self.thread = threading.Thread(target=self._run, name="nibi-transfer", daemon=True)
             self.thread.start()
         except BaseException:
-            self.lock_file.close()
+            try:
+                self._stop_idle_workers()
+            finally:
+                self.lock_file.close()
             raise
+
+    def _release_abandoned_startups(self, run_dir, cfg):
+        endpoint = [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]
+        with ExitStack() as locks:
+            previous = []
+            for path in sorted(run_dir.parent.glob("*/nibi_eval/identity.json")):
+                directory = path.parent
+                if directory.resolve() == self.directory.resolve() or (directory / "workers_stop_requested.json").exists():
+                    continue
+                identity = read(path)
+                if (identity["endpoint"] != endpoint
+                        or not set(identity["contract"]["jobs"]).intersection(self.contract["jobs"])):
+                    continue
+                handle = locks.enter_context((directory / "controller.lock").open("a"))
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    handle.close()
+                    continue
+                if next((directory / "requests").glob("*.json"), None) is not None:
+                    handle.close()
+                    continue
+                previous.append((directory, identity))
+            if not previous:
+                return
+            reply = self.transport.rpc({"action": "retire_idle", "runs": [
+                {"run_id": identity["run_id"], "contract": identity["contract"]}
+                for _, identity in previous]})
+            for directory, identity in previous:
+                if not reply[identity["run_id"]]["stop_requested"]:
+                    raise InfrastructureError(f"Remote work exists for {directory.parent}; retained it instead of releasing its pool")
+                publish(directory / "workers_stop_requested.json", {})
+                print(f"[nibi] releasing unused workers from interrupted startup: {directory.parent}", flush=True)
+
+    def _stop_idle_workers(self):
+        if (not self.remote_started or (self.directory / "workers_stop_requested.json").exists()
+                or (self.directory.parent / "training_state.pt").exists()
+                or next(self.directory.parent.glob("step*/step*.parents.json"), None) is not None
+                or next((self.directory / "requests").glob("*.json"), None) is not None):
+            return
+        try:
+            reply = self.transport.rpc({"action": "stop_idle", "contract": self.contract})
+            if reply["stop_requested"]:
+                publish(self.directory / "workers_stop_requested.json", {})
+        except Exception as error:
+            print(f"[nibi] idle pool cleanup deferred to the next launch: {error}", flush=True)
 
     def _allocation(self):
         outstanding = {row["job"]: 0 for row in self.allocations}
@@ -292,10 +345,13 @@ class NibiEvaluator:
 
     def close(self):
         self.stop.set()
-        self._fail(InfrastructureError("Nibi controller stopped; durable remote tasks were retained"))
-        if self.thread is not None:
-            self.thread.join(timeout=self.transport.timeout + 1)
-        self.lock_file.close()
+        try:
+            self._fail(InfrastructureError("Nibi controller stopped; durable remote tasks were retained"))
+            if self.thread is not None:
+                self.thread.join(timeout=self.transport.timeout + 1)
+            self._stop_idle_workers()
+        finally:
+            self.lock_file.close()
 
     def finish(self):
         try:
