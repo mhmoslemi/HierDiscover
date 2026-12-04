@@ -33,6 +33,7 @@ def no_network(monkeypatch):
     def reject(*args, **kwargs):
         pytest.fail("Tests must not invoke SSH")
     monkeypatch.setattr(SSHTransport, "_call", reject)
+    monkeypatch.setattr(SSHTransport, "rpc", reject)
 
 
 def config(**overrides):
@@ -251,7 +252,7 @@ def test_verifier_failure_is_infrastructure_not_zero_reward():
             problem.score([1.0], "")
 
 
-def test_outage_terminates_locally_and_preserves_remote_queue(tmp_path):
+def test_outage_keeps_pending_work_and_collects_after_reconnection(tmp_path):
     transport = SpoolTransport(tmp_path / "cluster")
     evaluator = client(tmp_path, transport, nibi_outage_s=0.03)
     evaluator.poll_s = 0.01
@@ -260,12 +261,19 @@ def test_outage_terminates_locally_and_preserves_remote_queue(tmp_path):
     transport.offline = True
     runner = threading.Thread(target=evaluator._run)
     runner.start()
-    with pytest.raises(worker.InfrastructureError, match="unreachable"):
-        future.result(timeout=2)
-    runner.join(2)
+    try:
+        time.sleep(0.1)
+        assert runner.is_alive()
+        assert not future.done()
+        assert list((transport.root / "queue").glob("*/*"))
+        transport.complete()
+        transport.offline = False
+        assert future.result(timeout=2).valid
+        assert transport.attempts == {"step0-group0-rollout0": 1}
+    finally:
+        evaluator.close()
+        runner.join(2)
     assert not runner.is_alive()
-    evaluator.close()
-    assert list((transport.root / "queue").glob("*/*"))
 
 
 def test_partial_prefixes_preserve_empty_parent_selection_and_reject_holes(tmp_path):

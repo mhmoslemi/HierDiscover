@@ -1,0 +1,155 @@
+"""Transfer-only endpoint, deliberately outside the immutable evaluation bundle."""
+
+import json
+from pathlib import Path
+import sys
+import time
+
+from evaluation import nibi_worker as worker
+
+
+BATCH_COUNT = 32
+BATCH_BYTES = 8 * 1024**2
+
+
+class Exchange:
+    def __init__(self, root, progress=lambda phase: None):
+        self.root = Path(root)
+        self.progress = progress
+        self.last_health = 0
+        self.health_error = None
+        self.health_warning = None
+        self.queued_checked = set()
+
+    def handle(self, payload):
+        action = payload["action"]
+        self.progress(action)
+        if action == "start":
+            if payload.get("recover") and not all((self.root / name).is_file()
+                                                  for name in ("contract.json", "allocations.json")):
+                raise worker.InfrastructureError("Saved Nibi spool is missing; refusing to recreate retained workers")
+            return worker.start(self.root, payload["contract"], recover=payload.get("recover", False))
+        if action == "sync":
+            return self.sync(payload["requests"], payload["wanted"])
+        if action == "stop_idle":
+            return worker.stop_idle(self.root, payload["contract"])
+        if action == "retire_idle":
+            return worker.retire_idle(self.root, payload["runs"])
+        if action == "stop":
+            worker.publish(self.root / "stop.json", {})
+            return {}
+        raise ValueError(f"Unknown Nibi exchange action: {action}")
+
+    def ingest(self, request, contract):
+        worker.validate_request(request)
+        if (request["payload"]["deployment"] != contract["deployment"]
+                or request["payload"]["config"] != contract["config"]
+                or request["allocation"] not in contract["jobs"]):
+            raise worker.InfrastructureError("Request does not match this run's evaluation contract")
+        directory = self.root / "tasks" / request["id"]
+        path = directory / "request.json"
+        if path.is_file():
+            if worker.canonical(worker.read(path)) != worker.canonical(request):
+                raise worker.InfrastructureError(f"Immutable Nibi input changed: {path}")
+            marker = self.root / "queue" / request["allocation"] / f"{request['created']:.6f}-{request['id']}"
+            if (directory / "claim").exists() or (directory / "result.json").exists() or marker.exists():
+                return
+        # Also repairs an upload interrupted between publishing the request and its queue marker.
+        worker.ingest(self.root, request)
+
+    def health(self):
+        if time.monotonic() - self.last_health < 30:
+            return
+        self.progress("checking worker heartbeats")
+        errors, warnings = [], []
+        for row in worker.read(self.root / "allocations.json"):
+            path = self.root / "pools" / row["job"] / "supervisor.json"
+            if not path.is_file():
+                warnings.append(f"{row['job']}: heartbeat unavailable")
+                continue
+            state = worker.read(path)
+            if state.get("error"):
+                errors.append(f"{row['job']}: {state['error']}; log: {path.with_name('srun.log')}")
+            elif time.time() - state["time"] > 90:
+                warnings.append(f"{row['job']}: heartbeat delayed")
+        self.health_error = "; ".join(errors) or None
+        self.health_warning = "; ".join(warnings) or None
+        self.last_health = time.monotonic()
+
+    def sync(self, requests, wanted):
+        started = time.monotonic()
+        contract = worker.read(self.root / "contract.json")
+        self.progress("saving requests")
+        for index, request in enumerate(requests):
+            self.ingest(request, contract)
+            self.queued_checked.add(request["id"])
+            self.progress(f"saved request {index + 1}/{len(requests)}")
+        ingested = time.monotonic()
+        self.progress("collecting results")
+        results, states, fatal = [], {}, None
+        queued_for = {}
+        result_bytes = 0
+        more_results = False
+        for index, identity in enumerate(wanted):
+            directory = self.root / "tasks" / worker.task_id(identity)
+            path = directory / "result.json"
+            if path.is_file():
+                states[identity] = "done"
+                size = path.stat().st_size
+                # One oversized result must still be deliverable.
+                if len(results) < BATCH_COUNT and (not results or result_bytes + size <= BATCH_BYTES):
+                    results.append(worker.read(path))
+                    result_bytes += size
+                else:
+                    more_results = True
+            elif (directory / "claim").exists():
+                states[identity] = "running"
+                path = directory / "started.json"
+                since = worker.read(path)["time"] if path.is_file() else (directory / "claim").stat().st_mtime
+                cfg = contract["config"]
+                if time.time() - since > cfg["sandbox_timeout_s"] + cfg["verification_timeout_s"] + 180:
+                    fatal = f"Worker lost while evaluating {identity}; task will not be repeated"
+            else:
+                path = directory / "request.json"
+                if path.is_file():
+                    if identity not in self.queued_checked:
+                        # A legacy upload may have stopped before publishing its queue marker.
+                        self.ingest(worker.read(path), contract)
+                        self.queued_checked.add(identity)
+                    states[identity] = "queued"
+                    queued_for[identity] = max(0, time.time() - path.stat().st_mtime)
+                else:
+                    states[identity] = "missing"
+            if (index + 1) % BATCH_COUNT == 0:
+                self.progress(f"checked {index + 1}/{len(wanted)} tasks")
+        collected = time.monotonic()
+        unfinished = any(state in {"queued", "running"} for state in states.values())
+        if unfinished:
+            self.health()
+            fatal = fatal or self.health_error
+        return {"results": results, "states": states, "fatal": fatal,
+                "queued_for": queued_for,
+                "more_results": more_results,
+                "warning": self.health_warning if unfinished else None,
+                "timings": {"save": ingested - started, "collect": collected - ingested,
+                            "health": time.monotonic() - collected}}
+
+
+def serve(root):
+    def emit(value):
+        print(worker.canonical(value), flush=True)
+
+    exchange = Exchange(root, progress=lambda phase: emit({"phase": phase}))
+    emit({"phase": "ready"})
+    for line in sys.stdin:
+        try:
+            reply = exchange.handle(json.loads(line))
+        except OSError as error:
+            reply = {"transport_error": f"Remote storage: {type(error).__name__}: {error}"}
+        except Exception as error:
+            reply = {"error": f"{type(error).__name__}: {error}"}
+        emit({"reply": reply})
+
+
+if __name__ == "__main__":
+    serve(Path(sys.argv[1]).resolve())

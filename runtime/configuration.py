@@ -221,7 +221,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--nibi-root", default=None, help="Shared absolute scratch directory on Nibi")
     p.add_argument("--nibi-jobs", default=None, help="Comma-separated existing Slurm allocation IDs")
     p.add_argument("--nibi-memory-mb", type=int, default=None, help="Memory budget per evaluation (default 2048 MiB)")
-    p.add_argument("--nibi-outage-s", type=float, default=None, help="Stop resumably after this long without transport (default 300s)")
+    p.add_argument("--nibi-outage-s", type=float, default=None, help="Repeat outage warnings at this interval while reconnecting (default 300s; does not stop training)")
     p.add_argument("--num-steps", type=int, default=None, help="Number of TTT-Discover steps (paper: 50)")
     p.add_argument("--groups-per-step", type=int, default=None, help='Parent states per step.')
     p.add_argument("--group-size", type=int, default=None, help='Rollouts per parent group.')
@@ -661,7 +661,7 @@ def load_config():
             raise ValueError("--nibi-jobs requires distinct comma-separated numeric allocation IDs")
         if (merged["nibi_memory_mb"] < 512 or not math.isfinite(merged["nibi_outage_s"])
                 or merged["nibi_outage_s"] <= 0):
-            raise ValueError("Nibi needs at least 512 MiB per evaluation and a positive finite outage limit")
+            raise ValueError("Nibi needs at least 512 MiB per evaluation and a positive finite outage warning interval")
     elif resume_dir is not None and (resume_dir / "nibi_eval").exists():
         raise ValueError("A durable Nibi run must resume with --evaluation-backend nibi")
     merged["eval_progress_interval_s"] = ydict.get(

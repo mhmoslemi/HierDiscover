@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import selectors
 import shlex
 import subprocess
 import threading
@@ -15,6 +16,7 @@ import time
 import uuid
 
 from evaluation.nibi_worker import InfrastructureError, canonical, digest, publish, read, task_id
+from evaluation.nibi_exchange import BATCH_BYTES, BATCH_COUNT
 
 
 DEFAULT_JOBS = "29403095,29403362,29404936,29407145,29409056,29409057,29409241"
@@ -35,7 +37,7 @@ def source_bundle():
 
 
 class SSHTransport:
-    timeout = 30
+    timeout = 120
 
     def __init__(self, cfg, run_id, files):
         self.host = cfg.nibi_host
@@ -46,12 +48,21 @@ class SSHTransport:
         self.bundle = f"{root}/code/{digest(files)}"
         self.root = f"{root}/runs/{run_id}"
         self.files = files
+        self.process = None
+        self.lock = threading.Lock()
+        self.closed = threading.Event()
+        self.buffer = bytearray()
+        self.stderr = bytearray()
+        self.phase = "SSH/remote startup"
+
+    def _ssh(self, command):
+        return ["ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
+                "-oServerAliveInterval=15", "-oServerAliveCountMax=3", self.host, command]
 
     def _call(self, command, payload):
         result = subprocess.run(
-            ["ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
-             "-oServerAliveInterval=5", "-oServerAliveCountMax=2", self.host,
-             command], input=canonical(payload), text=True, capture_output=True, timeout=self.timeout)
+            self._ssh(command), input=canonical(payload), text=True,
+            capture_output=True, timeout=self.timeout)
         if result.returncode:
             raise OSError(f"Nibi SSH exited {result.returncode}: {result.stderr[-1200:]}")
         try:
@@ -67,19 +78,133 @@ class SSHTransport:
             "import json,sys,pathlib,os,tempfile,shutil; "
             "p=json.load(sys.stdin); target=pathlib.Path(p['target']); "
             "target.parent.mkdir(parents=True,exist_ok=True); "
-            "tmp=pathlib.Path(tempfile.mkdtemp(dir=target.parent)); "
-            "[( (tmp/k).parent.mkdir(parents=True,exist_ok=True), (tmp/k).write_text(v)) "
-            "for k,v in p['files'].items()]; "
-            "exec(\"try:\\n os.rename(tmp,target)\\nexcept OSError:\\n shutil.rmtree(tmp)\\n\"); "
+            "exec(\"if not target.exists():\\n"
+            " tmp=pathlib.Path(tempfile.mkdtemp(dir=target.parent))\\n"
+            " for k,v in p['files'].items():\\n"
+            "  (tmp/k).parent.mkdir(parents=True,exist_ok=True)\\n"
+            "  (tmp/k).write_text(v)\\n"
+            " try: os.rename(tmp,target)\\n"
+            " except OSError: shutil.rmtree(tmp)\\n\"); "
             "assert all((target/k).read_text()==v for k,v in p['files'].items()); "
             "print('{}')"
         )
         self._call(shlex.join([self.python, "-c", script]), {"target": self.bundle, "files": self.files})
 
     def rpc(self, payload):
-        command = (f"cd {shlex.quote(self.bundle)} && "
-                   + shlex.join([self.python, "-m", "evaluation.nibi_worker", "rpc", self.root]))
-        return self._call(command, payload)
+        with self.lock:
+            started = time.monotonic()
+            try:
+                if self.closed.is_set():
+                    raise OSError("Nibi transport closed")
+                if self.process is None:
+                    # Load the new transfer handler against the original, immutable worker bundle.
+                    script = Path(__file__).with_name("nibi_exchange.py").read_text()
+                    command = (f"cd {shlex.quote(self.bundle)} && exec "
+                               + shlex.join([self.python, "-u", "-c", script, self.root]))
+                    self.phase = "SSH/remote startup"
+                    self.process = subprocess.Popen(self._ssh(command), stdin=subprocess.PIPE,
+                                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                    for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
+                        os.set_blocking(pipe.fileno(), False)
+                    self._exchange(ready=True)
+                connected = time.monotonic()
+                self.phase = "request upload"
+                value = self._exchange((canonical(payload) + "\n").encode())
+                if value.get("transport_error"):
+                    raise OSError(value["transport_error"])
+                if value.get("error"):
+                    raise InfrastructureError(value["error"])
+                elapsed = time.monotonic() - started
+                if elapsed >= 10:
+                    timings = ", ".join(f"{key}={seconds:.1f}s" for key, seconds in value.get("timings", {}).items())
+                    print(f"[nibi] slow exchange: total={elapsed:.1f}s, setup={connected - started:.1f}s"
+                          + (f", remote {timings}" if timings else ""), flush=True)
+                return value
+            except BaseException:
+                self._disconnect()
+                raise
+
+    def _exchange(self, data=b"", *, ready=False):
+        pending = memoryview(data)
+        deadline = time.monotonic() + self.timeout
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.process.stdout, selectors.EVENT_READ, "stdout")
+            selector.register(self.process.stderr, selectors.EVENT_READ, "stderr")
+            if pending:
+                selector.register(self.process.stdin, selectors.EVENT_WRITE, "stdin")
+            while True:
+                if self.closed.is_set():
+                    raise OSError("Nibi transport closed")
+                while b"\n" in self.buffer:
+                    line, _, rest = self.buffer.partition(b"\n")
+                    self.buffer = bytearray(rest)
+                    try:
+                        frame = json.loads(line)
+                    except ValueError as error:
+                        raise OSError("Invalid Nibi transfer frame") from error
+                    if "phase" in frame:
+                        self.phase = frame["phase"]
+                        if ready and self.phase == "ready":
+                            return
+                    elif "reply" in frame and not ready and not pending:
+                        return frame["reply"]
+                    else:
+                        raise OSError("Unexpected Nibi transfer frame")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OSError(f"Nibi transfer made no progress for {self.timeout}s during {self.phase}; "
+                                  f"{self.stderr.decode(errors='replace')}")
+                for key, _ in selector.select(min(remaining, 1)):
+                    try:
+                        if key.data == "stdin":
+                            written = os.write(key.fd, pending[:65536])
+                            pending = pending[written:]
+                            if not pending:
+                                selector.unregister(key.fileobj)
+                                self.phase = "waiting for remote handler"
+                            deadline = time.monotonic() + self.timeout
+                            continue
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        if key.data == "stdout":
+                            try:
+                                self.stderr = (self.stderr + os.read(self.process.stderr.fileno(), 65536))[-1200:]
+                            except BlockingIOError:
+                                pass
+                            raise OSError(f"Nibi exchange closed during {self.phase}; "
+                                          f"{self.stderr.decode(errors='replace')}")
+                        continue
+                    if key.data == "stdout":
+                        self.buffer.extend(chunk)
+                        deadline = time.monotonic() + self.timeout
+                    else:
+                        self.stderr = (self.stderr + chunk)[-1200:]
+
+    def _disconnect(self):
+        process, self.process = self.process, None
+        self.buffer.clear()
+        self.stderr.clear()
+        if process is not None:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                pipe.close()
+
+    def close(self):
+        self.closed.set()
+        with self.lock:
+            self._disconnect()
 
 
 class NibiEvaluator:
@@ -102,13 +227,14 @@ class NibiEvaluator:
         self.acknowledged = set()
         self.accepted = set()
         self.remote_states = {}
-        self.poll_cursor = 0
+        self.inspect_before_upload = set()
         self.error = None
         self.stop = threading.Event()
+        self.wake = threading.Event()
         self.thread = None
         self.remote_started = False
         self.outage_s = float(cfg.nibi_outage_s)
-        self.poll_s = 3
+        self.poll_s = 10
         files = source_bundle()
         config = {key: getattr(cfg, key) for key in CONFIG_KEYS if hasattr(cfg, key)}
         config.update(verification_timeout_s=120, eval_memory_mb=int(cfg.nibi_memory_mb))
@@ -130,19 +256,19 @@ class NibiEvaluator:
                 else:
                     request = read(path)
                     self.requests[request["id"]] = request
-            self.transport.bootstrap()
+                    self.inspect_before_upload.add(request["id"])
+            self._startup_retry(self.transport.bootstrap)
             self.remote_started = True
-            self._release_abandoned_startups(Path(run_dir), cfg)
-            started = time.monotonic()
-            while True:
-                reply = self.transport.rpc({"action": "start", "contract": self.contract,
-                                            "recover": has_spool})
+            self._startup_retry(lambda: self._release_abandoned_startups(Path(run_dir), cfg))
+            for _ in range(60):
+                reply = self._startup_retry(lambda: self.transport.rpc({
+                    "action": "start", "contract": self.contract, "recover": has_spool}))
                 self.allocations = reply["allocations"]
                 if reply["states"] and all(state in {"ready", "retained"} for state in reply["states"]):
                     break
-                if time.monotonic() - started > 120:
-                    raise InfrastructureError("Nibi workers did not become ready within 120s; inspect the remote srun logs")
                 time.sleep(2)
+            else:
+                raise InfrastructureError("Nibi workers did not become ready after 60 startup checks; inspect the remote srun logs")
             self.capacity = sum(row["slots"] for row in self.allocations)
             label = "resuming retained pools" if "retained" in reply["states"] else "ready"
             print(f"[nibi] {label}: " + ", ".join(f"{row['job']}={row['slots']} slots" for row in self.allocations)
@@ -153,8 +279,24 @@ class NibiEvaluator:
             try:
                 self._stop_idle_workers()
             finally:
-                self.lock_file.close()
+                try:
+                    close = getattr(getattr(self, "transport", None), "close", None)
+                    if close is not None:
+                        close()
+                finally:
+                    self.lock_file.close()
             raise
+
+    def _startup_retry(self, operation):
+        delay = 5
+        while True:
+            try:
+                return operation()
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print(f"[nibi] startup transfer unavailable; retrying in {delay}s: {error}", flush=True)
+                if self.stop.wait(delay):
+                    raise
+                delay = min(delay * 2, 60)
 
     def _release_abandoned_startups(self, run_dir, cfg):
         endpoint = [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]
@@ -245,7 +387,9 @@ class NibiEvaluator:
             path = self.directory / "results" / f"{identity}.json"
             if path.exists():
                 future.set_result(self._reward(request, read(path)))
-            self.condition.notify_all()
+            if sum(key not in self.acknowledged and not value.done()
+                   for key, value in self.pending.items()) >= BATCH_COUNT:
+                self.wake.set()
             return future
 
     @staticmethod
@@ -267,16 +411,27 @@ class NibiEvaluator:
     def _synchronize(self):
         with self.condition:
             outstanding = [identity for identity, future in self.pending.items() if not future.done()]
-            uploads = [identity for identity in outstanding if identity not in self.acknowledged][:8]
-            polling = [identity for identity in outstanding if identity in self.acknowledged]
-            start = self.poll_cursor % max(1, len(polling))
-            wanted = uploads + (polling[start:] + polling[:start])[:8]
-            self.poll_cursor = start + 8
+            uploads, upload_bytes = [], 0
+            for identity in outstanding:
+                if identity in self.acknowledged or identity in self.inspect_before_upload:
+                    continue
+                size = len(canonical(self.requests[identity]).encode())
+                if uploads and (len(uploads) >= BATCH_COUNT or upload_bytes + size > BATCH_BYTES):
+                    break
+                uploads.append(identity)
+                upload_bytes += size
+            wanted = outstanding
             requests = [self.requests[identity] for identity in uploads]
             snapshot = {identity: self.requests[identity] for identity in wanted}
         if not wanted:
-            return
-        reply = self.transport.rpc({"action": "sync", "requests": requests, "wanted": wanted})
+            return None
+        try:
+            reply = self.transport.rpc({"action": "sync", "requests": requests, "wanted": wanted})
+        except (OSError, subprocess.TimeoutExpired):
+            # The upload may have succeeded even when its reply did not arrive.
+            with self.condition:
+                self.inspect_before_upload.update(uploads)
+            raise
         if set(reply["states"]) != set(wanted):
             raise InfrastructureError("Nibi reply omitted requested task states")
         result_error = None
@@ -298,43 +453,70 @@ class NibiEvaluator:
         if result_error is not None:
             raise result_error
         for identity, state in reply["states"].items():
+            if state not in {"missing", "queued", "running", "done"}:
+                raise InfrastructureError(f"Invalid Nibi task state: {identity}: {state}")
+            self.inspect_before_upload.discard(identity)
             if state == "missing":
-                raise InfrastructureError(f"Nibi lost durable task {identity}; refusing automatic re-execution")
+                if identity in self.acknowledged or identity in uploads:
+                    raise InfrastructureError(f"Nibi lost durable task {identity}; refusing automatic re-execution")
+                continue
             self.acknowledged.add(identity)
             request = snapshot[identity]
-            if state == "queued" and time.time() - request["created"] > request["queue_timeout_s"]:
+            queued_for = reply.get("queued_for", {}).get(identity, time.time() - request["created"])
+            if state == "queued" and queued_for > request["queue_timeout_s"]:
                 raise InfrastructureError(f"Nibi task {identity} remained queued too long; resume after inspecting its allocation")
         if reply.get("fatal"):
             raise InfrastructureError(reply["fatal"])
+        warning = reply.get("warning")
+        if warning and warning != getattr(self, "health_warning", None):
+            print(f"[nibi] {warning}; retaining tasks while waiting for results", flush=True)
+        self.health_warning = warning
         with self.condition:
-            self.remote_states.update(reply["states"])
+            self.remote_states.update({key: "upload" if state == "missing" else state
+                                       for key, state in reply["states"].items()})
             active = [self.remote_states.get(identity, "upload")
                       for identity, future in self.pending.items() if not future.done()]
+            more_uploads = any(identity not in self.acknowledged and not future.done()
+                               for identity, future in self.pending.items())
         if time.monotonic() - getattr(self, "last_progress", 0) >= 30:
             print(f"[nibi] last observed: {active.count('upload')} awaiting transfer, "
                   f"{active.count('queued')} queued, {active.count('running')} running; "
                   f"{len(self.accepted)} results received in this run", flush=True)
             self.last_progress = time.monotonic()
+        return more_uploads or reply.get("more_results", False)
 
     def _run(self):
         disconnected = None
+        retry_delay = min(self.poll_s, 5)
+        last_warning = 0
         while not self.stop.is_set():
+            self.wake.clear()
             try:
-                self._synchronize()
+                more = self._synchronize()
+                if more is None:
+                    self.wake.wait(self.poll_s)
+                    continue
                 if disconnected is not None:
-                    print("[nibi] connection restored; collecting existing tasks", flush=True)
+                    print("[nibi] transfers resumed; collecting existing tasks", flush=True)
                 disconnected = None
+                retry_delay = min(self.poll_s, 5)
             except (OSError, subprocess.TimeoutExpired) as error:
+                now = time.monotonic()
                 if disconnected is None:
-                    disconnected = time.monotonic()
-                    print(f"[nibi] disconnected; remote work continues: {error}", flush=True)
-                if time.monotonic() - disconnected >= self.outage_s:
-                    self._fail(InfrastructureError(f"Nibi unreachable for {self.outage_s:g}s; results remain remote. Resume this run when connected."))
-                    return
+                    disconnected = now
+                    last_warning = now
+                    print(f"[nibi] transfer interrupted; remote work retained; retrying: {error}", flush=True)
+                elif now - last_warning >= self.outage_s:
+                    print(f"[nibi] no successful transfer for {now - disconnected:.0f}s; "
+                          f"still retrying, evaluations retained: {error}", flush=True)
+                    last_warning = now
+                self.stop.wait(retry_delay)
+                retry_delay = min(retry_delay * 2, 60)
+                continue
             except Exception as error:
                 self._fail(error)
                 return
-            self.stop.wait(self.poll_s)
+            self.wake.wait(0 if more else self.poll_s)
 
     def _fail(self, error):
         with self.condition:
@@ -345,13 +527,19 @@ class NibiEvaluator:
 
     def close(self):
         self.stop.set()
+        self.wake.set()
         try:
             self._fail(InfrastructureError("Nibi controller stopped; durable remote tasks were retained"))
-            if self.thread is not None:
-                self.thread.join(timeout=self.transport.timeout + 1)
             self._stop_idle_workers()
         finally:
-            self.lock_file.close()
+            try:
+                close = getattr(self.transport, "close", None)
+                if close is not None:
+                    close()
+                if self.thread is not None:
+                    self.thread.join(timeout=3)
+            finally:
+                self.lock_file.close()
 
     def finish(self):
         try:
@@ -368,6 +556,7 @@ class NibiEvaluator:
                     if identity in self.accepted:
                         self.requests.pop(identity, None)
                         self.acknowledged.discard(identity)
+                        self.inspect_before_upload.discard(identity)
 
 
 class NibiStepPool:

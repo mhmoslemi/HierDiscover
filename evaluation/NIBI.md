@@ -41,14 +41,27 @@ an immutable bundle automatically; model weights stay on the training host.
 
 ## Disconnects and resume
 
-SSH performs bounded batch transfers. Detached Slurm workers claim durable tasks
-and write results to scratch, so a lost connection does not cancel computation.
+One persistent SSH session performs bounded batch transfers. Detached Slurm
+workers claim durable tasks and write results to scratch, so a lost connection
+does not cancel computation.
 Each run has a UUID; each rollout has a permanent step/group/rollout ID and input
 digest. Repeated uploads acknowledge that task. They never launch it again.
 
-Individual SSH calls time out after 30 seconds. After 300 seconds of consecutive
-transport failure, the controller fails pending futures and leaves remote work
-intact. Override that grace period with `--nibi-outage-s`.
+The controller sends up to 32 requests or 8 MiB per batch, waiting at most ten
+seconds between exchanges for small batches. A single oversized request
+or result travels alone. Large backlogs drain without waiting between batches.
+Every exchange checks all outstanding task IDs and returns completed results in
+bounded pages. Local durable result files acknowledge receipt; only outstanding
+IDs are requested again. An interrupted transfer never requeues a claimed task.
+
+An exchange reconnects after 120 seconds without transfer or remote-handler
+progress. Remote progress messages identify the stalled phase; slow exchanges
+include handler timings. Retries back off to at most one per minute and continue
+until connection recovery or user interruption. `--nibi-outage-s` now controls
+the interval between outage warnings (default 300 seconds), not a training abort.
+Startup transfers also retry. Worker CPU bindings are audited at startup; normal
+exchanges check only supervisor heartbeats, at most once every 30 seconds.
+A delayed heartbeat is reported separately from a confirmed worker failure.
 
 Resume with:
 
@@ -62,6 +75,14 @@ missing rollouts, with a fresh sampling seed namespace. Hinge training restores
 the previous checkpoint and frontier before applying the unfinished update.
 Changing the evaluation code, endpoint, allocation list, evaluation settings,
 or an unfinished batch's counts/prompts is rejected; use a new run for those changes.
+
+The transfer handler is separate from the immutable evaluation bundle. This
+transport update therefore also works with existing runs and their running
+workers, without changing task digests, allocations, or the evaluation code.
+On resume or after a lost upload reply, the controller first checks task IDs
+remotely and uploads only missing requests. Partially published queue entries
+are repaired without restarting claimed evaluations. Queue deadlines begin at remote publication,
+so time spent waiting to upload during an outage does not consume them.
 
 A program timeout is a terminal candidate result. A lost worker or failed
 independent verifier is an infrastructure error, never a zero reward. An ambiguous
@@ -85,6 +106,6 @@ necessary to avoid a directory collision within the same minute. Once rollouts
 exist, use `--resume` to continue that run and reuse its saved evaluations.
 
 Pure remote evaluation still waits for results during an outage; it cannot
-guarantee uninterrupted training. The protocol and AC1 resume paths are covered
-by local fault tests. Actual Slurm behavior, authentication, filesystem visibility,
-and the site's detached-process policy require verification when you launch it.
+guarantee uninterrupted training. Actual Slurm behavior, authentication,
+filesystem visibility, and the site's detached-process policy must be observed
+when you launch it.
