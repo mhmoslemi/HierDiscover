@@ -40,10 +40,10 @@ from dataclasses import asdict, dataclass, field, replace
 from config_validation import PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
 
 
-AC1_CONSTRUCTION_LIMITS = (1_000, 100_000)
+AC1_CONSTRUCTION_LIMITS = (1_000, 500_000)
 CONSTRUCTION_LIMITS = {
     "ac2": (1_000, 500_000),
-    "erdos": (1, 1_000),
+    "erdos": (1, 5_000),
 }
 
 
