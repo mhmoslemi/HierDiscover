@@ -2103,10 +2103,19 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     from concurrent.futures import Future
     from problems.base import RewardResult
 
-    reward_pool, evaluate, stats = _evaluation_pool(
-        cfg, problem, rollout_count, step_idx, gen_pool, parallel_trainer)
+    remote = getattr(cfg, "evaluation_backend", "local") == "nibi"
+    if remote:
+        from evaluation.nibi import NibiStepPool
+        reward_pool = NibiStepPool(problem._nibi_evaluator)
+        stats = {"evaluation_backend": "nibi", "evaluation_isolated": True,
+                 "evaluation_workers": problem._nibi_evaluator.capacity,
+                 "evaluation_cpu_count": problem._nibi_evaluator.capacity * cfg.eval_cpus,
+                 "evaluation_processes_per_cpu": 0}
+    else:
+        reward_pool, evaluate, stats = _evaluation_pool(
+            cfg, problem, rollout_count, step_idx, gen_pool, parallel_trainer)
 
-    def submit(text, parent_ctx, final_text, format_issue):
+    def submit(text, parent_ctx, final_text, format_issue, *, evaluation_id=None):
         if format_issue is not None:
             future = Future()
             future.set_result(RewardResult(
@@ -2115,6 +2124,8 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 cpu_eval_progress.complete_without_worker()
             return future
         answer_options = {} if final_text is None else {"final_answer_text": final_text}
+        if remote:
+            return reward_pool.submit(evaluation_id, text, parent_ctx, **answer_options)
         if cpu_eval_progress is not None:
             return cpu_eval_progress.submit(reward_pool, evaluate, text, parent_ctx, **answer_options)
         return reward_pool.submit(evaluate, text, parent_ctx, **answer_options)
@@ -2348,7 +2359,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     ac1_archive = sampler.ac1_archive
     admit_on_evaluation = sampler.upstream_archive
     archive_in_evaluation_order = ac1_archive or admit_on_evaluation
-    if (sampler.ac1_ttt_rollouts or cfg.problem == "ac2") and pending_artifacts is None:
+    nibi_eval = getattr(cfg, "evaluation_backend", "local") == "nibi"
+    if (sampler.ac1_ttt_rollouts or cfg.problem == "ac2") and pending_artifacts is None and not nibi_eval:
         backup = archive_unfinished_rollout_step(exp_dir, step_idx)
         if backup is not None:
             setting_log_only(f"[resume] regenerating {cfg.problem.upper()} step {step_idx}; "
@@ -2445,7 +2457,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     # must use a unique temp file/dir and must not os.chdir or mutate shared
     # state; otherwise concurrent runs corrupt each other's rewards.
     cpu_eval_progress = None
-    if cfg.evaluation_gpu_id is None:
+    if cfg.evaluation_gpu_id is None and not nibi_eval:
         interval = getattr(cfg, "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
         cpu_eval_progress = CpuEvaluationProgress(step_idx, total_rollouts, interval=interval)
     reward_pool, submit_reward, evaluation_stats = _open_reward_pool(
@@ -2548,7 +2560,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         if result is None:
             fut = submit_reward(
                 record["text"], parent_ctxs[record["parent_group"]], record["_final_answer_text"],
-                record["output_format_issue"])
+                record["output_format_issue"],
+                evaluation_id=f"step{step_idx}-group{g}-rollout{record['rollout_index']}")
         else:
             fut = Future()
             fut.set_result(result)
@@ -2559,7 +2572,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             _record_evaluation_completion(completed, rollout if result is None else None))
         return fut
 
-    def _queue_rollout(job_idx, text, token_ids, behavior_logprobs=None):
+    def _queue_rollout(job_idx, text, token_ids, behavior_logprobs=None, *, restored=False):
         # Record malformed responses with the failure reward.
         token_ids = list(token_ids)
         if behavior_logprobs is not None:
@@ -2605,7 +2618,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             pending_meta.update(parent_fields[group_id],
                                 node_id=critic_step.rollout_id(step_idx, group_id, rollout_index))
         record["_pending_meta"] = pending_meta
-        if isolated_batch is None:
+        if isolated_batch is None and not (nibi_eval and restored):
             rollout_io_futures.append(rollout_io_pool.submit(
                 save_rollout_artifacts,
                 exp_dir, step_idx, group_id, rollout_index, text,
@@ -2614,6 +2627,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 behavior_logprobs=behavior_logprobs,
                 pending_meta=pending_meta,
             ))
+            if nibi_eval:
+                rollout_io_futures[-1].result()
         if (training_enabled and cfg.generation_backend == "vllm" and token_ids):
             vllm_logprob_records.append(record)
         if defer_gpu_evaluation:
@@ -2644,7 +2659,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     behavior_path = path.with_suffix(".behavior_logprobs.zlib")
                     record = _queue_rollout(
                         group, text, load_rollout_token_ids(path.with_suffix(".tokens.zlib")),
-                        load_rollout_logprobs(behavior_path) if behavior_path.is_file() else None)
+                        load_rollout_logprobs(behavior_path) if behavior_path.is_file() else None,
+                        restored=True)
                     if isolated_batch is not None:
                         if (record["_final_answer_text"] != row["final_answer"]
                                 or record["output_format_issue"] != row["format_issue"]):
@@ -2653,11 +2669,15 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                             record["reference_logprobs"] = load_rollout_logprobs(
                                 path.with_suffix(".reference_logprobs.zlib"))
                 print(f"[step {step_idx}] restored {len(saved_rows)} saved coder rollouts", flush=True)
-            elif gen_pool is not None:
+            generate_remaining = isolated_batch is None and (pending_artifacts is None or nibi_eval)
+            remaining_counts = [job["count"] - queued_by_parent[job["parent_group"]]
+                                for job in prompt_jobs]
+            seed_epoch = sum(queued_by_parent.values()) if nibi_eval else 0
+            if generate_remaining and any(remaining_counts) and gen_pool is not None:
                 generation_options = {
                     "prompts_by_group": [job["prompt_text"] for job in prompt_jobs],
                     "group_size": cfg.group_size,
-                    "counts_by_group": [job["count"] for job in prompt_jobs],
+                    "counts_by_group": remaining_counts,
                     "adapter_path": adapter_path,
                     "max_new_tokens": cfg.max_new_tokens,
                     "temperature": cfg.temperature,
@@ -2669,6 +2689,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 }
                 if cfg.generation_backend == "vllm":
                     generation_options["return_logprobs"] = training_enabled
+                if seed_epoch:
+                    generation_options["seed_epoch"] = seed_epoch
                 if sample_base_policy:
                     generation_options["base_policy_only"] = True
                 for job_idx, job_results in gen_pool.iter_group_jobs(**generation_options):
@@ -2676,7 +2698,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                         text, token_ids = result[:2]
                         behavior_logprobs = (result[2] if len(result) > 2 else None)
                         _queue_rollout(job_idx, text, token_ids, behavior_logprobs)
-            else:
+            elif generate_remaining and any(remaining_counts):
                 # In-process generation uses cross-prompt micro-batches rather
                 # than draining one parent at a time. Ordinary CPU verification
                 # overlaps later batches; one-card GPU-mode verification waits.
@@ -2685,7 +2707,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
 
                 def _seed_local_generation(seed_step):
                     if cfg.deterministic:
-                        torch.manual_seed((int(cfg.seed) * 1_000_003 + int(seed_step) * 1009 + 13) % (2**31 - 1))
+                        torch.manual_seed((int(cfg.seed) * 1_000_003 + int(seed_step) * 1009 + 13
+                                           + seed_epoch * 32_452_843) % (2**31 - 1))
 
                 _seed_local_generation(step_idx)
                 gen_bar = make_progress_bar(total_rollouts, desc="rollouts")
@@ -2693,7 +2716,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     for job_idx, responses in generate_prompt_jobs(
                             model, tokenizer,
                             [job["prompt_text"] for job in prompt_jobs],
-                            [job["count"] for job in prompt_jobs], cfg,
+                            remaining_counts, cfg,
                             cap_state=cap_state):
                         for (text, token_ids) in responses:
                             _queue_rollout(job_idx, text, token_ids)
@@ -3739,6 +3762,11 @@ def _main(trainer_startup):
                 cfg, merged = load_config()
                 merged.pop("_resume_dir", None)
         exp_dir = make_experiment_dir(cfg, resume_dir=resume_dir, config_dict=merged)
+        nibi_evaluator = None
+        if cfg.evaluation_backend == "nibi" and restart_step < cfg.num_steps:
+            from evaluation.nibi import NibiEvaluator
+            nibi_evaluator = NibiEvaluator(cfg, exp_dir)
+            trainer_startup.callback(nibi_evaluator.close)
         supervisor_run_file = os.environ.get("TTT_SUPERVISOR_RUN_FILE")
         if supervisor_run_file:
             run_file = Path(supervisor_run_file)
@@ -3817,6 +3845,8 @@ def _main(trainer_startup):
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
+    if nibi_evaluator is not None:
+        problem._nibi_evaluator = nibi_evaluator
     if getattr(problem, "problem_type", "") == "trimul":
         from problems.gpu_mode import verify_benchmark_environment
         for gpu_id in problem.kernel_gpu_ids:
@@ -3845,7 +3875,9 @@ def _main(trainer_startup):
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
-    if getattr(cfg, "cpu_pool_eval", False):
+    if cfg.evaluation_backend == "nibi":
+        evaluation_mode = "Nibi only; durable tasks across existing allocations"
+    elif getattr(cfg, "cpu_pool_eval", False):
         evaluation_mode = "OS-scheduled, one sandbox per rollout with inherited CPU settings"
     elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
@@ -4511,10 +4543,10 @@ def _main(trainer_startup):
             def _local_hf_rollouts(prompts_by_group, counts_by_group,
                                    adapter_path,
                                    max_new_tokens, temperature, top_p,
-                                   step_idx, top_k=None, min_p=None):
+                                   step_idx, top_k=None, min_p=None, seed_epoch=0):
                 backend.set_inference_mode()
                 if run_seed is not None:
-                    local_seed = worker_seed(run_seed, step_idx, 0)
+                    local_seed = (worker_seed(run_seed, step_idx, 0) + seed_epoch * 32_452_843) % (2**31 - 1)
                     torch.manual_seed(local_seed)
                     torch.cuda.manual_seed_all(local_seed)
                 try:
@@ -4600,8 +4632,11 @@ def _main(trainer_startup):
                 interrupted_spo_rs_artifacts = None
                 pending_spo_rs_artifacts = None
 
+            if cfg.evaluation_backend == "nibi":
+                from evaluation.nibi import partial_rollouts
+                pending_spo_rs_artifacts = partial_rollouts(exp_dir, step, cfg)
             finalize_pending_spo_rs = pending_spo_rs_artifacts is not None and not (
-                is_trimul or hybrid_loss or invariant_mode)
+                is_trimul or hybrid_loss or invariant_mode or cfg.evaluation_backend == "nibi")
             if interrupted_spo_rs_artifacts is not None:
                 stats = _resume_spo_rs_step_from_artifacts(
                     model, tokenizer, sampler, step,
@@ -4807,6 +4842,9 @@ def _main(trainer_startup):
             request_restart(generation_restart_reason)
             return
         _restart_for_exact_resume(exp_dir)
+
+    if nibi_evaluator is not None:
+        nibi_evaluator.finish()
 
     # ---- summary ----
     print("\n" + "=" * 70)

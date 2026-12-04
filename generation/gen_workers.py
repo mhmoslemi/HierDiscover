@@ -743,7 +743,7 @@ def _hf_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
             import numpy as _np
             seed_rank = int(gen_kwargs.get("seed_rank", rank))
             s = (int(seed) * 1_000_003 + int(step) * 1009
-                 + seed_rank * 7 + 13) % (2**31 - 1)
+                 + seed_rank * 7 + 13 + int(gen_kwargs.get("seed_epoch", 0)) * 32_452_843) % (2**31 - 1)
             random.seed(s)
             _np.random.seed(s % (2**32 - 1))
             torch.manual_seed(s)
@@ -936,16 +936,17 @@ def _vllm_engine_kwargs(model_name, max_seq_length, load_in_4bit,
     return kwargs
 
 
-def _vllm_job_seed(seed, step, rank, group_idx):
+def _vllm_job_seed(seed, step, rank, group_idx, seed_epoch=0):
     """Stable per-request seed; None preserves vLLM's stochastic default."""
     if seed is None:
         return None
-    return (worker_seed(seed, step, rank) + int(group_idx) * 104_729) % (2 ** 31 - 1)
+    return (worker_seed(seed, step, rank) + int(group_idx) * 104_729
+            + int(seed_epoch) * 32_452_843) % (2 ** 31 - 1)
 
 
-def _vllm_rollout_seed(seed, step, rank, group_idx, rollout_idx):
+def _vllm_rollout_seed(seed, step, rank, group_idx, rollout_idx, seed_epoch=0):
     """Stable independent seed for one flattened rollout request."""
-    base = _vllm_job_seed(seed, step, rank, group_idx)
+    base = _vllm_job_seed(seed, step, rank, group_idx, seed_epoch)
     if base is None:
         return None
     return (int(base) + (int(rollout_idx) + 1) * 1_000_003) % (2 ** 31 - 1)
@@ -1364,7 +1365,8 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
         sampling = dict(
             n=1, max_tokens=max_tokens, temperature=float(options["temperature"]),
             top_p=float(options["top_p"]), skip_special_tokens=True,
-            seed=_vllm_rollout_seed(seed, step, int(options.get("seed_rank", rank)), chain, 0),
+            seed=_vllm_rollout_seed(seed, step, int(options.get("seed_rank", rank)), chain, 0,
+                                    options.get("seed_epoch", 0)),
             output_kind=RequestOutputKind.FINAL_ONLY)
         if options.get("top_k") is not None:
             sampling["top_k"] = -1 if int(options["top_k"]) == 0 else int(options["top_k"])
@@ -1675,7 +1677,7 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                             temperature=float(gen_kwargs["temperature"]),
                             top_p=float(gen_kwargs["top_p"]),
                             seed=_vllm_rollout_seed(
-                                seed, step, seed_rank, group_idx, rollout_idx),
+                                seed, step, seed_rank, group_idx, rollout_idx, gen_kwargs.get("seed_epoch", 0)),
                             skip_special_tokens=True,
                             output_kind=RequestOutputKind.FINAL_ONLY,
                         )
@@ -1743,7 +1745,7 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                         temperature=float(gen_kwargs["temperature"]),
                         top_p=float(gen_kwargs["top_p"]),
                         seed=_vllm_job_seed(
-                            seed, step, seed_rank, group_idx),
+                            seed, step, seed_rank, group_idx, gen_kwargs.get("seed_epoch", 0)),
                         skip_special_tokens=True,
                     )
                     if gen_kwargs.get("top_k") is not None:
@@ -2498,7 +2500,7 @@ class GenerationPool:
                         max_new_tokens, temperature, top_p, step_idx=0,
                         show_progress=True, counts_by_group=None,
                         return_logprobs=False, progress_desc="rollouts",
-                        full_policy_sampling=False, top_k=None, min_p=None):
+                        full_policy_sampling=False, top_k=None, min_p=None, seed_epoch=0):
         """
         Stream generation results as each worker result arrives.
 
@@ -2531,7 +2533,8 @@ class GenerationPool:
                 jobs, step_idx=step_idx, total_expected=sum(counts), adapter_path=adapter_path,
                 max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p,
                 return_logprobs=return_logprobs, full_policy_sampling=full_policy_sampling,
-                top_k=top_k, min_p=min_p, progress_desc=progress_desc, show_progress=show_progress)
+                top_k=top_k, min_p=min_p, progress_desc=progress_desc, show_progress=show_progress,
+                seed_epoch=seed_epoch)
             return
         gen_kwargs = {
             "max_new_tokens": max_new_tokens,
@@ -2540,6 +2543,7 @@ class GenerationPool:
             "micro_batch": self.gen_micro_batch,
             "return_logprobs": bool(return_logprobs),
             "full_policy_sampling": bool(full_policy_sampling),
+            "seed_epoch": int(seed_epoch),
         }
         if top_k is not None:
             gen_kwargs["top_k"] = int(top_k)
@@ -2585,7 +2589,7 @@ class GenerationPool:
     def _iter_coder_jobs(self, jobs, *, step_idx, total_expected, adapter_path,
                          max_new_tokens, temperature, top_p, return_logprobs,
                          full_policy_sampling, top_k, min_p, progress_desc,
-                         show_progress):
+                         show_progress, seed_epoch=0):
         """Dispatch fixed coder jobs while the caller scores and saves results."""
         # Bound completed long-response buffering when the consumer is slow.
         outputs = queue.Queue(maxsize=max(2, 2 * self.num_workers))
@@ -2600,7 +2604,7 @@ class GenerationPool:
                         temperature=temperature, top_p=top_p,
                         return_logprobs=return_logprobs,
                         full_policy_sampling=full_policy_sampling,
-                        top_k=top_k, min_p=min_p)) as stream:
+                        top_k=top_k, min_p=min_p, seed_epoch=seed_epoch)) as stream:
                     for item in stream:
                         while not stopped.is_set():
                             try:
@@ -2640,7 +2644,7 @@ class GenerationPool:
 
     def _dispatch_coder_jobs(self, jobs, stopped, *, step_idx, total_expected,
                              adapter_path, max_new_tokens, temperature, top_p,
-                             return_logprobs, full_policy_sampling, top_k, min_p):
+                             return_logprobs, full_policy_sampling, top_k, min_p, seed_epoch=0):
         """Feed the planned samples into available vLLM decoding slots."""
         pending = deque()
         inflight = {rank: set() for rank in range(self.num_workers)}
@@ -2655,7 +2659,7 @@ class GenerationPool:
         options = dict(
             max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p,
             micro_batch=self.gen_micro_batch, return_logprobs=bool(return_logprobs),
-            full_policy_sampling=bool(full_policy_sampling), seed_rank=0)
+            full_policy_sampling=bool(full_policy_sampling), seed_rank=0, seed_epoch=int(seed_epoch))
         if top_k is not None:
             options["top_k"] = int(top_k)
         if min_p is not None:
@@ -2965,7 +2969,7 @@ class HybridHFGenerationPool:
                         max_new_tokens, temperature, top_p, step_idx=0,
                         show_progress=True, counts_by_group=None,
                         progress_desc="rollouts",
-                        full_policy_sampling=False, top_k=None, min_p=None):
+                        full_policy_sampling=False, top_k=None, min_p=None, seed_epoch=0):
         counts = ([int(group_size)] * len(prompts_by_group)
                   if counts_by_group is None
                   else [int(value) for value in counts_by_group])
@@ -2992,7 +2996,7 @@ class HybridHFGenerationPool:
                         step_idx=step_idx, show_progress=False,
                         counts_by_group=remote_counts,
                         full_policy_sampling=full_policy_sampling,
-                        top_k=top_k, min_p=min_p):
+                        top_k=top_k, min_p=min_p, seed_epoch=seed_epoch):
                     events.put(("result", item))
             except BaseException as exc:
                 events.put(("error", exc))
@@ -3037,6 +3041,7 @@ class HybridHFGenerationPool:
                 "temperature": temperature,
                 "top_p": top_p,
                 "step_idx": step_idx,
+                "seed_epoch": seed_epoch,
                 "top_k": top_k,
                 "min_p": min_p,
             }

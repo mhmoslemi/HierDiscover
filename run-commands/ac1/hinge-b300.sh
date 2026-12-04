@@ -36,4 +36,5 @@ mkdir -p "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" \
     "$FLASHINFER_WORKSPACE_BASE" "$MPLCONFIGDIR"
 
 exec python3 runtime/run_supervisor.py -- python3 orchestrator.py \
-    --config "$config_path" --coder-model-name /home/mhm/models/gpt-oss-120b --hardware-profile B300_full_ram --fused-long-attention "$@"
+    --config "$config_path" --coder-model-name /home/mhm/models/gpt-oss-120b --hardware-profile B300_full_ram \
+    --fused-long-attention --evaluation-backend nibi "$@"

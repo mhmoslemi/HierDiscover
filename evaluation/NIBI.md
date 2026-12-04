@@ -1,0 +1,77 @@
+# AC1 hinge evaluation on Nibi
+
+Run `run-commands/ac1/hinge-b300.sh` from the training host. This launcher selects
+`--evaluation-backend nibi`. Other launchers still use local evaluation.
+Both generated programs and the independent AC1 verifier run on Nibi. There is
+no local fallback, Vulcan backend, or Telegram integration.
+
+The defaults use SSH alias `Nibi`, Python
+`/home/mmoslem3/scratch/unsloth_env/bin/python`, shared scratch directory
+`/home/mmoslem3/scratch/hierdiscover-evaluation`, and these existing allocations:
+
+| Allocation | CPU-based maximum at two CPUs per evaluation |
+| --- | ---: |
+| 29403095 | 50 |
+| 29403362 | 50 |
+| 29404936 | 50 |
+| 29407145 | 50 |
+| 29409056 | 30 |
+| 29409057 | 30 |
+| 29409241 | 30 |
+
+Startup reads each allocation's actual `AllocTRES` CPU and total memory values.
+It requires your jobs to be running on one node each, with enough remaining wall
+time for an evaluation. Capacity is the smaller
+of CPUs / `eval_cpus` and memory / (evaluation memory + 256 MiB worker overhead).
+The evaluation memory default is 2048 MiB. Thus a job with **6 GiB total** can
+host only two workers at the default budget; a displayed `6G` per CPU means
+something very different. Startup prints the effective capacities and verifies
+that worker CPU masks do not overlap.
+
+Workers occupy exclusive steps inside these allocations; the launcher does not
+submit or cancel allocations and does not evict other job steps. Busy allocations
+fail startup instead of oversubscribing. Assignments balance unfinished work
+divided by each allocation's capacity. Running tasks never move between nodes.
+
+Override connection/resource settings with `--nibi-host`, `--nibi-python`,
+`--nibi-root`, `--nibi-jobs` (comma-separated IDs), or `--nibi-memory-mb`.
+SSH must already authenticate without interaction from the training host.
+The Nibi Python environment needs NumPy and SciPy. Source code is copied into
+an immutable bundle automatically; model weights stay on the training host.
+
+## Disconnects and resume
+
+SSH performs bounded batch transfers. Detached Slurm workers claim durable tasks
+and write results to scratch, so a lost connection does not cancel computation.
+Each run has a UUID; each rollout has a permanent step/group/rollout ID and input
+digest. Repeated uploads acknowledge that task. They never launch it again.
+
+Individual SSH calls time out after 30 seconds. After 300 seconds of consecutive
+transport failure, the controller fails pending futures and leaves remote work
+intact. Override that grace period with `--nibi-outage-s`.
+
+Resume with:
+
+```sh
+run-commands/ac1/hinge-b300.sh --resume runs/<your-run>
+```
+
+Keep the run directory, its `nibi_eval` directory, and the remote scratch spool.
+Saved candidates and results are reused. Partial batches generate only their
+missing rollouts, with a fresh sampling seed namespace. Hinge training restores
+the previous checkpoint and frontier before applying the unfinished update.
+Changing the evaluation code, endpoint, allocation list, evaluation settings,
+or an unfinished batch's counts/prompts is rejected; use a new run for those changes.
+
+A program timeout is a terminal candidate result. A lost worker or failed
+independent verifier is an infrastructure error, never a zero reward. An ambiguous
+claim is retained and **not automatically retried**. Inspect the task's
+`started.json`, `worker.log`, and `result.json` under the remote run's `tasks/`,
+and the allocation's `pools/<job>/srun.log`. Successful completion asks the worker
+steps to exit; interruption keeps them available for resume. Extending a run after
+its worker steps were released requires a new run.
+
+Pure remote evaluation still waits for results during an outage; it cannot
+guarantee uninterrupted training. The protocol and AC1 resume paths are covered
+by local fault tests. Actual Slurm behavior, authentication, filesystem visibility,
+and the site's detached-process policy require verification when you launch it.

@@ -318,6 +318,10 @@ def restart_changed_rollout_step(cfg, exp_dir, step):
     if not (budget_changed or prompt_changed):
         return None
 
+    if (run / "nibi_eval").exists():
+        raise ValueError("Cannot change rollout counts or prompts for an unfinished Nibi step; "
+                         "restore the original configuration or start a new run")
+
     backup = archive_unfinished_rollout_step(exp_dir, step)
     reasons = []
     if budget_changed:

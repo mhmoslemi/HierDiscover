@@ -215,6 +215,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-circles", type=int, default=None)
     p.add_argument("--target", type=float, default=None)
     p.add_argument("--sandbox-timeout-s", type=float, default=None)
+    p.add_argument("--evaluation-backend", choices=("local", "nibi"), default=None)
+    p.add_argument("--nibi-host", default=None, help="SSH alias on the training host")
+    p.add_argument("--nibi-python", default=None)
+    p.add_argument("--nibi-root", default=None, help="Shared absolute scratch directory on Nibi")
+    p.add_argument("--nibi-jobs", default=None, help="Comma-separated existing Slurm allocation IDs")
+    p.add_argument("--nibi-memory-mb", type=int, default=None, help="Memory budget per evaluation (default 2048 MiB)")
+    p.add_argument("--nibi-outage-s", type=float, default=None, help="Stop resumably after this long without transport (default 300s)")
     p.add_argument("--num-steps", type=int, default=None, help="Number of TTT-Discover steps (paper: 50)")
     p.add_argument("--groups-per-step", type=int, default=None, help='Parent states per step.')
     p.add_argument("--group-size", type=int, default=None, help='Rollouts per parent group.')
@@ -637,6 +644,26 @@ def load_config():
     for key in list(merged):
         if key.startswith(("vulcan", "nibi")):
             merged.pop(key)
+    merged["evaluation_backend"] = args.evaluation_backend or saved.get("evaluation_backend", "local")
+    if merged["evaluation_backend"] == "nibi":
+        from evaluation.nibi import DEFAULT_JOBS
+        defaults = {
+            "nibi_host": "Nibi", "nibi_python": "/home/mmoslem3/scratch/unsloth_env/bin/python",
+            "nibi_root": "/home/mmoslem3/scratch/hierdiscover-evaluation", "nibi_jobs": DEFAULT_JOBS,
+            "nibi_memory_mb": 2048, "nibi_outage_s": 300,
+        }
+        for key, default in defaults.items():
+            value = getattr(args, key)
+            previous = saved.get(key, default) if saved.get("evaluation_backend") == "nibi" else default
+            merged[key] = value if value is not None else previous
+        jobs = merged["nibi_jobs"].split(",")
+        if not jobs or any(not job.isdigit() for job in jobs) or len(set(jobs)) != len(jobs):
+            raise ValueError("--nibi-jobs requires distinct comma-separated numeric allocation IDs")
+        if (merged["nibi_memory_mb"] < 512 or not math.isfinite(merged["nibi_outage_s"])
+                or merged["nibi_outage_s"] <= 0):
+            raise ValueError("Nibi needs at least 512 MiB per evaluation and a positive finite outage limit")
+    elif resume_dir is not None and (resume_dir / "nibi_eval").exists():
+        raise ValueError("A durable Nibi run must resume with --evaluation-backend nibi")
     merged["eval_progress_interval_s"] = ydict.get(
         "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
     merged.pop("coder_retry", None)
@@ -779,7 +806,7 @@ def load_config():
             if merged.get("eval_cpus") != 1:
                 merged["eval_cpus"] = 2
             merged["reward_workers"] = 1
-        if not os_scheduled_cpu_evaluation:
+        if not os_scheduled_cpu_evaluation and merged["evaluation_backend"] == "local":
             if int(merged.get('reward_workers', 0) or 0) < 1:
                 raise ValueError(
                     "--isolate-eval requires reward_workers >= 1; in this mode "
@@ -1002,7 +1029,10 @@ def load_config():
     merged["target_modules"] = tuple(merged["target_modules"])
     cfg = SimpleNamespace(**merged)
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
-    if cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation:
+    if cfg.evaluation_backend == "nibi" and (cfg.problem != "ac1" or cfg.advantage_mode != "hinge"):
+        raise ValueError("Nibi evaluation currently supports AC1 hinge only")
+    if (cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation
+            and cfg.evaluation_backend == "local"):
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:
         raise ValueError("vLLM generation requires num_gpus >= 1")

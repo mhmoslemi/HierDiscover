@@ -177,13 +177,23 @@ class ACInequalities(Problem):
                 verification = run_code(
                     f"import numpy as np\n\n{self._eval_src}\n\ndef verify():\n"
                     f"    return evaluate_sequence({json.dumps(output, allow_nan=False)})\n",
-                    "verify", timeout_s=None, max_cpus=self.sandbox_max_cpus)
+                    "verify", timeout_s=self.cfg.get("verification_timeout_s"),
+                    max_cpus=self.sandbox_max_cpus,
+                    memory_limit_bytes=(int(self.cfg["eval_memory_mb"]) * 1024**2
+                                        if "eval_memory_mb" in self.cfg else None))
                 if not verification["ok"]:
+                    if "verification_timeout_s" in self.cfg:
+                        from evaluation.nibi_worker import InfrastructureError
+                        raise InfrastructureError(f"Independent AC1 verifier failed: {verification['error']}")
                     raise ValueError(verification["error"])
                 result = float(verification["value"])
             else:
                 result = float(self._evaluate(output))
         except Exception as exc:
+            if "verification_timeout_s" in self.cfg:
+                from evaluation.nibi_worker import InfrastructureError
+                if isinstance(exc, InfrastructureError):
+                    raise
             res.msg = f"invalid_solution: {exc}"
             res.failure_kind = "constraint"
             return res
