@@ -632,3 +632,4 @@ def test_second_interrupt_during_cleanup_does_not_block_next_launch(tmp_path):
         assert set(simulator.owners.values()) == {restarted.transport.root}
     finally:
         restarted.close()
+
