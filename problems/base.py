@@ -72,8 +72,6 @@ class RewardResult:
     # distinct from code failures.
     failure_kind: str = ""
     poisson: Optional[float] = None
-    evaluation_site: Optional[str] = None
-    local_timeout_retry: bool = False
 
 
 def is_code_failure(res) -> bool:
@@ -125,21 +123,6 @@ class Problem(ABC):
             # The legacy H100 mode sizes native thread pools to fit its RAM cap.
             self.sandbox_max_cpus = (
                 1 if self.cfg.get("os_scheduled_cpu_evaluation") else self.eval_cpus)
-        self.vulcan_evaluator = None
-        self.nibi_evaluator = None
-        if self.cfg.get("vulcan", False) and self.cfg.get("nibi", False):
-            from evaluation.remote_cpu import RemoteCpuEvaluator
-            self.vulcan_evaluator = RemoteCpuEvaluator(self.cfg)
-        elif self.cfg.get("vulcan", False):
-            from evaluation.vulcan import VulcanEvaluator
-            self.vulcan_evaluator = VulcanEvaluator(self.cfg)
-        elif self.cfg.get("nibi", False):
-            from evaluation.vulcan import VulcanEvaluator
-            self.nibi_evaluator = VulcanEvaluator.for_nibi(self.cfg)
-
-    @property
-    def remote_evaluator(self):
-        return self.nibi_evaluator or self.vulcan_evaluator
 
     # ---- prompt / sandbox program / scoring (subclasses implement) ----
     @abstractmethod
@@ -171,7 +154,6 @@ class Problem(ABC):
                        memory_limit_bytes: Optional[int] = None,
                        final_answer_text: Optional[str] = None,
                        on_sandbox_deadline=None,
-                       sandbox_runner=None,
                        ) -> RewardResult:
         res = RewardResult(reward=self.fail_score)
         ac1_ttt_rollouts = (getattr(self, "problem_type", None) == "ac1"
@@ -192,9 +174,7 @@ class Problem(ABC):
         res.code = stored_code
 
         full_code = self.preprocess(code, parent)
-        sandbox = (sandbox_runner if sandbox_runner is not None else
-                   self.vulcan_evaluator.run_code if self.vulcan_evaluator is not None else run_code)
-        out = sandbox(
+        out = run_code(
             full_code,
             entrypoint=self.entrypoint,
             timeout_s=timeout_s,

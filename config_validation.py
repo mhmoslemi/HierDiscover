@@ -61,9 +61,6 @@ COMMON_OPTIONAL_KEYS = frozenset({
     "coder_reasoning_effort",
     "max_seq_length", "max_new_tokens",  # Otherwise derived from the coder.
     "advantage_mode", "isolate_eval", "cpu_pool_eval", "eval_progress_interval_s",
-    "vulcan", "vulcan_host", "vulcan_job_ids", "vulcan_python",
-    "nibi", "nibi_host", "nibi_job_ids", "nibi_python", "nibi_tail_evals",
-    "nibi_retry_local_timeouts",
     "fused_long_attention",
     "min_p", "uct", "parent_selection",
     "spo_rs_d_half", "spo_rs_rho_min", "spo_rs_rho_max",
@@ -135,16 +132,6 @@ EXCLUSIVE_KEY_OWNERS = {
     "budget_s": frozenset({"erdos", "erdos-c4", "ac1", "ac2", "circle_packing"}),
     "eval_cpus": CPU_PROBLEMS,
     "cpu_pool_eval": CPU_PROBLEMS,
-    "vulcan": CPU_PROBLEMS,
-    "vulcan_host": CPU_PROBLEMS,
-    "vulcan_job_ids": CPU_PROBLEMS,
-    "vulcan_python": CPU_PROBLEMS,
-    "nibi": frozenset({"ac1", "ac2", "erdos"}),
-    "nibi_host": frozenset({"ac1", "ac2", "erdos"}),
-    "nibi_job_ids": frozenset({"ac1", "ac2", "erdos"}),
-    "nibi_python": frozenset({"ac1", "ac2", "erdos"}),
-    "nibi_tail_evals": frozenset({"ac2", "erdos"}),
-    "nibi_retry_local_timeouts": frozenset({"ac2", "erdos"}),
     "max_coeff_count": frozenset({"erdos-c4"}),
     "benchmark_c4": frozenset({"erdos-c4"}),
     "problem_type": frozenset({"ac1", "ac2", "gpu_mode"}),
@@ -313,43 +300,6 @@ def validate_problem_config(
         _positive_int(data, "eval_cpus", source)
     if "cpu_pool_eval" in data and not isinstance(data["cpu_pool_eval"], bool):
         raise ValueError(f"{_label(source)}: cpu_pool_eval must be true or false")
-    if "vulcan" in data and not isinstance(data["vulcan"], bool):
-        raise ValueError(f"{_label(source)}: vulcan must be true or false")
-    if "nibi" in data and not isinstance(data["nibi"], bool):
-        raise ValueError(f"{_label(source)}: nibi must be true or false")
-    if "nibi_retry_local_timeouts" in data and not isinstance(data["nibi_retry_local_timeouts"], bool):
-        raise ValueError(f"{_label(source)}: nibi_retry_local_timeouts must be true or false")
-    if data.get("nibi") and data.get("vulcan") and problem != "ac1":
-        raise ValueError(f"{_label(source)}: nibi hybrid evaluation and vulcan-only evaluation are mutually exclusive")
-    if problem == "ac1" and data.get("nibi") and not data.get("vulcan"):
-        raise ValueError(f"{_label(source)}: AC1 nibi requires vulcan: true for remote-only evaluation")
-    if data.get("nibi") or "nibi_job_ids" in data:
-        jobs = data.get("nibi_job_ids")
-        if (not isinstance(jobs, list) or not jobs
-                or any(type(job) is not int or job <= 0 for job in jobs)
-                or len(set(jobs)) != len(jobs)):
-            raise ValueError(f"{_label(source)}: nibi_job_ids must be distinct positive integers")
-    for key in ("nibi_host", "nibi_python"):
-        if key in data or data.get("nibi"):
-            value = data.get(key)
-            if not isinstance(value, str) or not value.strip() or value.startswith("-"):
-                raise ValueError(f"{_label(source)}: {key} must be a non-empty host/path")
-    if "nibi_tail_evals" in data:
-        value = data["nibi_tail_evals"]
-        if type(value) is not int or value < 0:
-            raise ValueError(f"{_label(source)}: nibi_tail_evals must be a non-negative integer")
-    if data.get("vulcan") or "vulcan_job_ids" in data:
-        jobs = data.get("vulcan_job_ids")
-        if (not isinstance(jobs, list) or not jobs
-                or any(type(job) is not int or job <= 0 for job in jobs)
-                or len(set(jobs)) != len(jobs)):
-            raise ValueError(
-                f"{_label(source)}: vulcan_job_ids must be a non-empty list of distinct positive integers")
-    for key in ("vulcan_host", "vulcan_python"):
-        if key in data or data.get("vulcan"):
-            value = data.get(key)
-            if not isinstance(value, str) or not value.strip() or value.startswith("-"):
-                raise ValueError(f"{_label(source)}: {key} must be a non-empty host/path")
     if "eval_progress_interval_s" in data:
         value = data["eval_progress_interval_s"]
         if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value <= 0:

@@ -297,15 +297,7 @@ def _evaluated_rollout_meta(pending_meta, result):
         "failure_kind": result.failure_kind,
         "sandbox_stdout": _saved_evaluator_output(result.stdout),
         "poisson": result.poisson,
-        **_evaluation_site_fields(result),
     }
-
-
-def _evaluation_site_fields(result):
-    site = getattr(result, "evaluation_site", None)
-    return ({"evaluation_site": site,
-             "local_timeout_retry": bool(getattr(result, "local_timeout_retry", False))}
-            if site is not None else {})
 
 
 def _archive_construction_metadata(result, limits):
@@ -1134,7 +1126,7 @@ def _finalize_pending_spo_rs_artifacts(
     evaluation_pool, evaluate_response, _ = _evaluation_pool(
         cfg, problem, len(artifacts), step_idx, gen_pool, recovering=True)
 
-    def evaluate(item, *, on_sandbox_deadline=None, evaluation_site="local"):
+    def evaluate(item, *, on_sandbox_deadline=None):
         meta = item["meta"]
         response_text = item["response_path"].read_text(encoding="utf-8", errors="replace")
         final_text, issue = _rollout_code_input(
@@ -1146,8 +1138,6 @@ def _finalize_pending_spo_rs_artifacts(
         answer_options = {} if final_text is None else {"final_answer_text": final_text}
         if on_sandbox_deadline is not None:
             answer_options["on_sandbox_deadline"] = on_sandbox_deadline
-        if getattr(cfg, "nibi", False) and not getattr(cfg, "vulcan", False):
-            answer_options["evaluation_site"] = evaluation_site
         parent_context = parent_contexts[int(meta["parent_group"])]
         return evaluate_response(response_text, parent_context, **answer_options)
 
@@ -1256,8 +1246,6 @@ def _finalize_pending_spo_rs_artifacts(
                 artifacts_already_saved=True)
             item["meta"] = evaluated_meta
     finally:
-        if problem.remote_evaluator is not None and sys.exc_info()[0] is not None:
-            problem.remote_evaluator.close()
         evaluation_pool.shutdown(wait=True, cancel_futures=False)
         if cpu_eval_progress is not None:
             cpu_eval_progress.close()
@@ -1991,71 +1979,8 @@ def _automatic_sandbox_memory_limit_bytes(concurrent_sandboxes: int) -> int:
 
 def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                      parallel_trainer=None, *, recovering=False):
-    local_pool, local_evaluate, stats = _standard_evaluation_pool(
-        cfg, problem, rollout_count, step_idx, gen_pool, parallel_trainer, recovering=recovering)
-    if not getattr(cfg, "nibi", False) or getattr(cfg, "vulcan", False):
-        return local_pool, local_evaluate, stats
-
-    from concurrent.futures import ThreadPoolExecutor
-    from evaluation.hybrid_cpu import HybridCpuPool
-
-    remote = problem.nibi_evaluator
-    retry_timeouts = getattr(cfg, "nibi_retry_local_timeouts", True)
-    remote_workers = max(1, min(rollout_count, remote.capacity))
-    remote_pool = ThreadPoolExecutor(max_workers=remote_workers)
-    pool = HybridCpuPool(
-        local_pool, remote_pool, local_workers=stats["evaluation_workers"],
-        remote_workers=remote_workers, rollout_count=rollout_count,
-        remote_tail=getattr(cfg, "nibi_tail_evals", 30), retry_local_timeouts=retry_timeouts)
-
-    def evaluate(text, parent_ctx, *, evaluation_site="local", **answer_options):
-        if evaluation_site == "nibi":
-            return problem.compute_reward(
-                text, parent_ctx, cfg.sandbox_timeout_s,
-                sandbox_runner=remote.run_code, **answer_options)
-        return local_evaluate(text, parent_ctx, **answer_options)
-
-    setting_log_only(
-        f"[step {step_idx}] local + Nibi evaluation: {stats['evaluation_workers']} local "
-        f"workers + {remote_workers} Nibi workers; final {min(rollout_count, getattr(cfg, 'nibi_tail_evals', 30))} "
-        f"submissions go to Nibi; local timeouts {'retry on Nibi' if retry_timeouts else 'are final'}",
-        flush=True)
-    return pool, evaluate, {**stats,
-                            "evaluation_local_workers": stats["evaluation_workers"],
-                            "evaluation_remote_workers": remote_workers,
-                            "evaluation_workers": stats["evaluation_workers"] + remote_workers}
-
-
-def _standard_evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
-                              parallel_trainer=None, *, recovering=False):
     from concurrent.futures import ThreadPoolExecutor
     from queue import Queue
-
-    if getattr(cfg, "vulcan", False):
-        remote = problem.remote_evaluator
-        n_reward_workers = max(1, min(rollout_count, remote.capacity))
-
-        def evaluate(text, parent_ctx, **answer_options):
-            if not getattr(cfg, "nibi", False):
-                return problem.compute_reward(
-                    text, parent_ctx, cfg.sandbox_timeout_s, **answer_options)
-            # Keep the construction and AC1's independent verifier on one site.
-            with remote.evaluation_slot() as client:
-                result = problem.compute_reward(
-                    text, parent_ctx, cfg.sandbox_timeout_s, **answer_options)
-                result.evaluation_site = client.cluster_name.lower()
-                return result
-
-        setting_log_only(
-            f"[step {step_idx}] {remote.cluster_name} evaluation: {remote.host}, jobs {remote.job_ids}, "
-            f"{remote.nodes}; up to {remote.capacity} exclusive two-CPU sandboxes; "
-            "sandbox time starts after Slurm assigns CPUs", flush=True)
-        return ThreadPoolExecutor(max_workers=n_reward_workers), evaluate, {
-            "evaluation_isolated": True,
-            "evaluation_workers": n_reward_workers,
-            "evaluation_cpu_count": remote.capacity * 2,
-            "evaluation_processes_per_cpu": 0.5,
-        }
 
     if getattr(cfg, "os_scheduled_cpu_evaluation", False):
         n_reward_workers = max(1, rollout_count)
@@ -2183,8 +2108,6 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
 
     def submit(text, parent_ctx, final_text, format_issue):
         if format_issue is not None:
-            if getattr(cfg, "nibi", False) and not getattr(cfg, "vulcan", False):
-                reward_pool.skip()
             future = Future()
             future.set_result(RewardResult(
                 reward=float(problem.fail_score), msg=format_issue, failure_kind="code"))
@@ -3199,8 +3122,6 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 eval_bar.close()
                 eval_bar_closed = True
     finally:
-        if problem.remote_evaluator is not None and sys.exc_info()[0] is not None:
-            problem.remote_evaluator.close()
         reward_pool.shutdown(wait=True)
         if cpu_eval_progress is not None:
             cpu_eval_progress.close()
@@ -3427,7 +3348,6 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 "ran": bool(res.ran),
                 "msg": res.msg,
                 "failure_kind": res.failure_kind,
-                **_evaluation_site_fields(res),
                 **({"advantage": float(advantages[r_idx])} if critic_mode else _rollout_advantage_fields(
                     advantages[r_idx], ttt_advantage=ttt_advantages[r_idx],
                     spo_rs_advantage=spo_rs_advantage,
@@ -3769,11 +3689,11 @@ def _require_h100_generation_memory(cfg, gpu_ids):
 
 
 def main():
-    with ExitStack() as run_notifications, ExitStack() as trainer_startup:
-        return _main(trainer_startup, run_notifications)
+    with ExitStack() as trainer_startup:
+        return _main(trainer_startup)
 
 
-def _main(trainer_startup, run_notifications):
+def _main(trainer_startup):
     _install_console_timestamps()
     terminal_log = _install_terminal_log()
     from builtins import print as console_print
@@ -3897,9 +3817,6 @@ def _main(trainer_startup, run_notifications):
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
-    if problem.remote_evaluator is not None:
-        problem.remote_evaluator.bind_run(exp_dir)
-        run_notifications.push(problem.remote_evaluator.notify_error_on_exit)
     if getattr(problem, "problem_type", "") == "trimul":
         from problems.gpu_mode import verify_benchmark_environment
         for gpu_id in problem.kernel_gpu_ids:
@@ -3928,21 +3845,7 @@ def _main(trainer_startup, run_notifications):
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
-    if getattr(cfg, "nibi", False) and getattr(cfg, "vulcan", False):
-        remote = problem.remote_evaluator
-        evaluation_mode = (f"Vulcan + Nibi jobs {remote.job_ids}: up to {remote.capacity} "
-                           "sandboxes, two exclusive CPUs each; remote only")
-    elif getattr(cfg, "nibi", False):
-        remote = problem.nibi_evaluator
-        evaluation_mode = (f"local CPUs + Nibi jobs {remote.job_ids}: up to {remote.capacity} "
-                           f"remote sandboxes; final {getattr(cfg, 'nibi_tail_evals', 30)} "
-                           "submissions use Nibi; local timeouts "
-                           f"{'retry on Nibi' if getattr(cfg, 'nibi_retry_local_timeouts', True) else 'are final'}")
-    elif getattr(cfg, "vulcan", False):
-        remote = problem.remote_evaluator
-        evaluation_mode = (f"Vulcan jobs {remote.job_ids}: up to {remote.capacity} "
-                           "sandboxes, two exclusive CPUs each")
-    elif getattr(cfg, "cpu_pool_eval", False):
+    if getattr(cfg, "cpu_pool_eval", False):
         evaluation_mode = "OS-scheduled, one sandbox per rollout with inherited CPU settings"
     elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
@@ -4682,10 +4585,6 @@ def _main(trainer_startup, run_notifications):
         for step in range(start_step, cfg.num_steps):
             active_step = int(step)
             step_cfg = cfg
-            if problem.remote_evaluator is not None:
-                notification_best = sampler.best_raw_state(maximize=bool(problem.maximize))
-                notification_previous_best = (
-                    float(notification_best.raw_score) if notification_best is not None else None)
             setting_log_only(
                 f"[step {step}] batch: G={cfg.groups_per_step} K={cfg.group_size} "
                 f"({cfg.groups_per_step * cfg.group_size} coder rollouts)", flush=True)
@@ -4811,8 +4710,6 @@ def _main(trainer_startup, run_notifications):
                 setting_log_only(f"[checkpoint] removed {len(removed_adapters)} "
                                  f"superseded adapter snapshot(s); retained {retained}", flush=True)
             print(f"[checkpoint] completed step {step}; resume at step {step + 1}")
-            if problem.remote_evaluator is not None:
-                problem.remote_evaluator.notify_step_best(step, stats, notification_previous_best)
             if (stats.get("exact_overflow_inprocess", False)
                     or getattr(cfg, "_exact_inprocess_recovery_step", None) == step):
                 # Keep partial gradients until the *full* optimizer/sampler
@@ -4889,8 +4786,6 @@ def _main(trainer_startup, run_notifications):
         # Finish queued figures on normal completion; cancel pending work when
         # the training loop exits with an exception or interruption.
         step_plotter.close(wait=sys.exc_info()[0] is None and generation_restart_reason is None)
-        if problem.remote_evaluator is not None:
-            problem.remote_evaluator.close()
         if gen_pool is not None:
             setting_log_only("[shutdown] stopping generation pool ...")
             gen_pool.shutdown()

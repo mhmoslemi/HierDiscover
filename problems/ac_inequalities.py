@@ -172,12 +172,9 @@ class ACInequalities(Problem):
         # and no numerical comparison tolerance to tune: independently run the
         # authoritative evaluator once and trust only that result.
         try:
-            if (self.problem_type == "ac1"
-                    and (self.cfg.get("isolate_eval") or self.vulcan_evaluator is not None)):
+            if self.problem_type == "ac1" and self.cfg.get("isolate_eval"):
                 # Use the same thread policy for the independent verifier.
-                sandbox = (self.vulcan_evaluator.run_code
-                           if self.vulcan_evaluator is not None else run_code)
-                verification = sandbox(
+                verification = run_code(
                     f"import numpy as np\n\n{self._eval_src}\n\ndef verify():\n"
                     f"    return evaluate_sequence({json.dumps(output, allow_nan=False)})\n",
                     "verify", timeout_s=None, max_cpus=self.sandbox_max_cpus)
@@ -187,10 +184,6 @@ class ACInequalities(Problem):
             else:
                 result = float(self._evaluate(output))
         except Exception as exc:
-            if self.vulcan_evaluator is not None:
-                from evaluation.vulcan import VulcanEvaluationError
-                if isinstance(exc, VulcanEvaluationError):
-                    raise
             res.msg = f"invalid_solution: {exc}"
             res.failure_kind = "constraint"
             return res

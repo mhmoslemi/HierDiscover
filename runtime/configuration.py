@@ -633,14 +633,10 @@ def load_config():
         merged["cpu_pool_eval"] = ydict["cpu_pool_eval"]
     else:
         merged.pop("cpu_pool_eval", None)
-    # Remote allocation and environment belong to this launch, including resumes.
-    merged.pop("vulcan_job_id", None)
-    for key in ("vulcan", "vulcan_host", "vulcan_job_ids", "vulcan_python",
-                "nibi", "nibi_host", "nibi_job_ids", "nibi_python", "nibi_tail_evals",
-                "nibi_retry_local_timeouts"):
-        merged.pop(key, None)
-        if key in ydict:
-            merged[key] = ydict[key]
+    # Older run configs must not carry remote evaluation settings into a resume.
+    for key in list(merged):
+        if key.startswith(("vulcan", "nibi")):
+            merged.pop(key)
     merged["eval_progress_interval_s"] = ydict.get(
         "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
     merged.pop("coder_retry", None)
@@ -783,7 +779,7 @@ def load_config():
             if merged.get("eval_cpus") != 1:
                 merged["eval_cpus"] = 2
             merged["reward_workers"] = 1
-        if not os_scheduled_cpu_evaluation and not merged.get("vulcan", False):
+        if not os_scheduled_cpu_evaluation:
             if int(merged.get('reward_workers', 0) or 0) < 1:
                 raise ValueError(
                     "--isolate-eval requires reward_workers >= 1; in this mode "
@@ -1006,8 +1002,7 @@ def load_config():
     merged["target_modules"] = tuple(merged["target_modules"])
     cfg = SimpleNamespace(**merged)
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
-    if (cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation
-            and not getattr(cfg, "vulcan", False)):
+    if cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation:
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:
         raise ValueError("vLLM generation requires num_gpus >= 1")
