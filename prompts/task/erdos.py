@@ -24,14 +24,16 @@ With dx = 2.0 / n_points:
 
 The evaluation computes: C₅ = max(np.correlate(h, 1-h, mode="full") * dx)
 
+Smaller sequences with less than 2.5k samples are preferred - they are faster to optimize and evaluate.
+
 **Lower C₅ values are better** - they provide tighter upper bounds on the Erdős constant.
 
 ## Budget & Resources
-- **Time budget**: 1900s for your code to run
+- **Time budget**: 1000s for your code to run
 - **CPUs**: 2 available
 
 ## Rules
-- Define `run(seed=42, budget_s=1900, **kwargs)` that returns `(h_values, c5_bound, n_points)`
+- Define `run(seed=42, budget_s=1000, **kwargs)` that returns `(h_values, c5_bound, n_points)`
 - Use scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math
 - Make all helper functions top level, no closures or lambdas
 - No filesystem or network IO
