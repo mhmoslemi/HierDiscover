@@ -215,13 +215,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-circles", type=int, default=None)
     p.add_argument("--target", type=float, default=None)
     p.add_argument("--sandbox-timeout-s", type=float, default=None)
-    p.add_argument("--evaluation-backend", choices=("local", "nibi"), default=None)
-    p.add_argument("--nibi-host", default=None, help="SSH alias on the training host")
-    p.add_argument("--nibi-python", default=None)
-    p.add_argument("--nibi-root", default=None, help="Shared absolute scratch directory on Nibi")
-    p.add_argument("--nibi-jobs", default=None, help="Comma-separated existing Slurm allocation IDs")
-    p.add_argument("--nibi-memory-mb", type=int, default=None, help="Memory budget per evaluation (default 2048 MiB)")
-    p.add_argument("--nibi-outage-s", type=float, default=None, help="Repeat outage warnings at this interval while reconnecting (default 300s; does not stop training)")
+    p.add_argument("--evaluation-backend", choices=("local", "nibi", "vulcan"), default=None)
+    p.add_argument("--nibi-host", "--vulcan-host", default=None, help="SSH alias on the training host")
+    p.add_argument("--nibi-python", "--vulcan-python", default=None)
+    p.add_argument("--nibi-root", "--vulcan-root", default=None, help="Shared absolute scratch directory on the evaluation cluster")
+    p.add_argument("--nibi-jobs", "--vulcan-jobs", default=None, help="Comma-separated existing Slurm allocation IDs")
+    p.add_argument("--nibi-memory-mb", "--vulcan-memory-mb", type=int, default=None, help="Memory budget per evaluation (default 2048 MiB)")
+    p.add_argument("--nibi-outage-s", "--vulcan-outage-s", type=float, default=None, help="Repeat outage warnings at this interval while reconnecting (default 300s; does not stop training)")
     p.add_argument("--num-steps", type=int, default=None, help="Number of TTT-Discover steps (paper: 50)")
     p.add_argument("--groups-per-step", type=int, default=None, help='Parent states per step.')
     p.add_argument("--group-size", type=int, default=None, help='Rollouts per parent group.')
@@ -653,16 +653,19 @@ def load_config():
         if key.startswith(("vulcan", "nibi")):
             merged.pop(key)
     merged["evaluation_backend"] = args.evaluation_backend or saved.get("evaluation_backend", "local")
-    if merged["evaluation_backend"] == "nibi":
+    if merged["evaluation_backend"] in ("nibi", "vulcan"):
         from evaluation.nibi import DEFAULT_JOBS
         defaults = {
             "nibi_host": "Nibi", "nibi_python": "/home/mmoslem3/scratch/unsloth_env/bin/python",
             "nibi_root": "/home/mmoslem3/scratch/hierdiscover-evaluation", "nibi_jobs": DEFAULT_JOBS,
             "nibi_memory_mb": 2048, "nibi_outage_s": 300,
         }
+        if merged["evaluation_backend"] == "vulcan":
+            defaults.update(nibi_host="Vulcan", nibi_python="python3",
+                            nibi_root="/home/mmoslem3/scratch/hierdiscover-vulcan", nibi_jobs="2734895")
         for key, default in defaults.items():
             value = getattr(args, key)
-            previous = saved.get(key, default) if saved.get("evaluation_backend") == "nibi" else default
+            previous = saved.get(key, default) if saved.get("evaluation_backend") == merged["evaluation_backend"] else default
             merged[key] = value if value is not None else previous
         jobs = merged["nibi_jobs"].split(",")
         if not jobs or any(not job.isdigit() for job in jobs) or len(set(jobs)) != len(jobs):
@@ -671,7 +674,7 @@ def load_config():
                 or merged["nibi_outage_s"] <= 0):
             raise ValueError("Nibi needs at least 512 MiB per evaluation and a positive finite outage warning interval")
     elif resume_dir is not None and (resume_dir / "nibi_eval").exists():
-        raise ValueError("A durable Nibi run must resume with --evaluation-backend nibi")
+        raise ValueError("A durable remote run must resume with its original --evaluation-backend")
     merged["eval_progress_interval_s"] = ydict.get(
         "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
     merged.pop("coder_retry", None)
@@ -1037,6 +1040,8 @@ def load_config():
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
     if cfg.evaluation_backend == "nibi" and (cfg.problem != "ac1" or cfg.advantage_mode != "hinge"):
         raise ValueError("Nibi evaluation currently supports AC1 hinge only")
+    if cfg.evaluation_backend == "vulcan" and (cfg.problem != "circle_packing" or cfg.advantage_mode != "hinge"):
+        raise ValueError("Vulcan evaluation currently supports circle packing hinge only")
     if (cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation
             and cfg.evaluation_backend == "local"):
         _isolated_ac1_cpu_pairs(cfg)

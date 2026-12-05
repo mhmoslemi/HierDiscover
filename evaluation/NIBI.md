@@ -1,9 +1,9 @@
 # AC1 hinge evaluation on Nibi
 
 Run `run-commands/ac1/hinge-b300.sh` from the training host. This launcher selects
-`--evaluation-backend nibi`. Other launchers still use local evaluation.
+`--evaluation-backend nibi`. Circle packing also has a dedicated [Vulcan launcher](VULCAN.md).
 Both generated programs and the independent AC1 verifier run on Nibi. There is
-no local fallback, Vulcan backend, or Telegram integration.
+no local fallback or Telegram integration.
 
 The defaults use SSH alias `Nibi`, Python
 `/home/mmoslem3/scratch/unsloth_env/bin/python`, shared scratch directory

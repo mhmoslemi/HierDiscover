@@ -5,7 +5,10 @@ from pathlib import Path
 import sys
 import time
 
-from evaluation import nibi_worker as worker
+if __name__ == "__main__" and sys.argv[2:3] == ["vulcan"]:
+    from evaluation import vulcan_worker as worker
+else:
+    from evaluation import nibi_worker as worker
 
 
 BATCH_COUNT = 32

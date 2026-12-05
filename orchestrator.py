@@ -2103,11 +2103,11 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     from concurrent.futures import Future
     from problems.base import RewardResult
 
-    remote = getattr(cfg, "evaluation_backend", "local") == "nibi"
+    remote = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan")
     if remote:
         from evaluation.nibi import NibiStepPool
         reward_pool = NibiStepPool(problem._nibi_evaluator)
-        stats = {"evaluation_backend": "nibi", "evaluation_isolated": True,
+        stats = {"evaluation_backend": cfg.evaluation_backend, "evaluation_isolated": True,
                  "evaluation_workers": problem._nibi_evaluator.capacity,
                  "evaluation_cpu_count": problem._nibi_evaluator.capacity * cfg.eval_cpus,
                  "evaluation_processes_per_cpu": 0}
@@ -2360,7 +2360,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     ac1_archive = sampler.ac1_archive
     admit_on_evaluation = sampler.upstream_archive
     archive_in_evaluation_order = ac1_archive or admit_on_evaluation
-    nibi_eval = getattr(cfg, "evaluation_backend", "local") == "nibi"
+    nibi_eval = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan")
     if (sampler.ac1_ttt_rollouts or cfg.problem == "ac2") and pending_artifacts is None and not nibi_eval:
         backup = archive_unfinished_rollout_step(exp_dir, step_idx)
         if backup is not None:
@@ -3738,7 +3738,7 @@ def _main(trainer_startup, run_resources):
                 merged.pop("_resume_dir", None)
         exp_dir = make_experiment_dir(cfg, resume_dir=resume_dir, config_dict=merged)
         nibi_evaluator = None
-        if cfg.evaluation_backend == "nibi" and restart_step < cfg.num_steps:
+        if cfg.evaluation_backend in ("nibi", "vulcan") and restart_step < cfg.num_steps:
             from evaluation.nibi import NibiEvaluator
             nibi_evaluator = NibiEvaluator(cfg, exp_dir)
             run_resources.callback(nibi_evaluator.close)
@@ -3850,8 +3850,8 @@ def _main(trainer_startup, run_resources):
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
-    if cfg.evaluation_backend == "nibi":
-        evaluation_mode = "Nibi only; durable tasks across existing allocations"
+    if cfg.evaluation_backend in ("nibi", "vulcan"):
+        evaluation_mode = f"{cfg.evaluation_backend.capitalize()} only; durable tasks across existing allocations"
     elif getattr(cfg, "cpu_pool_eval", False):
         evaluation_mode = "OS-scheduled, one sandbox per rollout with inherited CPU settings"
     elif cfg.os_scheduled_cpu_evaluation:
@@ -4607,11 +4607,11 @@ def _main(trainer_startup, run_resources):
                 interrupted_spo_rs_artifacts = None
                 pending_spo_rs_artifacts = None
 
-            if cfg.evaluation_backend == "nibi":
+            if cfg.evaluation_backend in ("nibi", "vulcan"):
                 from evaluation.nibi import partial_rollouts
                 pending_spo_rs_artifacts = partial_rollouts(exp_dir, step, cfg)
             finalize_pending_spo_rs = pending_spo_rs_artifacts is not None and not (
-                is_trimul or hybrid_loss or invariant_mode or cfg.evaluation_backend == "nibi")
+                is_trimul or hybrid_loss or invariant_mode or cfg.evaluation_backend in ("nibi", "vulcan"))
             if interrupted_spo_rs_artifacts is not None:
                 stats = _resume_spo_rs_step_from_artifacts(
                     model, tokenizer, sampler, step,
@@ -4847,6 +4847,8 @@ def _main(trainer_startup, run_resources):
     else:
         print("No valid solution was ever produced.")
         save_final_summary(exp_dir, None, None, None)
+    if cfg.problem == "circle_packing" and best is not None and best.construction:
+        problem.export_solution(exp_dir, best)
     print(f"\nAll outputs saved under: {exp_dir}")
 
 

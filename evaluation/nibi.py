@@ -24,7 +24,7 @@ CONFIG_KEYS = ("problem_type", "advantage_mode", "fail_score", "eval_cpus", "bud
                "sandbox_timeout_s", "ac1_ttt_rollouts", "erdos_reward_anchors", "seed")
 
 
-def source_bundle():
+def source_bundle(backend="nibi"):
     root = Path(__file__).resolve().parents[1]
     paths = [root / path for path in (
         "config_validation.py", "evaluation/__init__.py", "evaluation/nibi_worker.py",
@@ -32,6 +32,8 @@ def source_bundle():
         "problems/registry.py", "problems/base.py", "problems/ac_inequalities.py",
         "generation/__init__.py", "generation/output_validation.py",
         "examples/ac_inequalities/seeds.py")]
+    if backend == "vulcan":
+        paths.extend(root / name for name in ("evaluation/vulcan_worker.py", "problems/circle_packing.py"))
     paths.extend((root / "prompts").rglob("*.py"))
     return {str(path.relative_to(root)): path.read_text() for path in sorted(paths)}
 
@@ -40,6 +42,7 @@ class SSHTransport:
     timeout = 120
 
     def __init__(self, cfg, run_id, files):
+        self.label = getattr(cfg, "evaluation_backend", "nibi")
         self.host = cfg.nibi_host
         self.python = cfg.nibi_python
         root = cfg.nibi_root.rstrip("/")
@@ -100,7 +103,7 @@ class SSHTransport:
                     # Load the new transfer handler against the original, immutable worker bundle.
                     script = Path(__file__).with_name("nibi_exchange.py").read_text()
                     command = (f"cd {shlex.quote(self.bundle)} && exec "
-                               + shlex.join([self.python, "-u", "-c", script, self.root]))
+                               + shlex.join([self.python, "-u", "-c", script, self.root, self.label]))
                     self.phase = "SSH/remote startup"
                     self.process = subprocess.Popen(self._ssh(command), stdin=subprocess.PIPE,
                                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
@@ -117,7 +120,7 @@ class SSHTransport:
                 elapsed = time.monotonic() - started
                 if elapsed >= 10:
                     timings = ", ".join(f"{key}={seconds:.1f}s" for key, seconds in value.get("timings", {}).items())
-                    print(f"[nibi] slow exchange: total={elapsed:.1f}s, setup={connected - started:.1f}s"
+                    print(f"[{self.label}] slow exchange: total={elapsed:.1f}s, setup={connected - started:.1f}s"
                           + (f", remote {timings}" if timings else ""), flush=True)
                 return value
             except BaseException:
@@ -209,8 +212,12 @@ class SSHTransport:
 
 class NibiEvaluator:
     def __init__(self, cfg, run_dir, *, transport_factory=SSHTransport):
-        if cfg.problem != "ac1" or cfg.problem_type != "ac1" or cfg.advantage_mode != "hinge":
-            raise ValueError("Nibi evaluation currently requires AC1 with hinge advantage")
+        self.label = getattr(cfg, "evaluation_backend", "nibi")
+        vulcan = self.label == "vulcan"
+        supported = (cfg.problem == "circle_packing" if vulcan else
+                     cfg.problem == "ac1" and cfg.problem_type == "ac1")
+        if cfg.advantage_mode != "hinge" or not supported:
+            raise ValueError("Remote evaluation requires hinge: circle packing on Vulcan or AC1 on Nibi")
         if not math.isfinite(cfg.sandbox_timeout_s) or cfg.sandbox_timeout_s <= 0:
             raise ValueError("Nibi requires a positive finite sandbox timeout")
         self.directory = Path(run_dir) / "nibi_eval"
@@ -235,8 +242,10 @@ class NibiEvaluator:
         self.remote_started = False
         self.outage_s = float(cfg.nibi_outage_s)
         self.poll_s = 10
-        files = source_bundle()
+        files = source_bundle(self.label)
         config = {key: getattr(cfg, key) for key in CONFIG_KEYS if hasattr(cfg, key)}
+        if vulcan:
+            config.update(num_circles=cfg.num_circles)
         config.update(verification_timeout_s=120, eval_memory_mb=int(cfg.nibi_memory_mb))
         # JSON normalization makes saved tuple/list values identical after a restart.
         self.config = json.loads(canonical(config))
@@ -271,8 +280,8 @@ class NibiEvaluator:
                 raise InfrastructureError("Nibi workers did not become ready after 60 startup checks; inspect the remote srun logs")
             self.capacity = sum(row["slots"] for row in self.allocations)
             label = "resuming retained pools" if "retained" in reply["states"] else "ready"
-            print(f"[nibi] {label}: " + ", ".join(f"{row['job']}={row['slots']} slots" for row in self.allocations)
-                  + f"; {self.capacity} total; all candidate evaluation stays on Nibi", flush=True)
+            print(f"[{self.label}] {label}: " + ", ".join(f"{row['job']}={row['slots']} slots" for row in self.allocations)
+                  + f"; {self.capacity} total; all candidate evaluation stays on {self.label.capitalize()}", flush=True)
             self.thread = threading.Thread(target=self._run, name="nibi-transfer", daemon=True)
             self.thread.start()
         except BaseException:
@@ -293,7 +302,7 @@ class NibiEvaluator:
             try:
                 return operation()
             except (OSError, subprocess.TimeoutExpired) as error:
-                print(f"[nibi] startup transfer unavailable; retrying in {delay}s: {error}", flush=True)
+                print(f"[{self.label}] startup transfer unavailable; retrying in {delay}s: {error}", flush=True)
                 if self.stop.wait(delay):
                     raise
                 delay = min(delay * 2, 60)
@@ -329,7 +338,7 @@ class NibiEvaluator:
                 if not reply[identity["run_id"]]["stop_requested"]:
                     raise InfrastructureError(f"Remote work exists for {directory.parent}; retained it instead of releasing its pool")
                 publish(directory / "workers_stop_requested.json", {})
-                print(f"[nibi] releasing unused workers from interrupted startup: {directory.parent}", flush=True)
+                print(f"[{self.label}] releasing unused workers from interrupted startup: {directory.parent}", flush=True)
 
     def _stop_idle_workers(self):
         if (not self.remote_started or (self.directory / "workers_stop_requested.json").exists()
@@ -342,7 +351,7 @@ class NibiEvaluator:
             if reply["stop_requested"]:
                 publish(self.directory / "workers_stop_requested.json", {})
         except Exception as error:
-            print(f"[nibi] idle pool cleanup deferred to the next launch: {error}", flush=True)
+            print(f"[{self.label}] idle pool cleanup deferred to the next launch: {error}", flush=True)
 
     def _allocation(self):
         outstanding = {row["job"]: 0 for row in self.allocations}
@@ -469,7 +478,7 @@ class NibiEvaluator:
             raise InfrastructureError(reply["fatal"])
         warning = reply.get("warning")
         if warning and warning != getattr(self, "health_warning", None):
-            print(f"[nibi] {warning}; retaining tasks while waiting for results", flush=True)
+            print(f"[{self.label}] {warning}; retaining tasks while waiting for results", flush=True)
         self.health_warning = warning
         with self.condition:
             self.remote_states.update({key: "upload" if state == "missing" else state
@@ -479,7 +488,7 @@ class NibiEvaluator:
             more_uploads = any(identity not in self.acknowledged and not future.done()
                                for identity, future in self.pending.items())
         if time.monotonic() - getattr(self, "last_progress", 0) >= 30:
-            print(f"[nibi] last observed: {active.count('upload')} awaiting transfer, "
+            print(f"[{self.label}] last observed: {active.count('upload')} awaiting transfer, "
                   f"{active.count('queued')} queued, {active.count('running')} running; "
                   f"{len(self.accepted)} results received in this run", flush=True)
             self.last_progress = time.monotonic()
@@ -497,7 +506,7 @@ class NibiEvaluator:
                     self.wake.wait(self.poll_s)
                     continue
                 if disconnected is not None:
-                    print("[nibi] transfers resumed; collecting existing tasks", flush=True)
+                    print(f"[{self.label}] transfers resumed; collecting existing tasks", flush=True)
                 disconnected = None
                 retry_delay = min(self.poll_s, 5)
             except (OSError, subprocess.TimeoutExpired) as error:
@@ -505,9 +514,9 @@ class NibiEvaluator:
                 if disconnected is None:
                     disconnected = now
                     last_warning = now
-                    print(f"[nibi] transfer interrupted; remote work retained; retrying: {error}", flush=True)
+                    print(f"[{self.label}] transfer interrupted; remote work retained; retrying: {error}", flush=True)
                 elif now - last_warning >= self.outage_s:
-                    print(f"[nibi] no successful transfer for {now - disconnected:.0f}s; "
+                    print(f"[{self.label}] no successful transfer for {now - disconnected:.0f}s; "
                           f"still retrying, evaluations retained: {error}", flush=True)
                     last_warning = now
                 self.stop.wait(retry_delay)
@@ -545,7 +554,7 @@ class NibiEvaluator:
         try:
             self.transport.rpc({"action": "stop"})
         except (OSError, subprocess.TimeoutExpired) as error:
-            print(f"[nibi] could not release idle worker steps: {error}; workers remain in their allocations", flush=True)
+            print(f"[{self.label}] could not release idle worker steps: {error}; workers remain in their allocations", flush=True)
 
     def release(self, futures):
         with self.condition:

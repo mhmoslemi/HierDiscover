@@ -7,6 +7,8 @@ Circle packing.
 """
 
 from __future__ import annotations
+import json
+from pathlib import Path
 from typing import Any, List
 import numpy as np
 
@@ -21,6 +23,7 @@ class CirclePacking(Problem):
     entrypoint = "run_packing"
     metric_name = "sum of radii"
     maximize = True
+    saves_construction = True
 
     def __init__(self, cfg: dict):
         super().__init__(cfg)
@@ -79,7 +82,27 @@ class CirclePacking(Problem):
         res.msg = msg
         if valid:
             res.raw_score = res.reward = float(np.sum(radii))
+            res.construction = np.column_stack((centers, radii)).astype(float).ravel().tolist()
         return res
+
+    def export_solution(self, directory, best):
+        packing = np.asarray(best.construction, dtype=float).reshape(self.num_circles, 3)
+        centers, radii = packing[:, :2], packing[:, 2]
+        valid, msg = validate_packing(centers, radii)
+        if not valid:
+            raise ValueError(f"Cannot export invalid best packing: {msg}")
+        score = float(np.sum(radii))
+        directory = Path(directory)
+        (directory / "best_packing.json").write_text(json.dumps({
+            "num_circles": self.num_circles, "sum_radii": score,
+            "sum_radii_15dp": f"{score:.15f}",
+            "centers": centers.tolist(), "radii": radii.tolist(),
+        }, indent=2, allow_nan=False) + "\n")
+        (directory / "best_packing.csv").write_text(
+            "x,y,radius\n" + "".join(
+                ",".join(f"{value:.15f}" for value in row) + "\n" for row in packing))
+        (directory / "best_score.txt").write_text(f"{score:.15f}\n")
+        print(f"Best C{self.num_circles} sum of radii: {score:.15f}")
 
     # ------------------------------------------------------------------
     def seed_states(self) -> List[SeedState]:
