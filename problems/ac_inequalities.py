@@ -2,7 +2,7 @@
 Autocorrelation Inequalities (AC1 and AC2).
 
   - problem_type "ac1": entrypoint propose_candidate, minimize upper bound,
-                        reward calibrated to the Erdős seed and goal
+                        reward = 1 / (1e-8 + result)
   - problem_type "ac2": entrypoint construct_function, maximize lower bound,
                         reward = result
 
@@ -16,16 +16,13 @@ from typing import Any, List
 
 import numpy as np
 
-from config_validation import uses_hybrid_policy_loss
 from evaluation.sandbox import run_code
 from examples.ac_inequalities.seeds import (
     example_ae_program_random_init,
     thetaevolve_initial_program_prev_init,
     upstream_ac1_seed_program,
 )
-from problems.base import (
-    ERDOS_REWARD_ANCHORS, ParentContext, Problem, RewardResult, SeedState, erdos_scaled_reward,
-)
+from problems.base import ParentContext, Problem, RewardResult, SeedState
 from prompts.task import ac1, ac2, ac_common
 from prompts.utils import render_state_context
 
@@ -108,8 +105,6 @@ class ACInequalities(Problem):
         self.budget_s = int(cfg.get("budget_s", 1000))
 
         if self.problem_type == "ac1":
-            self._ttt_reward = uses_hybrid_policy_loss(cfg.get("advantage_mode"))
-            self._reward_anchors = cfg.get("erdos_reward_anchors", ERDOS_REWARD_ANCHORS["ac1"])
             self.entrypoint = "propose_candidate"
             self.metric_name = "upper bound"
             self.maximize = False
@@ -150,11 +145,7 @@ class ACInequalities(Problem):
 
     # ------------------------------------------------------------------
     def _ac1_reward(self, raw_score: float) -> float:
-        if self._ttt_reward:
-            return 1.0 / (1e-8 + raw_score)
-        if self._reward_anchors is not None:
-            return erdos_scaled_reward(raw_score, *self._reward_anchors)
-        return 1.0 / raw_score
+        return 1.0 / (1e-8 + raw_score)
 
     def score(self, output: Any, stdout: str) -> RewardResult:
         res = RewardResult(reward=self.fail_score)

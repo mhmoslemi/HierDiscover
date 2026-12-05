@@ -15,10 +15,6 @@ from evaluation.reward import extract_python_code
 from evaluation.sandbox import run_code
 
 
-ERDOS_REWARD_ANCHORS = {
-    "ac1": (2.0, 1.5026),
-}
-
 # (runtime in microseconds, reward), from slowest to fastest.
 TRIMUL_REWARD_POINTS = ((6500.0, 2.0), (2800.0, 2.4), (550.0, 5.0))
 

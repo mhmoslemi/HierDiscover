@@ -55,6 +55,8 @@ def test_resume_discards_cluster_settings_and_preserves_policy(tmp_path, name):
         nibi_host="old-host", nibi_python="/old/python", nibi_tail_evals=30,
         nibi_retry_local_timeouts=True, advantage_mode="hinge", learning_rate=0.00007,
     )
+    if name == "ac1":
+        saved["ac1_reward_version"] = 1
     (tmp_path / "config.json").write_text(json.dumps(saved))
     argv = ["orchestrator.py", "--resume", str(tmp_path), "--no-train", "--generation-backend", "hf"]
     with patch.object(sys, "argv", argv), \
@@ -68,6 +70,39 @@ def test_resume_discards_cluster_settings_and_preserves_policy(tmp_path, name):
     assert cfg.learning_rate == saved["learning_rate"]
     assert cfg.isolate_eval
     assert cfg.eval_cpus == saved["eval_cpus"]
+
+
+@pytest.mark.parametrize("mode", ["entropic", "hinge", "spo-rs", "spo-rs-invariant"])
+@pytest.mark.parametrize("anchors", [None, [2., 1.5026]])
+def test_ac1_resume_rejects_old_reward_units(tmp_path, mode, anchors):
+    saved = {"problem": "ac1", "advantage_mode": mode, "erdos_reward_anchors": anchors}
+    (tmp_path / "config.json").write_text(json.dumps(saved))
+    with patch.object(sys, "argv", ["orchestrator.py", "--resume", str(tmp_path)]):
+        with pytest.raises(ValueError, match="incompatible AC1 reward scale.*original revision"):
+            load_config()
+
+
+@pytest.mark.parametrize("resume,mode", [(False, "entropic"), (False, "hinge"),
+                                        (True, "hybrid"), (True, "hinge")])
+def test_ac1_config_records_upstream_reward_and_accepts_compatible_resume(tmp_path, resume, mode):
+    argv = ["orchestrator.py", "--no-train", "--generation-backend", "hf"]
+    if resume:
+        saved = yaml.safe_load((ROOT / "configs/ac1.yaml").read_text())
+        saved.update(advantage_mode=mode, erdos_reward_anchors=None)
+        if mode == "hinge":
+            saved["ac1_reward_version"] = 1
+        (tmp_path / "config.json").write_text(json.dumps(saved))
+        argv += ["--resume", str(tmp_path)]
+    else:
+        argv += ["--problem", "ac1", "--advantage-mode", mode]
+    with patch.object(sys, "argv", argv), \
+            patch.dict(os.environ, {"AVAILABLE_GPUS": "0,1", "HF_HUB_OFFLINE": "1"}, clear=True), \
+            patch("runtime.gpu_runtime.query_gpu_memory", return_value={}), \
+            patch("runtime.configuration._isolated_evaluation_cpu_ids", return_value=[0, 1, 2, 3]):
+        cfg, merged = load_config()
+    assert cfg.advantage_mode == mode
+    assert cfg.ac1_reward_version == merged["ac1_reward_version"] == 1
+    assert cfg.erdos_reward_anchors is None
 
 
 @pytest.mark.parametrize("name,code,score", [

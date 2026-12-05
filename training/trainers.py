@@ -1027,11 +1027,9 @@ def _prepare_entropic_overlap_group(
         prompt_ids_by_job, num_groups, *, reference_logprob_mean):
     """Materialize one reward-complete entropic group on CPU.
 
-    Entropic advantages depend on every reward in their group, but they do not
-    depend on rewards from any other group.  As soon as one group is complete,
-    this builds the exact examples used by the ordinary post-evaluation path so
-    process-distributed forward/backward can begin while other groups remain in
-    the CPU evaluator.  Parameters are not updated here.
+    The caller filters constant groups and computes the retained batch's KL
+    center first. Backward can overlap artifact processing; parameters are not
+    updated here.
     """
     import torch
 
@@ -1046,7 +1044,7 @@ def _prepare_entropic_overlap_group(
     if rewards.size == 0:
         return []
     advantages, _beta = compute_group_advantages(rewards)
-    constant = float(rewards.max() - rewards.min()) < 1e-12
+    constant = bool(np.all(rewards == rewards[0]))
 
     prepared = []
     for rollout_index, (record, advantage) in enumerate(zip(responses, advantages)):

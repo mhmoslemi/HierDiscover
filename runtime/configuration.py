@@ -466,6 +466,14 @@ def load_config():
         if not saved_config_path.is_file():
             raise FileNotFoundError(f"--resume directory has no config.json: {resume_dir}")
         saved = _normalize_saved_advantage_config(json.loads(saved_config_path.read_text()))
+        if str(saved.get("problem_type", saved.get("problem", ""))).lower() == "ac1":
+            reward_version = saved.get("ac1_reward_version")
+            if (reward_version != 1 and not (
+                    reward_version is None and uses_hybrid_policy_loss(saved.get("advantage_mode")))):
+                raise ValueError(
+                    f"{saved_config_path}: incompatible AC1 reward scale; archive, frontier, and "
+                    "training state cannot mix reward units. Resume on the original revision "
+                    "or start a fresh run with the upstream reciprocal reward.")
         reject_retired_coder_cap(saved, source=saved_config_path)
         saved.pop(LEGACY_CODER_CAP_KEY, None)
         if (saved.get("strategies") or saved.get("frozen_solver")
@@ -1008,7 +1016,7 @@ def load_config():
     # 4) Provide attribute access after the YAML's shared and problem-specific
     # keys have passed their ownership contract.
     # Resumes must keep the reward units stored in the archive and training state.
-    from problems.base import ERDOS_REWARD_ANCHORS, TRIMUL_REWARD_POINTS
+    from problems.base import TRIMUL_REWARD_POINTS
     reward_task = str(merged.get("problem_type", merged["problem"])).lower()
     if hybrid_loss or (reward_task == "trimul" and not saved
                        and advantage_mode in ("entropic", HINGE_MODE)):
@@ -1018,14 +1026,12 @@ def load_config():
         if reward_task == "trimul":
             merged["trimul_reward_points"] = None
             merged["erdos_reward_anchors"] = None
-        elif reward_task == "ac1":
-            merged["erdos_reward_anchors"] = None
     elif reward_task == "trimul":
         merged["trimul_reward_points"] = (saved.get("trimul_reward_points") if saved
                                           else TRIMUL_REWARD_POINTS)
-    elif reward_task in ERDOS_REWARD_ANCHORS:
-        merged["erdos_reward_anchors"] = (saved.get("erdos_reward_anchors") if saved
-                                          else ERDOS_REWARD_ANCHORS[reward_task])
+    if reward_task == "ac1":
+        merged["erdos_reward_anchors"] = None
+        merged["ac1_reward_version"] = 1
     merged["target_modules"] = tuple(merged["target_modules"])
     cfg = SimpleNamespace(**merged)
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation

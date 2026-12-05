@@ -2320,6 +2320,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                                save_rollout, save_rollout_artifacts, save_rollout_logprobs)
     from problems.base import is_code_failure
     from generation.gen_workers import make_progress_bar, render_chat_prompt
+    from training.advantage import nonconstant_reward_group_ids
 
 
     training_enabled = not bool(getattr(cfg, "no_train", False))
@@ -2448,6 +2449,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             "context_id": parent_group,
         })
     num_groups = len(group_specs)
+    training_groups = set(range(num_groups))
     total_rollouts = num_groups * cfg.group_size
 
     # ----- REWARD POOL (CPU), runs concurrently with generation -----
@@ -2920,9 +2922,17 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
 
         all_futs = [f for g in range(num_groups) for f in reward_futures[g]]
         try:
+            if training_enabled and active_advantage_mode in ("entropic", HINGE_MODE):
+                # Upstream filters raw rewards before advantages and the batch KL center.
+                training_groups = nonconstant_reward_group_ids({
+                    g: [float(future.result().reward) for future in reward_futures[g]]
+                    for g in range(num_groups)
+                })
+                print(f"[step {step_idx}] reward-group filter retained "
+                      f"{len(training_groups)}/{num_groups} groups for training", flush=True)
             if ttt_loss and training_enabled and cfg.generation_backend == "vllm":
                 scored_records = [record for g in range(num_groups) for record in group_responses[g]
-                                  if record["token_ids"]]
+                                  if g in training_groups and record["token_ids"]]
                 if any(record["behavior_logprobs"] is None for record in scored_records):
                     raise RuntimeError(f"{active_advantage_mode} training requires the original sampler logprobs for every response")
                 if cfg.kl_penalty_coef:
@@ -3028,11 +3038,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                         flush=True,
                     )
 
-            # Entropic advantages need every reward in their own group, not the
-            # rewards of later groups. Stream each completed group into the
-            # process-per-GPU trainer while the remaining sandbox jobs continue
-            # on CPU. All forwards see the frozen pre-update policy; gradients
-            # are summed and applied below the rollout persistence barrier.
+            # Group filtering and the KL center require all rewards first.
+            # Backward can still overlap artifact processing; the update waits
+            # for the rollout persistence barrier below.
             entropic_overlap_eligible = bool(
                 active_advantage_mode == "entropic"
                 and training_enabled
@@ -3041,56 +3049,21 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 and not evaluation_trainer_offloaded
             )
             if entropic_overlap_eligible:
-                pending_groups = {int(group_id) for group_id in range(num_groups) if reward_futures[group_id]}
                 overlap_prompt_ids = {}
                 try:
-                    while pending_groups:
-                        ready_groups = [
-                            group_id for group_id in sorted(pending_groups)
-                            if all(future.done() for future in reward_futures[group_id])
-                        ]
-                        if not ready_groups:
-                            unfinished = [
-                                future for group_id in pending_groups
-                                for future in reward_futures[group_id]
-                                if not future.done()
-                            ]
-                            if not unfinished:
-                                continue
-                            wait(unfinished, return_when=FIRST_COMPLETED)
-                            continue
-
-                        for group_id in ready_groups:
-                            prepared = _prepare_entropic_overlap_group(
-                                tokenizer, group_id,
-                                group_responses[group_id],
-                                reward_futures[group_id], prompt_jobs,
-                                overlap_prompt_ids, num_groups,
-                                reference_logprob_mean=batch_reference_mean)
-                            if prepared:
-                                if entropic_overlap_state is None:
-                                    pending_before = sum(not future.done() for future in all_futs)
-                                    entropic_overlap_state = (
-                                        parallel_trainer.
-                                        begin_entropic_overlap(cfg, step_idx))
-                                    print(
-                                        f"[step {step_idx}] entropic "
-                                        "evaluation/training overlap started; "
-                                        f"{pending_before}/{len(all_futs)} CPU "
-                                        "evaluations still pending",
-                                        flush=True,
-                                    )
-                                queued = (parallel_trainer.queue_entropic_overlap(prepared))
-                                remaining = sum(not future.done() for future in all_futs)
-                                print(
-                                    f"[step {step_idx}] entropic overlap: "
-                                    f"group {group_id} reward-complete; queued "
-                                    f"{queued} examples to all GPUs; "
-                                    f"{remaining}/{len(all_futs)} CPU "
-                                    "evaluations still pending",
-                                    flush=True,
-                                )
-                            pending_groups.remove(group_id)
+                    for group_id in sorted(training_groups):
+                        prepared = _prepare_entropic_overlap_group(
+                            tokenizer, group_id,
+                            group_responses[group_id],
+                            reward_futures[group_id], prompt_jobs,
+                            overlap_prompt_ids, num_groups,
+                            reference_logprob_mean=batch_reference_mean)
+                        if prepared:
+                            if entropic_overlap_state is None:
+                                entropic_overlap_state = parallel_trainer.begin_entropic_overlap(cfg, step_idx)
+                            queued = parallel_trainer.queue_entropic_overlap(prepared)
+                            print(f"[step {step_idx}] entropic overlap: group {group_id}; "
+                                  f"queued {queued} examples after reward-group filtering", flush=True)
 
                     if entropic_overlap_state is not None:
                         parallel_trainer.seal_entropic_overlap()
@@ -3124,7 +3097,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                             record.pop("_entropic_overlap_example", None)
                     entropic_overlap_state = None
                     print(
-                        f"[warn] entropic evaluation/training overlap was "
+                        f"[warn] entropic training/artifact overlap was "
                         f"disabled for this step ({type(error).__name__}: "
                         f"{error}); falling back to the unchanged "
                         "post-evaluation update",
@@ -3321,7 +3294,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             adv_scale = (None if critic_mode else
                          float(cfg.spo_rs_beta) if history_mode else ttt_adaptive_beta)
         ttt_sibling_max = float(rewards_np.max())
-        constant = (ttt_sibling_max - float(rewards_np.min()) < 1e-12)
+        constant = bool(np.all(rewards_np == rewards_np[0]))
 
         step_valid_count += sum(valids)
         step_rollout_count += len(valids)
@@ -3399,6 +3372,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             }
             if archive_in_evaluation_order:
                 meta["evaluation_order"] = record["evaluation_order"]
+            if active_advantage_mode in ("entropic", HINGE_MODE):
+                meta["included_in_policy_batch"] = bool(training_enabled and g in training_groups and token_ids)
             if sampler.construction_limits is not None:
                 meta.update(_archive_construction_metadata(res, sampler.construction_limits))
             if history_mode:
@@ -3415,11 +3390,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             advantage_plot_rollouts.append(advantage_plot_rollout(meta))
             saved_rollouts += 1
 
-        # Zero task advantages still receive the shared reference-KL correction.
+        # Retained zero task advantages still receive the reference-KL correction.
         for r_idx, (record, adv) in enumerate(zip(responses, advantages)):
             token_ids = record["token_ids"]
             job_idx = record["job_idx"]
-            if not training_enabled:
+            if not training_enabled or g not in training_groups:
                 continue
             if history_mode and not spo_rs_trainable[r_idx]:
                 continue

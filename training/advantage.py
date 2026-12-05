@@ -22,22 +22,11 @@ def _bisect_kl(kl_at, budget, hi, iterations):
     return lo, hi
 
 
-def _kl_to_uniform(beta: float, rewards: np.ndarray) -> float:
-    """
-    KL(q_\beta || uniform) where q_\beta(i) ->  exp(\beta * r_i).
-    Numerically stabilized by subtracting r.max().
-    """
-    K = len(rewards)
-    if K <= 1:
-        return 0.0
-    logK = math.log(K)
-    logits = beta * (rewards - rewards.max())
-    # log q_\beta
-    log_Z = np.log(np.exp(logits).sum())
-    log_q = logits - log_Z
-    q = np.exp(log_q)
-    # KL(q || uniform) = sum q * (log q + log K)
-    return float((q * (log_q + logK)).sum())
+def nonconstant_reward_group_ids(rewards_by_group):
+    """Match upstream's raw-reward filter, retaining the first group if all tie."""
+    retained = {group_id for group_id, rewards in rewards_by_group.items()
+                if any(reward != rewards[0] for reward in rewards[1:])}
+    return retained or set(list(rewards_by_group)[:1])
 
 
 def entropic_adaptive_advantages(
@@ -56,44 +45,41 @@ def entropic_adaptive_advantages(
       advantages: shape (K,) — what the policy gradient gets weighted by
       beta:       the temperature found by bisection
 
-    All-equal-reward groups get a zero advantage vector (no gradient).
+    Uses upstream's float32 Torch reductions, including beta's doubling cap.
     """
-    r = np.asarray(rewards, dtype=np.float64)
+    import torch
+
+    r = torch.as_tensor(rewards, dtype=torch.float32, device="cpu")
     K = r.shape[0]
+    if K == 0:
+        return r.numpy(), 0.0
+    if K == 1:
+        beta = r.new_tensor(0.0)
+    else:
+        logK = math.log(K)
 
-    if K < 2 or float(r.max() - r.min()) < eps:
-        return np.zeros_like(r), 0.0
+        def kl_at(beta_scalar):
+            logits = r.new_tensor(beta_scalar) * (r - r.max(dim=0, keepdim=True).values)
+            logq = logits - torch.logsumexp(logits, dim=0, keepdim=True)
+            q = torch.exp(logq)
+            return float((q * (logq + logK)).sum(dim=0).mean().item())
 
-    # Step 1: find \beta with KL(q_\beta || uniform) = gamma via bisection
-    hi = 1.0
-
-    # If even hi=1 has KL > gamma, then \beta is in (0, 1)
-    if _kl_to_uniform(hi, r) < gamma:
-        # Need to grow hi until KL exceeds gamma
-        while hi < beta_max and _kl_to_uniform(hi, r) < gamma:
-            hi *= 2.0
-        if _kl_to_uniform(hi, r) < gamma:
-            # Saturated; \beta = beta_max (effectively argmax)
-            beta = hi
+        hi = 1.0
+        if kl_at(hi) < gamma:
+            while hi < beta_max and kl_at(hi) < gamma:
+                hi *= 2.0
+            beta = r.new_tensor(hi) if kl_at(hi) < gamma else None
         else:
             beta = None
-    else:
-        beta = None
+        if beta is None:
+            _, hi = _bisect_kl(kl_at, gamma, hi, n_bisect)
+            beta = r.new_tensor(hi)
 
-    if beta is None:
-        _, beta = _bisect_kl(lambda value: _kl_to_uniform(value, r), gamma, hi, n_bisect)
-
-    # Step 2: LOO entropic weights
-    # w_n = e^{\beta(r_n - r_max)} / Z_{-n}
-    # where Z_{-n} = (sum_m e^{\beta(r_m - r_max)} - e^{\beta(r_n - r_max)}) / (K-1)
-    shift = r - r.max()
-    e = np.exp(beta * shift)
-    total = e.sum()
-    Z_loo = (total - e) / (K - 1)
+    e = torch.exp(beta * (r - r.max(dim=0, keepdim=True).values))
+    Z_loo = e if K == 1 else (e.sum(dim=0, keepdim=True) - e) / (K - 1)
     w = e / (Z_loo + eps)
     advantages = w - 1.0
-
-    return advantages, beta
+    return advantages.numpy(), float(beta.item())
 
 
 def capped_weighted_tilt(scaled_rewards, probabilities):
