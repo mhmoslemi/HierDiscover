@@ -54,6 +54,7 @@ silently resubmitted locally or to the other cluster.
 The resource dictionary, evaluator code/settings, and cluster endpoints are
 pinned for a routed run. Keep them unchanged on resume; changing the allocation
 lists or switching backends requires a new run. Older single-cluster runs retain
-their saved backend and immutable deployment contract. This evaluator update
-changes that deployment, so those old remote runs require their original code
-revision to resume, or a fresh run on the updated code.
+their saved backend and immutable deployment contract. Single-cluster resumes
+verify and reuse the original remote code bundle when local source has changed;
+the saved endpoint and evaluation settings must still match. Routed runs with
+local evaluation continue to require their original evaluator source revision.

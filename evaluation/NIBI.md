@@ -75,13 +75,14 @@ Keep the run directory, its `nibi_eval` directory, and the remote scratch spool.
 Saved candidates and results are reused. Partial batches generate only their
 missing rollouts, with a fresh sampling seed namespace. Hinge training restores
 the previous checkpoint and frontier before applying the unfinished update.
-Changing the evaluation code, endpoint, allocation list, evaluation settings,
+Changing the run's evaluator, endpoint, allocation list, evaluation settings,
 or an unfinished batch's counts/prompts is rejected; use a new run for those changes.
 
 The transfer handler is separate from the immutable evaluation bundle. Transport-only
-updates can therefore work with existing runs and their running workers. Changes
-to evaluator source or its bundled dependencies require the original code revision
-for an existing remote run, or a fresh run on the updated code.
+updates can therefore work with existing runs and their running workers. A
+single-cluster resume retains the saved evaluator deployment and checks the
+original remote bundle's hash before using it. New local evaluator source is
+used for fresh runs; a missing or modified saved bundle is an error.
 On resume or after a lost upload reply, the controller first checks task IDs
 remotely and uploads only missing requests. Partially published queue entries
 are repaired without restarting claimed evaluations. Queue deadlines begin at remote publication,

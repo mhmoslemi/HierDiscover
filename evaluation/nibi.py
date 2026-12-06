@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import selectors
 import shlex
 import subprocess
@@ -52,6 +53,7 @@ class SSHTransport:
         self.bundle = f"{root}/code/{digest(files)}"
         self.root = f"{root}/runs/{run_id}"
         self.files = files
+        self.pinned_deployment = None
         self.process = None
         self.lock = threading.Lock()
         self.closed = threading.Event()
@@ -77,7 +79,26 @@ class SSHTransport:
             raise InfrastructureError(value["error"])
         return value
 
+    def pin_deployment(self, deployment):
+        if not re.fullmatch(r"[0-9a-f]{64}", deployment):
+            raise InfrastructureError("Invalid saved evaluation deployment hash")
+        self.bundle = str(Path(self.bundle).with_name(deployment))
+        self.pinned_deployment = deployment
+
     def bootstrap(self):
+        if self.pinned_deployment is not None:
+            script = (
+                "import json,sys,pathlib,hashlib; p=json.load(sys.stdin); "
+                "target=pathlib.Path(p['target']); "
+                "files={str(f.relative_to(target)):f.read_text() for f in target.rglob('*.py')}; "
+                "actual=hashlib.sha256(json.dumps(files,sort_keys=True,separators=(',',':')).encode()).hexdigest(); "
+                "print(json.dumps({} if actual==p['deployment'] else "
+                "{'error':'Saved evaluator bundle is missing or changed: '+str(target)"
+                "+'; restore the original bundle before resuming'}))"
+            )
+            self._call(shlex.join([self.python, "-c", script]), {
+                "target": self.bundle, "deployment": self.pinned_deployment})
+            return
         script = (
             "import json,sys,pathlib,os,tempfile,shutil; "
             "p=json.load(sys.stdin); target=pathlib.Path(p['target']); "
@@ -250,9 +271,38 @@ class NibiEvaluator:
         try:
             path = self.directory / "identity.json"
             identity = read(path) if path.exists() else {"run_id": uuid.uuid4().hex}
+            if "contract" in identity:
+                saved_contract = identity["contract"]
+                requested_config = dict(self.config)
+                # Older single-cluster contracts predate the explicit problem key.
+                run_config_path = Path(run_dir) / "config.json"
+                if ("problem" not in saved_contract["config"] and run_config_path.is_file()
+                        and read(run_config_path).get("problem") == cfg.problem):
+                    requested_config.pop("problem", None)
+                differences = [
+                    f"{key}: saved={saved_contract['config'].get(key)!r}, requested={requested_config.get(key)!r}"
+                    for key in sorted(saved_contract["config"].keys() | requested_config.keys())
+                    if saved_contract["config"].get(key) != requested_config.get(key)
+                    or (key in saved_contract["config"]) != (key in requested_config)
+                ]
+                if saved_contract["jobs"] != self.contract["jobs"]:
+                    differences.append(f"jobs: saved={saved_contract['jobs']!r}, requested={self.contract['jobs']!r}")
+                endpoint = [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]
+                if identity["endpoint"] != endpoint:
+                    differences.append(f"endpoint: saved={identity['endpoint']!r}, requested={endpoint!r}")
+                if differences:
+                    raise InfrastructureError(
+                        "Cannot change pinned evaluation settings on resume; restore the saved values: "
+                        + "; ".join(differences))
+                self.contract = saved_contract
+                self.config = saved_contract["config"]
             publish(path, {"run_id": identity["run_id"], "contract": self.contract,
                            "endpoint": [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]}, immutable=True)
             self.transport = transport_factory(cfg, identity["run_id"], files)
+            if self.contract["deployment"] != digest(files):
+                self.transport.pin_deployment(self.contract["deployment"])
+                print(f"[{self.label}] retaining original evaluator deployment "
+                      f"{self.contract['deployment'][:12]} for this run", flush=True)
             has_spool = False
             for path in (self.directory / "requests").glob("*.json"):
                 has_spool = True
