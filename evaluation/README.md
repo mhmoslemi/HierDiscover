@@ -99,6 +99,21 @@ runs keep their original cluster: set `local: false`, populate that cluster's
 YAML job list, and leave the other list empty. Routed runs may add/remove
 clusters at the boundary, with at least one remote cluster remaining.
 
+If the old jobs died during an unfinished step and you choose to regenerate that
+step from the last completed checkpoint, stop the trainer and run:
+
+```sh
+python3 run-commands/restart-unfinished-step.py runs/<your-run>
+```
+
+This explicitly abandons the unfinished step, waits for this run's remaining
+remote workers to exit, and moves its step artifacts and evaluation bookkeeping
+into `_restarted_steps/`. It keeps the checkpoint, adapters, completed-step
+artifacts, and all Slurm allocations. Then use your usual `--resume` command with
+the new YAML job IDs. The unfinished step's generation/evaluation starts again;
+it is not an exact continuation of that partial step. If the recovery command is
+interrupted, rerun it before starting the trainer.
+
 At a clean checkpoint boundary, an older remote-scoring run can use the same
 pool replacement described above. For an unfinished legacy run, the controller
 instead uses the one-time execution-only upgrade. The controller backs up

@@ -8,6 +8,10 @@ from config_validation import normalize_evaluation
 def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
     from evaluation.nibi import DEFAULT_JOBS
 
+    if resume_dir is not None and (resume_dir / ".remote_step_restart.json").exists():
+        raise ValueError("Unfinished-step recovery is in progress; rerun "
+                         "python3 run-commands/restart-unfinished-step.py with this run directory first")
+
     for key in list(merged):
         if key.startswith(("vulcan", "nibi")) or key == "evaluation_remotes":
             merged.pop(key)
