@@ -1,5 +1,8 @@
 # Circle packing on B200 and Vulcan
 
+AC1, AC2, and Erdős can also use Vulcan through the
+[evaluation resource dictionary](README.md), alone or alongside local CPUs and Nibi.
+
 From the B200 checkout, with the training environment active:
 
 ```sh
@@ -17,15 +20,17 @@ durable queue. The launcher never submits or cancels Slurm allocations.
 Workers use [exclusive steps inside the allocation](https://slurm.schedmd.com/srun.html#OPT_exact),
 so occupied resources cause startup to fail rather than evict another process.
 
-The default SSH alias is `Vulcan`; its noninteractive `python3` must have NumPy
-and SciPy and be available on both compute nodes. Override `VULCAN_HOST`,
+The default SSH alias is `Vulcan`; the remote interpreter is
+`/home/mmoslem3/scratch/unsloth_env/bin/python`, matching the saved Vulcan
+environment. It must have NumPy and SciPy and be available on both compute nodes. Override `VULCAN_HOST`,
 `VULCAN_PYTHON` (an absolute Python executable path), or `VULCAN_ROOT` (shared
 scratch visible on both nodes) if needed. The launcher deploys evaluator source
 automatically. No separate checkout is required on Vulcan.
 
 Transfers reuse the Nibi persistent, batched SSH protocol. Disconnects retain
-remote tasks and completed results. Nibi's existing deployment bundle is
-unchanged; the multi-node circle worker has its own deployment.
+remote tasks and completed results. Each cluster has its own immutable deployment
+and task spool; evaluator source changes require a fresh run or resuming with
+the original source revision.
 
 Each run prints its output directory under `runs/`. The directory label is
 `triout26` or `triout32`. Completed runs save:

@@ -1,4 +1,4 @@
-"""Nibi-only AC1 evaluation: one bounded transfer loop, durable task identities."""
+"""Slurm evaluation client: one bounded transfer loop, durable task identities."""
 
 from concurrent.futures import Future
 from contextlib import ExitStack
@@ -20,7 +20,7 @@ from evaluation.nibi_exchange import BATCH_BYTES, BATCH_COUNT
 
 
 DEFAULT_JOBS = "29403095,29403362,29404936,29407145,29409056,29409057,29409241"
-CONFIG_KEYS = ("problem_type", "advantage_mode", "fail_score", "eval_cpus", "budget_s",
+CONFIG_KEYS = ("problem", "problem_type", "num_circles", "advantage_mode", "fail_score", "eval_cpus", "budget_s",
                "sandbox_timeout_s", "ac1_ttt_rollouts", "erdos_reward_anchors", "seed")
 
 
@@ -30,10 +30,11 @@ def source_bundle(backend="nibi"):
         "config_validation.py", "evaluation/__init__.py", "evaluation/nibi_worker.py",
         "evaluation/sandbox.py", "evaluation/reward.py", "problems/__init__.py",
         "problems/registry.py", "problems/base.py", "problems/ac_inequalities.py",
+        "problems/erdos.py", "problems/circle_packing.py",
         "generation/__init__.py", "generation/output_validation.py",
         "examples/ac_inequalities/seeds.py")]
     if backend == "vulcan":
-        paths.extend(root / name for name in ("evaluation/vulcan_worker.py", "problems/circle_packing.py"))
+        paths.append(root / "evaluation/vulcan_worker.py")
     paths.extend((root / "prompts").rglob("*.py"))
     return {str(path.relative_to(root)): path.read_text() for path in sorted(paths)}
 
@@ -211,16 +212,13 @@ class SSHTransport:
 
 
 class NibiEvaluator:
-    def __init__(self, cfg, run_dir, *, transport_factory=SSHTransport):
+    def __init__(self, cfg, run_dir, *, transport_factory=SSHTransport, directory_name="nibi_eval"):
         self.label = getattr(cfg, "evaluation_backend", "nibi")
-        vulcan = self.label == "vulcan"
-        supported = (cfg.problem == "circle_packing" if vulcan else
-                     cfg.problem == "ac1" and cfg.problem_type == "ac1")
-        if cfg.advantage_mode != "hinge" or not supported:
-            raise ValueError("Remote evaluation requires hinge: circle packing on Vulcan or AC1 on Nibi")
+        if cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
+            raise ValueError("Remote evaluation supports AC1, AC2, Erdős, and circle packing")
         if not math.isfinite(cfg.sandbox_timeout_s) or cfg.sandbox_timeout_s <= 0:
             raise ValueError("Nibi requires a positive finite sandbox timeout")
-        self.directory = Path(run_dir) / "nibi_eval"
+        self.directory = Path(run_dir) / directory_name
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock_file = (self.directory / "controller.lock").open("a")
         try:
@@ -244,8 +242,6 @@ class NibiEvaluator:
         self.poll_s = 10
         files = source_bundle(self.label)
         config = {key: getattr(cfg, key) for key in CONFIG_KEYS if hasattr(cfg, key)}
-        if vulcan:
-            config.update(num_circles=cfg.num_circles)
         config.update(verification_timeout_s=120, eval_memory_mb=int(cfg.nibi_memory_mb))
         # JSON normalization makes saved tuple/list values identical after a restart.
         self.config = json.loads(canonical(config))
@@ -281,7 +277,7 @@ class NibiEvaluator:
             self.capacity = sum(row["slots"] for row in self.allocations)
             label = "resuming retained pools" if "retained" in reply["states"] else "ready"
             print(f"[{self.label}] {label}: " + ", ".join(f"{row['job']}={row['slots']} slots" for row in self.allocations)
-                  + f"; {self.capacity} total; all candidate evaluation stays on {self.label.capitalize()}", flush=True)
+                  + f"; {self.capacity} total", flush=True)
             self.thread = threading.Thread(target=self._run, name="nibi-transfer", daemon=True)
             self.thread.start()
         except BaseException:
@@ -311,7 +307,9 @@ class NibiEvaluator:
         endpoint = [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]
         with ExitStack() as locks:
             previous = []
-            for path in sorted(run_dir.parent.glob("*/nibi_eval/identity.json")):
+            paths = [path for name in ("nibi_eval", "vulcan_eval")
+                     for path in run_dir.parent.glob(f"*/{name}/identity.json")]
+            for path in sorted(paths):
                 directory = path.parent
                 if directory.resolve() == self.directory.resolve() or (directory / "workers_stop_requested.json").exists():
                     continue

@@ -202,24 +202,36 @@ def test_capacity_uses_allocated_memory_not_ambiguous_squeue_column(memory, slot
         worker.allocation_capacity(record.replace("RUNNING", "PENDING"), "1", 2, 2048)
 
 
-def test_frozen_bundle_executes_real_candidate_and_independent_verifier(tmp_path):
+@pytest.mark.parametrize("backend", ["nibi", "vulcan"])
+@pytest.mark.parametrize("problem,code,construction", [
+    ("ac1", CODE, [1., 2., 1.]),
+    ("ac2", CODE.replace("propose_candidate", "construct_function"), [1., 2., 1.]),
+    ("erdos", "```python\ndef run(): return ([0.5] * 4, 0.5, 4)\n```", [0.5] * 4),
+])
+def test_frozen_bundle_executes_real_candidate_and_independent_verifier(tmp_path, backend, problem, code, construction):
+    from problems.registry import get_problem
+
     bundle = tmp_path / "code"
-    for name, content in source_bundle().items():
+    for name, content in source_bundle(backend).items():
         path = bundle / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
     spool = tmp_path / "spool"
-    req = request()
+    req = request(code=code)
+    req["payload"]["config"].update(problem=problem, problem_type=problem, advantage_mode="entropic")
+    req["digest"] = worker.digest(req["payload"])
     worker.ingest(spool, req)
     directory = worker.claim(spool, "1", 0)
     env = dict(os.environ, PYTHONPATH="", CUDA_VISIBLE_DEVICES="")
-    run = subprocess.run([sys.executable, "-m", "evaluation.nibi_worker", "evaluate", str(directory)],
+    run = subprocess.run([sys.executable, "-m", f"evaluation.{backend}_worker", "evaluate", str(directory)],
                          cwd=bundle, env=env, capture_output=True, text=True, timeout=30)
     assert run.returncode == 0, run.stderr
     outcome = worker.read(directory / "outcome.json")
     assert outcome["valid"], outcome
-    assert outcome["raw_score"] == pytest.approx(2.25)
-    assert outcome["construction"] == [1.0, 2.0, 1.0]
+    local = get_problem(problem, req["payload"]["config"]).compute_reward(code, ParentContext(), 10)
+    assert outcome["raw_score"] == pytest.approx(local.raw_score)
+    assert outcome["reward"] == pytest.approx(local.reward)
+    assert outcome["construction"] == construction
 
 
 def test_program_timeout_is_terminal_and_next_task_runs(tmp_path):
@@ -326,7 +338,8 @@ def test_repeated_bootstrap_launches_one_pool_per_allocation(tmp_path):
 
 
 @pytest.mark.parametrize("restored_count,step", [(0, 0), (1, 0), (3, 2), (4, 2)])
-def test_train_step_resume_generates_only_missing_rollouts(tmp_path, restored_count, step):
+@pytest.mark.parametrize("backend", ["nibi", "mixed"])
+def test_train_step_resume_generates_only_missing_rollouts(tmp_path, restored_count, step, backend):
     from orchestrator import train_step
     from problems.ac_inequalities import ACInequalities
     from problems.base import SeedState
@@ -335,15 +348,20 @@ def test_train_step_resume_generates_only_missing_rollouts(tmp_path, restored_co
     values = yaml.safe_load((ROOT / "configs/ac1.yaml").read_text())
     values.update(vars(config()))
     values.update(groups_per_step=2, group_size=2, no_train=True, evaluation_gpu_id=None,
-                  evaluation_backend="nibi", evaluation_shares_generation=False,
+                  evaluation_backend=backend, evaluation_shares_generation=False,
                   generation_backend="vllm", max_new_tokens=20, max_saved_construction=0,
                   rollout_prompt_revision="test")
     cfg = SimpleNamespace(**values)
+    if backend == "mixed":
+        cfg.evaluation = dict(local=False, nibi=DEFAULT_JOBS.split(","), vulcan=DEFAULT_JOBS.split(","))
+        cfg.evaluation_remotes = {name: {"nibi_host": name} for name in ("nibi", "vulcan")}
     seeds = [SeedState(code=CODE, value=0.5, raw_score=2, construction=[1.0] * 1000) for _ in range(2)]
     sampler = PUCTSampler(2, seed_states=seeds, ac1_ttt_rollouts=True)
     checkpoint = deepcopy(sampler.state_dict())
     transport = SpoolTransport(tmp_path / "cluster")
     transport.execute_tasks = True
+    vulcan_transport = SpoolTransport(tmp_path / "vulcan")
+    vulcan_transport.execute_tasks = True
     run = tmp_path / "run"
     generated = []
 
@@ -366,25 +384,34 @@ def test_train_step_resume_generates_only_missing_rollouts(tmp_path, restored_co
                 raise RuntimeError("simulated training interruption")
 
     def run_step(generator, pending):
-        with patch.object(NibiEvaluator, "_run", return_value=None):
-            evaluator = NibiEvaluator(cfg, run, transport_factory=lambda *args: transport)
         problem = ACInequalities(values)
+        def remote_factory(remote_cfg, directory, **kwargs):
+            selected = vulcan_transport if remote_cfg.evaluation_backend == "vulcan" else transport
+            with patch.object(NibiEvaluator, "_run", return_value=None):
+                client = NibiEvaluator(remote_cfg, directory, transport_factory=lambda *args: selected, **kwargs)
+            original_submit = client.submit
+
+            def submit(identity, text, parent, final_answer=None):
+                # A published evaluation must already have committed local artifacts.
+                coords = [int(part.removeprefix(prefix)) for part, prefix in zip(
+                    identity.split("-"), ("step", "group", "rollout"))]
+                s, g, r = coords
+                base = run / f"step{s:02d}" / f"step{s:02d}_group{g:02d}_rollout{r:03d}"
+                assert base.with_suffix(".meta.json").exists()
+                assert base.with_suffix(".tokens.zlib").exists()
+                future = original_submit(identity, text, parent, final_answer)
+                client._synchronize()
+                return future
+
+            client.submit = submit
+            return client
+
+        if backend == "mixed":
+            from evaluation.routing import EvaluationRouter
+            evaluator = EvaluationRouter(cfg, run, evaluator_factory=remote_factory)
+        else:
+            evaluator = remote_factory(cfg, run)
         problem._nibi_evaluator = evaluator
-        original_submit = evaluator.submit
-
-        def submit(identity, text, parent, final_answer=None):
-            # A published evaluation must already have committed local artifacts.
-            coords = [int(part.removeprefix(prefix)) for part, prefix in zip(
-                identity.split("-"), ("step", "group", "rollout"))]
-            s, g, r = coords
-            base = run / f"step{s:02d}" / f"step{s:02d}_group{g:02d}_rollout{r:03d}"
-            assert base.with_suffix(".meta.json").exists()
-            assert base.with_suffix(".tokens.zlib").exists()
-            future = original_submit(identity, text, parent, final_answer)
-            evaluator._synchronize()
-            return future
-
-        evaluator.submit = submit
         try:
             with patch("orchestrator._rollout_code_input", return_value=(CODE, None)), \
                     patch("generation.gen_workers.render_chat_prompt", return_value="test prompt"), \
@@ -404,9 +431,10 @@ def test_train_step_resume_generates_only_missing_rollouts(tmp_path, restored_co
     stats = run_step(generator, pending)
     assert len(generated) == 4
     assert stats["planned_rollouts"] == 4
-    assert stats["evaluation_backend"] == "nibi"
-    assert sum(transport.attempts.values()) == 4
-    assert set(transport.attempts.values()) == {1}
+    assert stats["evaluation_backend"] == backend
+    attempts = transport.attempts + vulcan_transport.attempts
+    assert sum(attempts.values()) == 4
+    assert set(attempts.values()) == {1}
     if restored_count == 4:
         assert generator.options == []
     else:

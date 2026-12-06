@@ -124,6 +124,36 @@ def test_candidates_and_ac1_verifier_execute_locally(name, code, score):
     assert verifier.call_count == (1 if name == "ac1" else 0)
 
 
+@pytest.mark.parametrize("name,entrypoint,result", [
+    ("ac1", "propose_candidate", "[1.0, 2.0, 1.0]"),
+    ("ac2", "construct_function", "[1.0, 2.0, 1.0]"),
+    ("erdos", "run", "([0.5] * 4, 0.5, 4)"),
+    ("circle_packing", "run_packing", "([[0.5, 0.5]], [0.5], None)"),
+])
+@pytest.mark.parametrize("characters", [600, 270000])
+def test_candidate_feedback_keeps_true_stdout_tail(name, entrypoint, result, characters):
+    from orchestrator import _saved_evaluator_output
+
+    output = "é" * characters + "\nFINAL_FEEDBACK_SENTINEL 💡\r\n" + " \t" * 40000
+    code = (f"import os, sys\ndef {entrypoint}():\n"
+            f"    print('é' * {characters})\n"
+            "    sys.stdout.flush()\n"
+            "    os.write(1, ('FINAL_FEEDBACK_SENTINEL 💡\\r\\n' + ' \\t' * 40000).encode('utf-8'))\n"
+            f"    return {result}\n")
+    problem = get_problem(name, {"num_circles": 1})
+    evaluated = problem.compute_reward(f"```python\n{code}\n```", ParentContext(), 10)
+    assert evaluated.valid, evaluated.msg + evaluated.stdout
+    # Upstream strips the complete stdout, then takes its last 500 characters.
+    expected_tail = output.replace("\r\n", "\n").strip()[-500:]
+    expected_feedback = ("--- Previous Program Output ---\n\n\n\t\t ...(TRUNCATED)...\n"
+                         + expected_tail + "\n--- End Output ---")
+    assert len(evaluated.stdout) <= 2000
+    for observation in (evaluated.stdout, _saved_evaluator_output(evaluated.stdout)):
+        parent = ParentContext(code=evaluated.code, raw_score=evaluated.raw_score,
+                               construction=evaluated.construction, observation=observation)
+        assert expected_feedback in problem.build_prompt(parent)[0]["content"]
+
+
 @pytest.mark.parametrize("os_scheduled", [False, True])
 def test_timeout_and_code_failure_are_final_and_pool_keeps_working(tmp_path, os_scheduled):
     attempts = tmp_path / "attempts.txt"

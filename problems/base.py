@@ -179,7 +179,7 @@ class Problem(ABC):
             memory_limit_bytes=memory_limit_bytes,
             on_sandbox_deadline=on_sandbox_deadline,
             hard_timeout=bool(self.cfg.get("os_scheduled_cpu_evaluation")),
-            **({"stdout_feedback": True} if ac1_ttt_rollouts else {}),
+            stdout_feedback=True,
         )
         diagnostics = [out.get("stdout", ""), out.get("traceback", ""),
                        out.get("stderr", "")]

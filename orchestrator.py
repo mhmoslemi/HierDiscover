@@ -1982,8 +1982,25 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     from concurrent.futures import ThreadPoolExecutor
     from queue import Queue
 
+    mixed = getattr(cfg, "evaluation_backend", "local") == "mixed"
+    local_limit = None
+    if mixed:
+        available = (len(_isolated_evaluation_cpu_ids(cfg)) if hasattr(os, "sched_getaffinity")
+                     else (os.cpu_count() or 1))
+        per_evaluation = (1 if cfg.isolate_eval and cfg.problem != "ac1"
+                          and not getattr(cfg, "os_scheduled_cpu_evaluation", False)
+                          else max(1, cfg.eval_cpus))
+        local_limit = available // per_evaluation
+        if not local_limit:
+            return None, None, {"evaluation_isolated": False, "evaluation_workers": 0,
+                                "evaluation_cpu_count": 0, "evaluation_processes_per_cpu": 0}
+
     if getattr(cfg, "os_scheduled_cpu_evaluation", False):
         n_reward_workers = max(1, rollout_count)
+        if mixed:
+            n_reward_workers = min(n_reward_workers, local_limit)
+            # Routing reserves eval_cpus per slot, including cpu_pool_eval mode.
+            problem.sandbox_max_cpus = cfg.eval_cpus
         memory_limit_bytes = (
             None if getattr(cfg, "cpu_pool_eval", False)
             else _automatic_sandbox_memory_limit_bytes(n_reward_workers))
@@ -1994,12 +2011,12 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 memory_limit_bytes=memory_limit_bytes, **answer_options)
 
         setting_log_only(
-            f"[step {step_idx}] Linux-scheduled CPU evaluation: launching each rollout on arrival",
+            f"[step {step_idx}] Linux-scheduled CPU evaluation: {n_reward_workers} local slots",
             flush=True)
         return ThreadPoolExecutor(max_workers=n_reward_workers), evaluate, {
             "evaluation_isolated": False,
             "evaluation_workers": n_reward_workers,
-            "evaluation_cpu_count": 0,
+            "evaluation_cpu_count": n_reward_workers * cfg.eval_cpus if mixed else 0,
             "evaluation_processes_per_cpu": 0,
         }
 
@@ -2020,6 +2037,9 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     if isolated_eval:
         allocations = (_isolated_ac1_cpu_pairs(cfg) if paired
                        else _isolated_evaluation_cpu_ids(cfg))
+        if mixed and not allocations:
+            return None, None, {"evaluation_isolated": True, "evaluation_workers": 0,
+                                "evaluation_cpu_count": 0, "evaluation_processes_per_cpu": 0}
         cpus_per_slot = len(allocations[0]) if paired else 1
         isolated_cpu_count = len(allocations) * cpus_per_slot
         isolated_processes_per_cpu = 1 if paired else int(cfg.reward_workers)
@@ -2061,6 +2081,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 f"{ceiling}, {capture}")
     else:
         n_reward_workers = _resolve_reward_workers(cfg, problem)
+        if mixed:
+            n_reward_workers = min(n_reward_workers, local_limit)
         if recovering:
             n_reward_workers = max(1, min(rollout_count, n_reward_workers))
         else:
@@ -2103,8 +2125,24 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     from concurrent.futures import Future
     from problems.base import RewardResult
 
-    remote = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan")
-    if remote:
+    remote = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed")
+    if getattr(cfg, "evaluation_backend", "local") == "mixed":
+        from evaluation.routing import EvaluationStepPool
+        router = problem._nibi_evaluator
+        local_pool, evaluate = None, None
+        stats = {"evaluation_isolated": False, "evaluation_workers": 0,
+                 "evaluation_cpu_count": 0, "evaluation_processes_per_cpu": 0}
+        if cfg.evaluation["local"]:
+            local_pool, evaluate, stats = _evaluation_pool(
+                cfg, problem, rollout_count, step_idx, gen_pool, parallel_trainer)
+        local_capacity = stats["evaluation_workers"]
+        reward_pool = EvaluationStepPool(router, local_pool, evaluate, local_capacity)
+        capacities = {name: evaluator.capacity for name, evaluator in router.remotes.items()}
+        stats = {**stats, "evaluation_backend": "mixed", "evaluation_local_workers": local_capacity,
+                 "evaluation_remote_workers": capacities,
+                 "evaluation_workers": local_capacity + sum(capacities.values()),
+                 "evaluation_cpu_count": stats["evaluation_cpu_count"] + sum(capacities.values()) * cfg.eval_cpus}
+    elif remote:
         from evaluation.nibi import NibiStepPool
         reward_pool = NibiStepPool(problem._nibi_evaluator)
         stats = {"evaluation_backend": cfg.evaluation_backend, "evaluation_isolated": True,
@@ -2360,7 +2398,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     ac1_archive = sampler.ac1_archive
     admit_on_evaluation = sampler.upstream_archive
     archive_in_evaluation_order = ac1_archive or admit_on_evaluation
-    nibi_eval = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan")
+    nibi_eval = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed")
     if (sampler.ac1_ttt_rollouts or cfg.problem == "ac2") and pending_artifacts is None and not nibi_eval:
         backup = archive_unfinished_rollout_step(exp_dir, step_idx)
         if backup is not None:
@@ -3738,9 +3776,13 @@ def _main(trainer_startup, run_resources):
                 merged.pop("_resume_dir", None)
         exp_dir = make_experiment_dir(cfg, resume_dir=resume_dir, config_dict=merged)
         nibi_evaluator = None
-        if cfg.evaluation_backend in ("nibi", "vulcan") and restart_step < cfg.num_steps:
-            from evaluation.nibi import NibiEvaluator
-            nibi_evaluator = NibiEvaluator(cfg, exp_dir)
+        if cfg.evaluation_backend in ("nibi", "vulcan", "mixed") and restart_step < cfg.num_steps:
+            if cfg.evaluation_backend == "mixed":
+                from evaluation.routing import EvaluationRouter
+                nibi_evaluator = EvaluationRouter(cfg, exp_dir)
+            else:
+                from evaluation.nibi import NibiEvaluator
+                nibi_evaluator = NibiEvaluator(cfg, exp_dir)
             run_resources.callback(nibi_evaluator.close)
         supervisor_run_file = os.environ.get("TTT_SUPERVISOR_RUN_FILE")
         if supervisor_run_file:
@@ -3850,7 +3892,10 @@ def _main(trainer_startup, run_resources):
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
-    if cfg.evaluation_backend in ("nibi", "vulcan"):
+    if cfg.evaluation_backend == "mixed":
+        clusters = ", ".join(name.capitalize() for name in ("nibi", "vulcan") if cfg.evaluation[name])
+        evaluation_mode = ("local CPU slots first; overflow to " if cfg.evaluation["local"] else "remote only: ") + clusters
+    elif cfg.evaluation_backend in ("nibi", "vulcan"):
         evaluation_mode = f"{cfg.evaluation_backend.capitalize()} only; durable tasks across existing allocations"
     elif getattr(cfg, "cpu_pool_eval", False):
         evaluation_mode = "OS-scheduled, one sandbox per rollout with inherited CPU settings"
@@ -4607,11 +4652,11 @@ def _main(trainer_startup, run_resources):
                 interrupted_spo_rs_artifacts = None
                 pending_spo_rs_artifacts = None
 
-            if cfg.evaluation_backend in ("nibi", "vulcan"):
+            if cfg.evaluation_backend in ("nibi", "vulcan", "mixed"):
                 from evaluation.nibi import partial_rollouts
                 pending_spo_rs_artifacts = partial_rollouts(exp_dir, step, cfg)
             finalize_pending_spo_rs = pending_spo_rs_artifacts is not None and not (
-                is_trimul or hybrid_loss or invariant_mode or cfg.evaluation_backend in ("nibi", "vulcan"))
+                is_trimul or hybrid_loss or invariant_mode or cfg.evaluation_backend in ("nibi", "vulcan", "mixed"))
             if interrupted_spo_rs_artifacts is not None:
                 stats = _resume_spo_rs_step_from_artifacts(
                     model, tokenizer, sampler, step,

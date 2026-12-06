@@ -281,7 +281,7 @@ def make_experiment_dir(cfg, root: str = "runs", resume_dir=None,
             path.mkdir(parents=True)
             break
         except FileExistsError:
-            if getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan"):
+            if getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed"):
                 suffix += 1
                 path = Path(root) / f"{name}-{suffix}"
                 continue
@@ -325,8 +325,8 @@ def restart_changed_rollout_step(cfg, exp_dir, step):
     if not (budget_changed or prompt_changed):
         return None
 
-    if (run / "nibi_eval").exists():
-        raise ValueError("Cannot change rollout counts or prompts for an unfinished Nibi step; "
+    if any((run / name).exists() for name in ("nibi_eval", "vulcan_eval", "evaluation_routes")):
+        raise ValueError("Cannot change rollout counts or prompts for an unfinished remote evaluation step; "
                          "restore the original configuration or start a new run")
 
     backup = archive_unfinished_rollout_step(exp_dir, step)

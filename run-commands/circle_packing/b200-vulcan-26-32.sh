@@ -17,6 +17,6 @@ for circles in 26 32; do
         --num-circles "$circles" --num-steps "$steps" --target "$target" \
         --evaluation-backend vulcan --vulcan-jobs 2734895 \
         --vulcan-host "${VULCAN_HOST:-Vulcan}" \
-        --vulcan-python "${VULCAN_PYTHON:-python3}" \
+        --vulcan-python "${VULCAN_PYTHON:-/home/mmoslem3/scratch/unsloth_env/bin/python}" \
         --vulcan-root "${VULCAN_ROOT:-/home/mmoslem3/scratch/hierdiscover-vulcan}"
 done

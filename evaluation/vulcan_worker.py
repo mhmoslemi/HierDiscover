@@ -1,4 +1,4 @@
-"""Circle-packing spool and multi-node Vulcan workers (isolated from frozen Nibi deployments). SSH only invokes the short RPC command."""
+"""Multi-node Vulcan workers. SSH only invokes the short RPC command."""
 
 from dataclasses import asdict
 import hashlib
@@ -107,10 +107,10 @@ def evaluate(directory):
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[name] = str(cfg["eval_cpus"])
-    from problems.circle_packing import CirclePacking
+    from problems.registry import get_problem
     from problems.base import ParentContext
 
-    problem = CirclePacking(cfg)
+    problem = get_problem(cfg.get("problem", "circle_packing"), cfg)
     problem.sandbox_max_cpus = cfg["eval_cpus"]
     result = problem.compute_reward(
         payload["response"], ParentContext(**payload["parent"]), cfg["sandbox_timeout_s"],
@@ -262,7 +262,8 @@ def start(root, contract, *, recover=False):
         # Imports fail before reserving steps or loading the training model.
         import numpy
         import scipy
-        from problems.circle_packing import CirclePacking
+        from problems.registry import get_problem
+        get_problem(contract["config"].get("problem", "circle_packing"), contract["config"])
 
         allocations = []
         for job in contract["jobs"]:

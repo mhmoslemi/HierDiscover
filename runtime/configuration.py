@@ -216,10 +216,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", type=float, default=None)
     p.add_argument("--sandbox-timeout-s", type=float, default=None)
     p.add_argument("--evaluation-backend", choices=("local", "nibi", "vulcan"), default=None)
-    p.add_argument("--nibi-host", "--vulcan-host", default=None, help="SSH alias on the training host")
-    p.add_argument("--nibi-python", "--vulcan-python", default=None)
-    p.add_argument("--nibi-root", "--vulcan-root", default=None, help="Shared absolute scratch directory on the evaluation cluster")
-    p.add_argument("--nibi-jobs", "--vulcan-jobs", default=None, help="Comma-separated existing Slurm allocation IDs")
+    p.add_argument("--nibi-host", default=None, help="SSH alias on the training host")
+    p.add_argument("--nibi-python", default=None)
+    p.add_argument("--nibi-root", default=None, help="Shared absolute scratch directory on the evaluation cluster")
+    p.add_argument("--nibi-jobs", default=None, help="Comma-separated existing Slurm allocation IDs")
+    p.add_argument("--vulcan-host", default=None)
+    p.add_argument("--vulcan-python", default=None)
+    p.add_argument("--vulcan-root", default=None)
+    p.add_argument("--vulcan-jobs", default=None)
     p.add_argument("--nibi-memory-mb", "--vulcan-memory-mb", type=int, default=None, help="Memory budget per evaluation (default 2048 MiB)")
     p.add_argument("--nibi-outage-s", "--vulcan-outage-s", type=float, default=None, help="Repeat outage warnings at this interval while reconnecting (default 300s; does not stop training)")
     p.add_argument("--num-steps", type=int, default=None, help="Number of TTT-Discover steps (paper: 50)")
@@ -648,33 +652,8 @@ def load_config():
         merged["cpu_pool_eval"] = ydict["cpu_pool_eval"]
     else:
         merged.pop("cpu_pool_eval", None)
-    # Older run configs must not carry remote evaluation settings into a resume.
-    for key in list(merged):
-        if key.startswith(("vulcan", "nibi")):
-            merged.pop(key)
-    merged["evaluation_backend"] = args.evaluation_backend or saved.get("evaluation_backend", "local")
-    if merged["evaluation_backend"] in ("nibi", "vulcan"):
-        from evaluation.nibi import DEFAULT_JOBS
-        defaults = {
-            "nibi_host": "Nibi", "nibi_python": "/home/mmoslem3/scratch/unsloth_env/bin/python",
-            "nibi_root": "/home/mmoslem3/scratch/hierdiscover-evaluation", "nibi_jobs": DEFAULT_JOBS,
-            "nibi_memory_mb": 2048, "nibi_outage_s": 300,
-        }
-        if merged["evaluation_backend"] == "vulcan":
-            defaults.update(nibi_host="Vulcan", nibi_python="python3",
-                            nibi_root="/home/mmoslem3/scratch/hierdiscover-vulcan", nibi_jobs="2734895")
-        for key, default in defaults.items():
-            value = getattr(args, key)
-            previous = saved.get(key, default) if saved.get("evaluation_backend") == merged["evaluation_backend"] else default
-            merged[key] = value if value is not None else previous
-        jobs = merged["nibi_jobs"].split(",")
-        if not jobs or any(not job.isdigit() for job in jobs) or len(set(jobs)) != len(jobs):
-            raise ValueError("--nibi-jobs requires distinct comma-separated numeric allocation IDs")
-        if (merged["nibi_memory_mb"] < 512 or not math.isfinite(merged["nibi_outage_s"])
-                or merged["nibi_outage_s"] <= 0):
-            raise ValueError("Nibi needs at least 512 MiB per evaluation and a positive finite outage warning interval")
-    elif resume_dir is not None and (resume_dir / "nibi_eval").exists():
-        raise ValueError("A durable remote run must resume with its original --evaluation-backend")
+    from runtime.evaluation_config import configure_evaluation
+    configure_evaluation(merged, ydict, saved, args, resume_dir)
     merged["eval_progress_interval_s"] = ydict.get(
         "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
     merged.pop("coder_retry", None)
@@ -817,7 +796,7 @@ def load_config():
             if merged.get("eval_cpus") != 1:
                 merged["eval_cpus"] = 2
             merged["reward_workers"] = 1
-        if not os_scheduled_cpu_evaluation and merged["evaluation_backend"] == "local":
+        if not os_scheduled_cpu_evaluation and merged["evaluation"]["local"]:
             if int(merged.get('reward_workers', 0) or 0) < 1:
                 raise ValueError(
                     "--isolate-eval requires reward_workers >= 1; in this mode "
@@ -1038,12 +1017,10 @@ def load_config():
     merged["target_modules"] = tuple(merged["target_modules"])
     cfg = SimpleNamespace(**merged)
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
-    if cfg.evaluation_backend == "nibi" and (cfg.problem != "ac1" or cfg.advantage_mode != "hinge"):
-        raise ValueError("Nibi evaluation currently supports AC1 hinge only")
-    if cfg.evaluation_backend == "vulcan" and (cfg.problem != "circle_packing" or cfg.advantage_mode != "hinge"):
-        raise ValueError("Vulcan evaluation currently supports circle packing hinge only")
+    if cfg.evaluation_backend != "local" and cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
+        raise ValueError("Remote evaluation supports AC1, AC2, Erdős, and circle packing")
     if (cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation
-            and cfg.evaluation_backend == "local"):
+            and cfg.evaluation["local"]):
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:
         raise ValueError("vLLM generation requires num_gpus >= 1")
@@ -1096,10 +1073,10 @@ def _isolated_ac1_cpu_pairs(cfg):
         # Use one logical CPU per physical core to avoid sharing SMT siblings.
         cpu_ids = list(cores.values())
     if getattr(cfg, "eval_cpus", 2) == 1:
-        if not cpu_ids:
+        if not cpu_ids and getattr(cfg, "evaluation_backend", "local") != "mixed":
             raise RuntimeError("isolated AC1 evaluation requires one available CPU core")
         return [(cpu,) for cpu in cpu_ids]
     pairs = list(zip(cpu_ids[::2], cpu_ids[1::2]))
-    if not pairs:
+    if not pairs and getattr(cfg, "evaluation_backend", "local") != "mixed":
         raise RuntimeError("isolated AC1 evaluation requires two available CPU cores")
     return pairs

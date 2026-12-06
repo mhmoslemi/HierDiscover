@@ -57,6 +57,7 @@ sandbox_timeout_s reward_workers max_saved_construction
 """.split())
 
 COMMON_OPTIONAL_KEYS = frozenset({
+    "evaluation",
     "hardware_profile",
     "coder_reasoning_effort",
     "max_seq_length", "max_new_tokens",  # Otherwise derived from the coder.
@@ -188,6 +189,29 @@ def validate_hybrid_weight(key: str, value, *, source=None) -> None:
         raise ValueError(f"{_label(source)}: {key} must be a finite nonnegative number")
 
 
+def normalize_evaluation(value):
+    """Validate resource selection and canonicalize Slurm IDs from YAML/JSON."""
+    if not isinstance(value, Mapping) or set(value) != {"local", "nibi", "vulcan"}:
+        raise ValueError("evaluation must contain exactly local, nibi, and vulcan")
+    if not isinstance(value["local"], bool):
+        raise ValueError("evaluation.local must be true or false")
+    result = {"local": value["local"]}
+    for name in ("nibi", "vulcan"):
+        jobs = value[name]
+        if not isinstance(jobs, list) or any(
+            isinstance(job, bool) or not isinstance(job, (int, str))
+            or not str(job).isascii() or not str(job).isdigit() or int(job) <= 0
+            for job in jobs
+        ):
+            raise ValueError(f"evaluation.{name} must be a list of positive numeric Slurm job IDs")
+        result[name] = [str(int(job)) for job in jobs]
+        if len(set(result[name])) != len(jobs):
+            raise ValueError(f"evaluation.{name} must not contain duplicate job IDs")
+    if not any(result.values()):
+        raise ValueError("evaluation needs local: true or at least one Nibi/Vulcan job ID")
+    return result
+
+
 def validate_problem_config(
     data: Mapping, *, source: str | Path | None = None,
     require_complete: bool = True,
@@ -300,6 +324,10 @@ def validate_problem_config(
         _positive_int(data, "eval_cpus", source)
     if "cpu_pool_eval" in data and not isinstance(data["cpu_pool_eval"], bool):
         raise ValueError(f"{_label(source)}: cpu_pool_eval must be true or false")
+    if "evaluation" in data:
+        normalize_evaluation(data["evaluation"])
+        if problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
+            raise ValueError("evaluation resource selection supports AC1, AC2, Erdős, and circle packing")
     if "eval_progress_interval_s" in data:
         value = data["eval_progress_interval_s"]
         if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value <= 0:

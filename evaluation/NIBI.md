@@ -1,7 +1,9 @@
 # AC1 hinge evaluation on Nibi
 
-Run `run-commands/ac1/hinge-b300.sh` from the training host. This launcher selects
-`--evaluation-backend nibi`. Circle packing also has a dedicated [Vulcan launcher](VULCAN.md).
+Run `run-commands/ac1/hinge-b300.sh --evaluation-backend nibi` from the training host
+for the existing Nibi-only setup. Without that flag, the launcher follows the
+[evaluation resource dictionary](README.md), which also supports local overflow,
+Vulcan, AC2, and Erdős. Circle packing has a dedicated [Vulcan launcher](VULCAN.md).
 Both generated programs and the independent AC1 verifier run on Nibi. There is
 no local fallback or Telegram integration.
 
@@ -76,9 +78,10 @@ the previous checkpoint and frontier before applying the unfinished update.
 Changing the evaluation code, endpoint, allocation list, evaluation settings,
 or an unfinished batch's counts/prompts is rejected; use a new run for those changes.
 
-The transfer handler is separate from the immutable evaluation bundle. This
-transport update therefore also works with existing runs and their running
-workers, without changing task digests, allocations, or the evaluation code.
+The transfer handler is separate from the immutable evaluation bundle. Transport-only
+updates can therefore work with existing runs and their running workers. Changes
+to evaluator source or its bundled dependencies require the original code revision
+for an existing remote run, or a fresh run on the updated code.
 On resume or after a lost upload reply, the controller first checks task IDs
 remotely and uploads only missing requests. Partially published queue entries
 are repaired without restarting claimed evaluations. Queue deadlines begin at remote publication,

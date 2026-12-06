@@ -360,7 +360,7 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
         else:
             env.pop("TTT_SANDBOX_MEMORY_LIMIT_BYTES", None)
 
-        # AC1 drains stdout directly, including writes to fd 1 from native code.
+        # Feedback capture includes writes to fd 1 from native code.
         # The default sandbox uses the bounded capture files.
         deadline = None
         with _SANDBOX_LAUNCH_LOCK:
