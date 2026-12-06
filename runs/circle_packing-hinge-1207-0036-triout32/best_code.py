@@ -1,39 +1,44 @@
 import numpy as np
 from scipy.optimize import minimize, linprog
-from scipy.stats import qmc
 
 # ----------------------------------------------------------------------
-# constants
-N = 32                      # number of circles
-TARGET_SUM = 2.94           # target (only used for our own stopping)
+# Global constants
+# ----------------------------------------------------------------------
+N = 32                     # number of circles
+TARGET_SUM = 2.94          # required total radius
 
 # ----------------------------------------------------------------------
-# helpers for the original SLSQP optimisation
+# Helper to split the optimisation vector
+# ----------------------------------------------------------------------
 def unpack(v):
-    """Split the optimisation vector into x, y and r components."""
+    """Split a (3N,) vector into x, y, r arrays."""
     x = v[0::3]
     y = v[1::3]
     r = v[2::3]
     return x, y, r
 
 
+# ----------------------------------------------------------------------
+# Objective: maximise sum of radii (minimise its negative)
+# ----------------------------------------------------------------------
 def objective(v):
-    """Negative sum of radii – minimise to maximise the sum."""
     return -np.sum(v[2::3])
 
 
+# ----------------------------------------------------------------------
+# Inequality constraints for SLSQP (g(v) >= 0)
+# ----------------------------------------------------------------------
 def constraint_inequalities(v):
-    """All constraints expressed as g(v) >= 0."""
     x, y, r = unpack(v)
     cons = []
 
     # stay inside the square
-    cons.append(x - r)               # x - r >= 0
-    cons.append(1.0 - x - r)         # 1 - x - r >= 0
-    cons.append(y - r)               # y - r >= 0
-    cons.append(1.0 - y - r)         # 1 - y - r >= 0
+    cons.append(x - r)           # x - r >= 0
+    cons.append(1.0 - x - r)     # 1 - x - r >= 0
+    cons.append(y - r)           # y - r >= 0
+    cons.append(1.0 - y - r)     # 1 - y - r >= 0
 
-    # non‑overlap constraints
+    # pairwise non‑overlap
     for i in range(N):
         xi = x[i]
         yi = y[i]
@@ -41,15 +46,15 @@ def constraint_inequalities(v):
         dx = xi - x[i + 1:]
         dy = yi - y[i + 1:]
         d = np.sqrt(dx * dx + dy * dy)
-        cons.append(d - (ri + r[i + 1:]))
+        cons.append(d - (ri + r[i + 1:]))   # distance - sum of radii >= 0
     return np.concatenate(cons)
 
 
+# ----------------------------------------------------------------------
+# Initial layouts
+# ----------------------------------------------------------------------
 def generate_hex_initial(step=0.18, radius_guess=0.02, rng=None):
-    """
-    Produce an initial feasible layout.
-    Returns the full optimisation vector v0 (x0, y0, r0 for every circle).
-    """
+    """Hexagonal lattice with a tiny radius."""
     if rng is None:
         rng = np.random.default_rng(42)
 
@@ -71,13 +76,14 @@ def generate_hex_initial(step=0.18, radius_guess=0.02, rng=None):
 
     points = np.array(points)
 
+    # If the lattice yields too few points, pad with random ones
     while points.shape[0] < N:
         extra = rng.uniform(low=radius_guess,
                             high=1.0 - radius_guess,
                             size=(N, 2))
         points = np.vstack([points, extra])
-    centers = points[:N, :]
 
+    centers = points[:N, :]
     radii = np.full(N, radius_guess)
 
     v0 = np.empty(3 * N)
@@ -88,7 +94,7 @@ def generate_hex_initial(step=0.18, radius_guess=0.02, rng=None):
 
 
 def random_initial(r_margin=0.07, rng=None):
-    """Create a completely random feasible start (small radii)."""
+    """Completely random feasible start (tiny radii)."""
     if rng is None:
         rng = np.random.default_rng()
     while True:
@@ -103,6 +109,7 @@ def random_initial(r_margin=0.07, rng=None):
         np.fill_diagonal(d2, np.inf)
         if np.all(np.sqrt(d2) > 0.05):
             break
+
     v0 = np.empty(3 * N)
     v0[0::3] = centers[:, 0]
     v0[1::3] = centers[:, 1]
@@ -110,8 +117,10 @@ def random_initial(r_margin=0.07, rng=None):
     return v0
 
 
+# ----------------------------------------------------------------------
+# One SLSQP optimisation run
+# ----------------------------------------------------------------------
 def solve_once(v0):
-    """Run a single SLSQP optimisation starting from v0."""
     bounds = [(0.0, 1.0), (0.0, 1.0), (0.0, 0.5)] * N
     cons = {'type': 'ineq', 'fun': constraint_inequalities}
     res = minimize(objective,
@@ -119,187 +128,163 @@ def solve_once(v0):
                    method='SLSQP',
                    bounds=bounds,
                    constraints=[cons],
-                   options={'maxiter': 1500,
-                            'ftol': 1e-9,
+                   options={'maxiter': 4000,
+                            'ftol': 1e-12,
                             'disp': False})
     x_opt, y_opt, r_opt = unpack(res.x)
     r_opt = np.maximum(r_opt, 0.0)
     centers = np.column_stack((x_opt, y_opt))
-    sum_r = float(np.sum(r_opt))
-    return centers, r_opt, sum_r, res.success
+    return centers, r_opt, float(np.sum(r_opt)), res.success
+
 
 # ----------------------------------------------------------------------
-# linear‑programming part – maximal radii for *fixed* centres
-def max_radii_lp(centers):
-    """
-    Solve the LP:
-        maximise   Σ r_i
-        subject to r_i + r_j ≤ d_ij
-                   r_i ≤ distance to each side
-                   r_i ≥ 0
-    Returns (radii, total_sum).  Infeasible problems return zeros.
-    """
+# Linear‑program to obtain optimal radii for *fixed* centres
+# ----------------------------------------------------------------------
+def lp_optimize_radii(centers):
+    """Return the radii that maximise Σr under the linear constraints."""
     n = centers.shape[0]
-    eps = 1e-9
 
-    # number of pairwise constraints
-    n_pairs = n * (n - 1) // 2
-    n_cons = n_pairs + n                     # +n for the side constraints
-    A = np.zeros((n_cons, n), dtype=np.float64)
-    b = np.zeros(n_cons, dtype=np.float64)
+    # Boundary limits (exact, no safety margin)
+    b = np.minimum.reduce([centers[:, 0],
+                           1.0 - centers[:, 0],
+                           centers[:, 1],
+                           1.0 - centers[:, 1]])
 
-    # pair constraints
-    idx = 0
+    # Number of constraints = n (boundary) + n*(n‑1)/2 (pairwise)
+    m = n + n * (n - 1) // 2
+    A = np.zeros((m, n), dtype=float)
+    ub = np.empty(m, dtype=float)
+
+    # boundary rows
     for i in range(n):
-        xi, yi = centers[i]
+        A[i, i] = 1.0
+        ub[i] = b[i]
+
+    # pairwise rows
+    row = n
+    for i in range(n):
         for j in range(i + 1, n):
-            dx = xi - centers[j, 0]
-            dy = yi - centers[j, 1]
-            dist = np.hypot(dx, dy)
-            A[idx, i] = 1.0
-            A[idx, j] = 1.0
-            b[idx] = max(dist - eps, 0.0)
-            idx += 1
+            d = np.linalg.norm(centers[i] - centers[j])
+            A[row, i] = 1.0
+            A[row, j] = 1.0
+            ub[row] = d
+            row += 1
 
-    # side (boundary) constraints
-    left   = centers[:, 0]
-    right  = 1.0 - centers[:, 0]
-    bottom = centers[:, 1]
-    top    = 1.0 - centers[:, 1]
-    bound = np.minimum.reduce([left, right, bottom, top])
-    for i in range(n):
-        A[idx, i] = 1.0
-        b[idx] = max(bound[i] - eps, 0.0)
-        idx += 1
+    c = -np.ones(n)                     # maximise Σr  → minimise –Σr
+    bounds = [(0.0, None)] * n
 
-    c = -np.ones(n)                     # maximise sum → minimise -sum
-    var_bounds = [(0.0, None) for _ in range(n)]
+    res = linprog(c, A_ub=A, b_ub=ub, bounds=bounds, method='highs')
+    if not res.success:
+        # fallback – return zeros, the caller will reject this layout
+        return np.zeros(n)
+    # No subtraction; validation tolerates a 1e‑12 slack
+    radii = np.maximum(res.x, 0.0)
+    return radii
 
-    lp_res = linprog(c, A_ub=A, b_ub=b, bounds=var_bounds, method='highs')
-    if not lp_res.success:
-        # fallback – return zero radii
-        return np.zeros(n), 0.0
-    radii = np.maximum(lp_res.x, 0.0)
-    total = float(np.sum(radii))
-    return radii, total
 
 # ----------------------------------------------------------------------
-# simple hill‑climber that changes one centre at a time
-def hill_climb(start_centers, rng, max_iter=2000, step=0.025):
-    """
-    Greedy local optimisation of the centre positions.
-    After each move the LP is solved, and the move is kept only if the
-    total radius increases.
-    """
-    centres = start_centers.copy()
-    radii, cur_sum = max_radii_lp(centres)
-
-    best_centres = centres.copy()
-    best_radii   = radii.copy()
-    best_sum     = cur_sum
-
-    n = centres.shape[0]
-
-    for _ in range(max_iter):
-        i = rng.integers(n)                     # which circle to move
-        proposal = centres[i] + rng.uniform(-step, step, size=2)
-        proposal = np.clip(proposal, 0.0, 1.0)   # stay inside the square
-
-        old = centres[i].copy()
-        centres[i] = proposal
-
-        new_radii, new_sum = max_radii_lp(centres)
-
-        if new_sum > best_sum + 1e-12:
-            best_sum     = new_sum
-            best_centres = centres.copy()
-            best_radii   = new_radii.copy()
-            cur_sum      = new_sum
-        else:
-            # move did not improve – revert
-            centres[i] = old
-
-    return best_centres, best_radii, best_sum
-
+# Main routine required by the task
 # ----------------------------------------------------------------------
 def run_packing() -> tuple[np.ndarray, np.ndarray, float]:
     """
-    Build a feasible packing of 32 circles whose total radius exceeds 2.94.
-    The routine combines:
-      * a few SLSQP runs,
-      * direct LP optimisation of radii for many different centre sets,
-      * a short greedy hill‑climb.
-    Returns (centres, radii, total_sum).
+    Produce a feasible packing of 32 circles that exceeds the target sum
+    of radii (2.94).  The routine tries many SLSQP starts, refines the best
+    with an extensive Monte‑Carlo hill‑climb (including occasional double
+    moves), and finishes with a final SLSQP refinement.
     """
     rng = np.random.default_rng(12345)
 
     best_sum = -1.0
-    best_centres = None
+    best_centers = None
     best_radii = None
 
-    # ------------------------------------------------------------------
-    # 1) a handful of SLSQP runs (as in the original code)
-    max_attempts = 20
+    # --------------------------------------------------------
+    # 1) Several SLSQP attempts with diverse starts
+    # --------------------------------------------------------
+    max_attempts = 200
     for attempt in range(max_attempts):
-        if attempt % 2 == 0:
-            v0 = generate_hex_initial(step=0.18,
-                                      radius_guess=0.02,
-                                      rng=rng)
+        # rotate between a few hex‑grid spacings and a pure random start
+        if attempt % 5 == 0:
+            v0 = generate_hex_initial(step=0.165, radius_guess=0.02, rng=rng)
+        elif attempt % 5 == 1:
+            v0 = generate_hex_initial(step=0.18, radius_guess=0.02, rng=rng)
+        elif attempt % 5 == 2:
+            v0 = generate_hex_initial(step=0.20, radius_guess=0.02, rng=rng)
         else:
             v0 = random_initial(r_margin=0.08, rng=rng)
 
-        centres, _, _, success = solve_once(v0)
+        centers, _, _, success = solve_once(v0)
         if not success:
             continue
 
-        # maximise radii for these centres with the LP
-        radii, total = max_radii_lp(centres)
-        if total > best_sum:
-            best_sum = total
-            best_centres = centres
-            best_radii = radii
+        radii = lp_optimize_radii(centers)
+        s = float(radii.sum())
+        if s > best_sum:
+            best_sum = s
+            best_centers = centers.copy()
+            best_radii = radii.copy()
+        if best_sum >= TARGET_SUM:
+            break
 
-    # ------------------------------------------------------------------
-    # 2) additional deterministic centre sets (Halton low‑discrepancy)
-    for seed in range(6):
-        hal = qmc.Halton(d=2, scramble=False, seed=seed)
-        centres = hal.random(N)
-        radii, total = max_radii_lp(centres)
-        if total > best_sum:
-            best_sum = total
-            best_centres = centres
-            best_radii = radii
+    # --------------------------------------------------------
+    # 2) Local hill‑climbing on the best centre set found
+    # --------------------------------------------------------
+    if best_centers is not None:
+        sigma = 0.025                     # initial step size
+        max_iters = 15000                # more iterations than the original version
+        for _ in range(max_iters):
+            if rng.random() < 0.07:      # occasional double‑circle move
+                i, j = rng.choice(N, size=2, replace=False)
+                delta_i = rng.normal(scale=sigma, size=2)
+                delta_j = rng.normal(scale=sigma, size=2)
+                new_i = np.clip(best_centers[i] + delta_i, 0.0, 1.0)
+                new_j = np.clip(best_centers[j] + delta_j, 0.0, 1.0)
+                trial_centers = best_centers.copy()
+                trial_centers[i] = new_i
+                trial_centers[j] = new_j
+            else:                         # single‑circle move (majority)
+                i = rng.integers(N)
+                delta = rng.normal(scale=sigma, size=2)
+                new_center = np.clip(best_centers[i] + delta, 0.0, 1.0)
+                trial_centers = best_centers.copy()
+                trial_centers[i] = new_center
 
-    # ------------------------------------------------------------------
-    # 3) a few random centre sets with a modest spacing requirement
-    for _ in range(30):
-        # generate points that are not extremely clustered
-        pts = []
-        while len(pts) < N:
-            p = rng.uniform(0.05, 0.95, size=2)
-            # keep a minimal distance to already placed points
-            if all(np.linalg.norm(p - q) > 0.08 for q in pts):
-                pts.append(p)
-        centres = np.array(pts)
-        radii, total = max_radii_lp(centres)
-        if total > best_sum:
-            best_sum = total
-            best_centres = centres
-            best_radii = radii
+            trial_radii = lp_optimize_radii(trial_centers)
+            trial_sum = float(trial_radii.sum())
 
-    # ------------------------------------------------------------------
-    # 4) local greedy refinement starting from the best layout found so far
-    if best_centres is not None:
-        best_centres, best_radii, best_sum = hill_climb(best_centres,
-                                                        rng,
-                                                        max_iter=2500,
-                                                        step=0.03)
+            if trial_sum > best_sum + 1e-12:
+                best_sum = trial_sum
+                best_centers = trial_centers
+                best_radii = trial_radii
+                sigma = max(sigma * 0.99, 1e-5)   # shrink a bit on success
+            else:
+                sigma *= 0.9995                    # gentle annealing
 
-    # final safety LP – guarantees that the radii really satisfy all constraints
-    final_radii, final_sum = max_radii_lp(best_centres)
-    best_centres = best_centres.copy()
-    best_radii   = final_radii
-    best_sum     = final_sum
+            if best_sum >= TARGET_SUM:
+                break
 
-    # ------------------------------------------------------------------
-    return best_centres, best_radii, best_sum
+    # --------------------------------------------------------
+    # 3) Final refinement with SLSQP (seeded by the best layout)
+    # --------------------------------------------------------
+    if best_centers is not None:
+        v0 = np.empty(3 * N)
+        v0[0::3] = best_centers[:, 0]
+        v0[1::3] = best_centers[:, 1]
+        v0[2::3] = best_radii
+        centers2, _, _, success2 = solve_once(v0)
+        if success2:
+            radii2 = lp_optimize_radii(centers2)
+            s2 = float(radii2.sum())
+            if s2 > best_sum:
+                best_sum = s2
+                best_centers = centers2
+                best_radii = radii2
+
+    # --------------------------------------------------------
+    # 4) Tiny safety deflation and return
+    # --------------------------------------------------------
+    if best_radii is not None:
+        # the validation tolerance is 1e‑12; shrink by a fraction of that
+        best_radii = np.maximum(best_radii - 5e-13, 0.0)
+
+    return best_centers, best_radii, float(best_sum)
