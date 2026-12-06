@@ -9,9 +9,8 @@ From the B200 checkout, with the training environment active:
 sh run-commands/circle_packing/b200-vulcan-26-32.sh
 ```
 
-This runs C26 for four hinge steps, then C32 for four steps, on GPU 5 only.
-`C32_STEPS=8 sh ...` changes the second run's length. The circle-packing YAML
-supplies the other training settings. A failed first run stops the sequence.
+This runs C26 then C32 on GPU 5. Both use `num_steps` and the evaluation
+resources from `configs/circle_packing.yaml`. A failed first run stops the sequence.
 
 CPU evaluation uses existing Vulcan allocation **2734895**. Startup reads its
 per-node CPU and memory grants and places an equal number of workers on each

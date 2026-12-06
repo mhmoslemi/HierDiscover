@@ -4,7 +4,7 @@ set -eu
 # Resolve project paths from the repository root.
 CDPATH= cd -- "$(dirname -- "$0")/../.."
 config_path="${TTT_CONFIG:-configs/circle_packing.yaml}"
-export AVAILABLE_GPUS="${AVAILABLE_GPUS:-6,7}"
+export AVAILABLE_GPUS="${AVAILABLE_GPUS:-5}"
 export TTT_LAUNCH_ADVANTAGE_DEFAULT=hinge
 export TRIOUT="${TRIOUT:-32}"  # Directory label only.
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
