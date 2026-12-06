@@ -1964,6 +1964,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     from queue import Queue
 
     mixed = getattr(cfg, "evaluation_backend", "local") == "mixed"
+    worker_limit = getattr(cfg, "local_eval_workers", None)
     local_limit = None
     if mixed:
         available = (len(_isolated_evaluation_cpu_ids(cfg)) if hasattr(os, "sched_getaffinity")
@@ -1978,6 +1979,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
 
     if getattr(cfg, "os_scheduled_cpu_evaluation", False):
         n_reward_workers = max(1, rollout_count)
+        if worker_limit is not None:
+            n_reward_workers = min(n_reward_workers, worker_limit)
         if mixed:
             n_reward_workers = min(n_reward_workers, local_limit)
             # Routing reserves eval_cpus per slot, including cpu_pool_eval mode.
@@ -2027,6 +2030,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 isolated_cpu_slots.put(allocation)
         isolated_capacity = len(allocations) * isolated_processes_per_cpu
         n_reward_workers = max(1, min(rollout_count, isolated_capacity))
+        if worker_limit is not None:
+            n_reward_workers = min(n_reward_workers, worker_limit)
         # Upstream TTT uses 1 GiB for task admission and leaves RLIMIT_AS inherited.
         isolated_memory_reservation_bytes = 1024**3
         if paired or not recovering:
@@ -2047,6 +2052,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 f"no application-imposed process memory cap, {capture}")
     else:
         n_reward_workers = _resolve_reward_workers(cfg, problem)
+        if worker_limit is not None:
+            n_reward_workers = min(n_reward_workers, worker_limit)
         if mixed:
             n_reward_workers = min(n_reward_workers, local_limit)
         if recovering:
@@ -3865,7 +3872,7 @@ def _main(trainer_startup, run_resources):
         evaluation_mode = "OS-scheduled, one sandbox per rollout with inherited CPU settings"
     elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
-    elif cfg.isolate_eval and cfg.problem == "ac1":
+    elif cfg.isolate_eval and cfg.problem in {"ac1", "ac2", "erdos"}:
         unit = "CPU" if cfg.eval_cpus == 1 else "CPU pair"
         evaluation_mode = f"isolated, one sandbox per exclusive {unit}"
     elif cfg.isolate_eval:

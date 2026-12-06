@@ -47,13 +47,13 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
     for name in ("nibi", "vulcan"):
         if not resources[name]:
             continue
-        increase_nibi_memory = name == "nibi" and merged["problem"] in {"ac1", "erdos"}
+        increase_nibi_memory = name == "nibi"
         settings = {
             "nibi_host": name.capitalize(),
             "nibi_python": "/home/mmoslem3/scratch/unsloth_env/bin/python",
             "nibi_root": "/home/mmoslem3/scratch/" + (
                 "hierdiscover-evaluation" if name == "nibi" else "hierdiscover-vulcan"),
-            "nibi_memory_mb": 10240 if increase_nibi_memory else 2048, "nibi_outage_s": 300,
+            "nibi_memory_mb": 20480 if increase_nibi_memory else 2048, "nibi_outage_s": 300,
         }
         previous = saved.get("evaluation_remotes", {}).get(name, {})
         if saved.get("evaluation_backend") == name:
@@ -64,7 +64,7 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
             if value is None and (suffix in ("memory_mb", "outage_s") or backend == "vulcan"):
                 value = getattr(args, key, None)
             if value is None:
-                # Apply the current memory default on resume instead of restoring the old 2 GiB cap.
+                # Apply the current Nibi memory default on resume instead of a saved cap.
                 value = default if increase_nibi_memory and key == "nibi_memory_mb" else previous.get(key, default)
             settings[key] = value
         settings["nibi_jobs"] = ",".join(resources[name])

@@ -36,12 +36,12 @@ def hardware_profile(value):
     return name
 
 
-def generation_cpu_ids(profile, gpu_count):
+def generation_cpu_ids(profile, gpu_count, *, cpu_ids=None):
     """Keep evaluation off inference cores, including their SMT siblings."""
     if not uses_throughput_profile(profile) or not hasattr(os, "sched_getaffinity"):
         return []
     cores = {}
-    for cpu in sorted(os.sched_getaffinity(0)):
+    for cpu in sorted(os.sched_getaffinity(0) if cpu_ids is None else cpu_ids):
         topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
         try:
             key = (int((topology / "physical_package_id").read_text()),

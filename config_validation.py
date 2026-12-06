@@ -62,6 +62,7 @@ COMMON_OPTIONAL_KEYS = frozenset({
     "coder_reasoning_effort",
     "max_seq_length", "max_new_tokens",  # Otherwise derived from the coder.
     "advantage_mode", "isolate_eval", "cpu_pool_eval", "eval_progress_interval_s",
+    "local_eval_workers",
     "fused_long_attention",
     "min_p", "uct", "parent_selection",
     "spo_rs_d_half", "spo_rs_rho_min", "spo_rs_rho_max",
@@ -133,6 +134,7 @@ EXCLUSIVE_KEY_OWNERS = {
     "budget_s": frozenset({"erdos", "erdos-c4", "ac1", "ac2", "circle_packing"}),
     "eval_cpus": CPU_PROBLEMS,
     "cpu_pool_eval": CPU_PROBLEMS,
+    "local_eval_workers": CPU_PROBLEMS,
     "max_coeff_count": frozenset({"erdos-c4"}),
     "benchmark_c4": frozenset({"erdos-c4"}),
     "problem_type": frozenset({"ac1", "ac2", "gpu_mode"}),
@@ -322,6 +324,8 @@ def validate_problem_config(
             validate_hybrid_weight(key, data[key], source=source)
     if "eval_cpus" in data:
         _positive_int(data, "eval_cpus", source)
+    if "local_eval_workers" in data:
+        _positive_int(data, "local_eval_workers", source)
     if "cpu_pool_eval" in data and not isinstance(data["cpu_pool_eval"], bool):
         raise ValueError(f"{_label(source)}: cpu_pool_eval must be true or false")
     if "evaluation" in data:

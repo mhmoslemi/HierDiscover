@@ -48,11 +48,32 @@ import sys
 import pickle
 import traceback
 import importlib.util
+import multiprocessing as mp
 
 STDOUT_PATH = "__STDOUT_PATH__"
 STDERR_PATH = "__STDERR_PATH__"
 CAPTURE_LIMIT_BYTES = int(os.environ.pop(
     "TTT_SANDBOX_CAPTURE_LIMIT_BYTES", "262144"))
+MAX_CPUS = __MAX_CPUS__
+PROGRAM_PATH = "__PROGRAM_PATH__"
+FUNCTION_NAME = "__FUNCTION_NAME__"
+RESULTS_PATH = "__RESULTS_PATH__"
+
+sys.path.insert(0, os.path.dirname(PROGRAM_PATH))
+
+if MAX_CPUS is not None:
+    import concurrent.futures as _futures
+    import concurrent.futures.process as _process
+
+    class _CappedProcessPoolExecutor(_process.ProcessPoolExecutor):
+        def __init__(self, max_workers=None, mp_context=None, initializer=None,
+                     initargs=(), **kwargs):
+            workers = MAX_CPUS if max_workers is None else max(1, min(int(max_workers), MAX_CPUS))
+            super().__init__(
+                max_workers=workers, mp_context=mp_context or mp.get_context("spawn"),
+                initializer=initializer, initargs=initargs, **kwargs)
+
+    _futures.ProcessPoolExecutor = _process.ProcessPoolExecutor = _CappedProcessPoolExecutor
 
 
 class _BoundedCapture:
@@ -115,76 +136,59 @@ class _BoundedCapture:
         return False
 
 
-if not os.environ.pop("TTT_SANDBOX_STDOUT_FEEDBACK", ""):
-    sys.stdout = _BoundedCapture(STDOUT_PATH, 1)
-sys.stderr = _BoundedCapture(STDERR_PATH, 2)
+def _main():
+    if not os.environ.pop("TTT_SANDBOX_STDOUT_FEEDBACK", ""):
+        sys.stdout = _BoundedCapture(STDOUT_PATH, 1)
+    sys.stderr = _BoundedCapture(STDERR_PATH, 2)
 
-# Apply the limit before importing NumPy/SciPy or the generated program.  It is
-# inherited by descendants.  RLIMIT_AS is a per-process last line of defence;
-# normal Erdős candidates are tiny, while a runaway dense allocation fails
-# that rollout instead of forcing the whole host into swap thrashing.
-MEMORY_LIMIT_BYTES = int(os.environ.pop(
-    "TTT_SANDBOX_MEMORY_LIMIT_BYTES", "0") or 0)
-if MEMORY_LIMIT_BYTES > 0 and sys.platform.startswith("linux"):
-    try:
-        import resource
-        _current_soft, _current_hard = resource.getrlimit(
-            resource.RLIMIT_AS)
-        _effective_limit = MEMORY_LIMIT_BYTES
-        if _current_hard != resource.RLIM_INFINITY:
-            _effective_limit = min(_effective_limit, int(_current_hard))
-        resource.setrlimit(
-            resource.RLIMIT_AS,
-            (_effective_limit, _effective_limit),
-        )
-    except Exception as limit_error:
-        raise RuntimeError(
-            "failed to apply sandbox memory limit: " + str(limit_error))
+    # Descendants inherit the optional memory limit and the assigned CPU mask.
+    memory_limit = int(os.environ.pop("TTT_SANDBOX_MEMORY_LIMIT_BYTES", "0") or 0)
+    if memory_limit > 0 and sys.platform.startswith("linux"):
+        try:
+            import resource
+            current_soft, current_hard = resource.getrlimit(resource.RLIMIT_AS)
+            effective_limit = memory_limit
+            if current_hard != resource.RLIM_INFINITY:
+                effective_limit = min(effective_limit, int(current_hard))
+            resource.setrlimit(resource.RLIMIT_AS, (effective_limit, effective_limit))
+        except Exception as limit_error:
+            raise RuntimeError("failed to apply sandbox memory limit: " + str(limit_error))
 
-# Pin before importing the generated program. The affinity is inherited by
-# every subprocess it creates, so one candidate and its whole process tree stay
-# on the CPU assigned by the evaluation scheduler.
-EVAL_CPU_ID = os.environ.pop("TTT_EVAL_CPU_ID", "")
-if EVAL_CPU_ID:
-    if not hasattr(os, "sched_setaffinity"):
-        raise RuntimeError("isolated evaluation requires Linux CPU affinity")
-    os.sched_setaffinity(0, {int(EVAL_CPU_ID)})
+    cpu_id = os.environ.pop("TTT_EVAL_CPU_ID", "")
+    if cpu_id:
+        if not hasattr(os, "sched_setaffinity"):
+            raise RuntimeError("isolated evaluation requires Linux CPU affinity")
+        os.sched_setaffinity(0, {int(cpu_id)})
 
-# Force spawn for any multiprocessing the child code might do
-try:
-    import multiprocessing as mp
     mp.set_start_method("spawn", force=True)
-except Exception:
-    pass
-
-PROGRAM_PATH = "__PROGRAM_PATH__"
-FUNCTION_NAME = "__FUNCTION_NAME__"
-RESULTS_PATH = "__RESULTS_PATH__"
-
-sys.path.insert(0, os.path.dirname(PROGRAM_PATH))
-
-try:
-    spec = importlib.util.spec_from_file_location("program", PROGRAM_PATH)
-    program = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(program)
-    fn = getattr(program, FUNCTION_NAME)
-    result = fn()
-    with open(RESULTS_PATH, "wb") as f:
-        pickle.dump({"ok": True, "value": result}, f)
-except Exception as e:
-    tb = traceback.format_exc()
     try:
+        spec = importlib.util.spec_from_file_location("program", PROGRAM_PATH)
+        program = importlib.util.module_from_spec(spec)
+        sys.modules["program"] = program
+        spec.loader.exec_module(program)
+        fn = getattr(program, FUNCTION_NAME)
+        result = fn()
         with open(RESULTS_PATH, "wb") as f:
-            pickle.dump({"ok": False, "error": str(e), "traceback": tb}, f)
-    except Exception:
-        pass
-    sys.stderr.write(tb)
-finally:
-    try:
-        sys.stdout.flush()
-        sys.stderr.flush()
-    except Exception:
-        pass
+            pickle.dump({"ok": True, "value": result}, f)
+    except Exception as e:
+        tb = traceback.format_exc()
+        try:
+            with open(RESULTS_PATH, "wb") as f:
+                pickle.dump({"ok": False, "error": str(e), "traceback": tb}, f)
+        except Exception:
+            pass
+        sys.stderr.write(tb)
+    finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
+# Spawned workers import the runner to resolve helpers, without rerunning it.
+if __name__ == "__main__":
+    _main()
 '''
 
 
@@ -297,22 +301,21 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
             raise ValueError(
                 f"CPU {pinned_cpu} is outside this process's allowed CPU set")
 
-    paths = []
+    max_cpus = 1 if pinned_cpu is not None else (None if max_cpus is None else max(1, int(max_cpus)))
+    directory = None
     proc = None
     pgid = None
     feedback = None
     try:
-        # Write code to a temp file.
-        with tempfile.NamedTemporaryFile(
-                suffix=".py", delete=False, mode="w") as f:
-            program_path = f.name
-            paths.append(program_path)
+        # A private importable module lets spawned workers resolve program helpers.
+        directory = tempfile.mkdtemp(prefix="ttt-sandbox-")
+        program_path = os.path.join(directory, "program.py")
+        with open(program_path, "w") as f:
             f.write(code)
 
         results_path = program_path + ".pkl"
         stdout_path = program_path + ".stdout"
         stderr_path = program_path + ".stderr"
-        paths.extend((results_path, stdout_path, stderr_path))
 
         # Write the runner script.
         runner_src = (
@@ -322,11 +325,10 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
             .replace("__RESULTS_PATH__", results_path)
             .replace("__STDOUT_PATH__", stdout_path)
             .replace("__STDERR_PATH__", stderr_path)
+            .replace("__MAX_CPUS__", repr(max_cpus))
         )
-        with tempfile.NamedTemporaryFile(
-                suffix=".py", delete=False, mode="w") as f:
-            runner_path = f.name
-            paths.append(runner_path)
+        runner_path = os.path.join(directory, "runner.py")
+        with open(runner_path, "w") as f:
             f.write(runner_src)
 
         # Limit BLAS threads in the child so generated code cannot fork one
@@ -482,11 +484,8 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
                 pass
         if feedback is not None:
             feedback.close()
-        for path in paths:
-            try:
-                os.unlink(path)
-            except (FileNotFoundError, OSError):
-                pass
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 if __name__ == "__main__":

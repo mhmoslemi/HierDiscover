@@ -60,6 +60,9 @@ def supervise(command, *, initial_delay=2.0, maximum_delay=60.0):
             TTT_SUPERVISOR_CONFIG_SNAPSHOT=str(Path(temporary) / "launch.yaml"),
             TTT_SUPERVISOR_CONTINUE_STEP="0",
         )
+        if hasattr(os, "sched_getaffinity"):
+            # Preserve launch permissions before a library narrows the trainer's mask.
+            environment["TTT_LOCAL_EVAL_CPU_IDS"] = ",".join(map(str, sorted(os.sched_getaffinity(0))))
         child = None
         stopping = False
 

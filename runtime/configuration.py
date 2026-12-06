@@ -224,7 +224,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--vulcan-python", default=None)
     p.add_argument("--vulcan-root", default=None)
     p.add_argument("--vulcan-jobs", default=None)
-    p.add_argument("--nibi-memory-mb", "--vulcan-memory-mb", type=int, default=None, help="Memory per evaluation in MiB (default 10240 for Nibi AC1/Erdos; 2048 otherwise)")
+    p.add_argument("--nibi-memory-mb", "--vulcan-memory-mb", type=int, default=None, help="Memory per evaluation in MiB (default 20480 for Nibi, including resumes; 2048 for Vulcan)")
     p.add_argument("--nibi-outage-s", "--vulcan-outage-s", type=float, default=None, help="Repeat outage warnings at this interval while reconnecting (default 300s; does not stop training)")
     p.add_argument("--num-steps", type=int, default=None, help="Number of TTT-Discover steps (paper: 50)")
     p.add_argument("--groups-per-step", type=int, default=None, help='Parent states per step.')
@@ -648,6 +648,7 @@ def load_config():
     merged.pop("measure_entropy", None)
     merged["no_train"] = bool(args.no_train)
     merged["isolate_eval"] = bool(args.isolate_eval or ydict.get("isolate_eval"))
+    merged["local_eval_workers"] = ydict.get("local_eval_workers")
     if "cpu_pool_eval" in ydict:
         merged["cpu_pool_eval"] = ydict["cpu_pool_eval"]
     else:
@@ -1020,7 +1021,7 @@ def load_config():
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
     if cfg.evaluation_backend != "local" and cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
         raise ValueError("Remote evaluation supports AC1, AC2, Erdős, and circle packing")
-    if (cfg.isolate_eval and cfg.problem == "ac1" and not os_scheduled_cpu_evaluation
+    if (cfg.isolate_eval and cfg.problem in {"ac1", "ac2", "erdos"} and not os_scheduled_cpu_evaluation
             and cfg.evaluation["local"]):
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:
@@ -1049,35 +1050,32 @@ def _isolated_evaluation_cpu_ids(cfg=None):
     """Use the allowed cpuset, excluding reserved inference cores."""
     if not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
         raise RuntimeError("--isolate-eval requires Linux CPU affinity support")
-    cpu_ids = sorted(int(cpu_id) for cpu_id in os.sched_getaffinity(0))
+    launch_cpus = os.environ.get("TTT_LOCAL_EVAL_CPU_IDS")
+    cpu_ids = (sorted({int(cpu) for cpu in launch_cpus.split(",")})
+               if launch_cpus else sorted(int(cpu) for cpu in os.sched_getaffinity(0)))
     if not cpu_ids:
         raise RuntimeError("--isolate-eval found no CPUs in the allowed cpuset")
     if cfg is not None and getattr(cfg, "generation_backend", None) == "vllm":
         reserved = set(generation_cpu_ids(
-            getattr(cfg, "hardware_profile", "RTX6000"), len(_parse_gpu_ids(cfg.gpu_ids))))
+            getattr(cfg, "hardware_profile", "RTX6000"), len(_parse_gpu_ids(cfg.gpu_ids)),
+            cpu_ids=cpu_ids))
         cpu_ids = [cpu for cpu in cpu_ids if cpu not in reserved]
     return cpu_ids
 
 
 def _isolated_ac1_cpu_pairs(cfg):
-    """Return exclusive CPU pairs, or single-core tuples when eval_cpus is 1."""
+    """Group allowed logical CPUs like upstream TTT, with an optional worker limit."""
     cpu_ids = _isolated_evaluation_cpu_ids(cfg)
-    cores = {}
-    for cpu in cpu_ids:
-        siblings_path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
-        try:
-            siblings = siblings_path.read_text().strip()
-        except OSError:
-            break
-        cores.setdefault(siblings, cpu)
-    else:
-        # Use one logical CPU per physical core to avoid sharing SMT siblings.
-        cpu_ids = list(cores.values())
-    if getattr(cfg, "eval_cpus", 2) == 1:
-        if not cpu_ids and getattr(cfg, "evaluation_backend", "local") != "mixed":
-            raise RuntimeError("isolated AC1 evaluation requires one available CPU core")
-        return [(cpu,) for cpu in cpu_ids]
-    pairs = list(zip(cpu_ids[::2], cpu_ids[1::2]))
+    cpus_per_eval = max(1, int(getattr(cfg, "eval_cpus", 2)))
+    pairs = [tuple(cpu_ids[index:index + cpus_per_eval])
+             for index in range(0, len(cpu_ids) - cpus_per_eval + 1, cpus_per_eval)]
     if not pairs and getattr(cfg, "evaluation_backend", "local") != "mixed":
-        raise RuntimeError("isolated AC1 evaluation requires two available CPU cores")
+        raise RuntimeError(f"isolated evaluation requires {cpus_per_eval} available logical CPUs")
+    worker_limit = getattr(cfg, "local_eval_workers", None)
+    if worker_limit is not None:
+        if len(pairs) < worker_limit:
+            raise ValueError(
+                f"local_eval_workers={worker_limit} needs {worker_limit * cpus_per_eval} evaluation CPUs; "
+                f"only {len(cpu_ids)} remain after inference reservations")
+        pairs = pairs[:worker_limit]
     return pairs
