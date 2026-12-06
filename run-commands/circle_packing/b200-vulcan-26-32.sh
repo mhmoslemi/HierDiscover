@@ -11,11 +11,10 @@ for circles in 26 32; do
         steps="${C32_STEPS:-4}"
         target=2.940
     fi
-    echo "Starting C$circles: $steps steps, GPU 5, Vulcan allocation 2734895"
+    echo "Starting C$circles: $steps steps, GPU 5; evaluation resources from YAML"
     TRIOUT="$circles" sh run-commands/circle_packing/hinge.sh \
         --hardware-profile B200_full_ram \
         --num-circles "$circles" --num-steps "$steps" --target "$target" \
-        --evaluation-backend vulcan --vulcan-jobs 2734895 \
         --vulcan-host "${VULCAN_HOST:-Vulcan}" \
         --vulcan-python "${VULCAN_PYTHON:-/home/mmoslem3/scratch/unsloth_env/bin/python}" \
         --vulcan-root "${VULCAN_ROOT:-/home/mmoslem3/scratch/hierdiscover-vulcan}"

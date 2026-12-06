@@ -28,17 +28,26 @@ class EvaluationRouter:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise InfrastructureError("Another controller owns this evaluation router") from error
-            publish(self.directory / "contract.json", {
+            contract = {
+                "protocol": "execution-v1",
                 "resources": cfg.evaluation,
                 "config": {key: getattr(cfg, key) for key in (*CONFIG_KEYS, "isolate_eval", "cpu_pool_eval")
                            if hasattr(cfg, key)},
                 "deployment": digest(source_bundle()),
-            }, immutable=True)
+            }
+            path = self.directory / "contract.json"
+            if path.exists() and read(path) != contract:
+                saved = read(path)
+                if ("protocol" in saved or saved["resources"] != contract["resources"]
+                        or saved["config"] != contract["config"]):
+                    raise InfrastructureError("Cannot change routed evaluation settings/source on resume")
+                publish(self.directory / "contract.before_execution_upgrade.json", saved, immutable=True)
             for name, settings in cfg.evaluation_remotes.items():
                 remote_cfg = SimpleNamespace(**(vars(cfg) | settings | {"evaluation_backend": name}))
                 evaluator = evaluator_factory(remote_cfg, run_dir, directory_name=f"{name}_eval")
                 self.resources.callback(evaluator.close)
                 self.remotes[name] = evaluator
+            publish(path, contract)
         except BaseException:
             self.resources.close()
             raise

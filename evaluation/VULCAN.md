@@ -27,13 +27,16 @@ environment. It must have NumPy and SciPy and be available on both compute nodes
 scratch visible on both nodes) if needed. The launcher deploys evaluator source
 automatically. No separate checkout is required on Vulcan.
 
-Transfers reuse the Nibi persistent, batched SSH protocol. Disconnects retain
-remote tasks and completed results. Each cluster has its own immutable deployment
-and task spool. Single-cluster resumes reuse and verify the original remote
-bundle, even when local source has changed. This lets controller updates such as
-per-step exports apply without replacing the evaluator. Evaluation settings,
-endpoints, and allocation IDs must still match the saved run. Mixed routing
-continues to require its original evaluator source revision.
+Transfers reuse the Nibi persistent, batched SSH protocol. Vulcan runs only the
+generated program's sandbox; the training host verifies and scores the returned
+output on local CPUs, without a separate verification timeout. Raw outputs are
+saved before scoring, so interruption during scoring does not repeat remote
+execution. Circle geometry exports still use the verified construction.
+
+Older runs receive the one-time [resume upgrade](README.md#resume), preserving
+completed results and allocations. Already claimed legacy tasks finish under
+their original code before those worker steps are replaced. Subsequent resumes
+require matching evaluation source/settings, endpoints, and allocation IDs.
 
 Each run prints its output directory under `runs/`. The directory label is
 `triout26` or `triout32`. At the end of every completed step, the run directory

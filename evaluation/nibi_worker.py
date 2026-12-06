@@ -112,17 +112,27 @@ def evaluate(directory):
 
     problem = get_problem(cfg.get("problem", cfg.get("problem_type", "ac1")), cfg)
     problem.sandbox_max_cpus = cfg["eval_cpus"]
-    result = problem.compute_reward(
+    from evaluation.execution import execute_without_scoring
+    result, output = execute_without_scoring(
+        problem,
         payload["response"], ParentContext(**payload["parent"]), cfg["sandbox_timeout_s"],
         final_answer_text=payload["final_answer"],
         memory_limit_bytes=cfg["eval_memory_mb"] * 1024**2)
-    publish(directory / "outcome.json", asdict(result), immutable=True)
+    from evaluation.execution import encode_output
+    try:
+        output = encode_output(output)
+    except (TypeError, ValueError, RecursionError) as error:
+        result.ran = False
+        result.failure_kind = "code"
+        result.msg = f"bad_return_value: {error}"
+        output = None
+    publish(directory / "outcome.json", {"result": asdict(result), "output": output}, immutable=True)
 
 
 def execute(directory):
     request = read(directory / "request.json")
     cfg = request["payload"]["config"]
-    deadline = cfg["sandbox_timeout_s"] + cfg["verification_timeout_s"] + 60
+    deadline = cfg["sandbox_timeout_s"] + 60
     result = {"id": request["id"], "digest": request["digest"],
               "worker": read(directory / "started.json")}
     with (directory / "worker.log").open("ab") as log:
@@ -133,7 +143,7 @@ def execute(directory):
             status = child.wait(timeout=deadline)
             if status:
                 raise InfrastructureError(f"Evaluator exited {status}; inspect {directory / 'worker.log'}")
-            result["reward"] = read(directory / "outcome.json")
+            result["execution"] = read(directory / "outcome.json")
         except (subprocess.TimeoutExpired, OSError, ValueError, InfrastructureError) as error:
             result["error"] = str(error)
         finally:
@@ -268,7 +278,7 @@ def start(root, contract, *, recover=False):
         for job in contract["jobs"]:
             record = subprocess.check_output(["scontrol", "show", "job", "-o", job], text=True, timeout=15)
             cfg = contract["config"]
-            if remaining_seconds(record) <= cfg["sandbox_timeout_s"] + cfg["verification_timeout_s"] + 180:
+            if remaining_seconds(record) <= cfg["sandbox_timeout_s"] + 180:
                 raise InfrastructureError(f"Allocation {job} has too little time left for an evaluation")
             allocations.append(allocation_capacity(record, job, contract["config"]["eval_cpus"],
                                                    contract["config"]["eval_memory_mb"]))
@@ -354,7 +364,7 @@ def sync(root, requests, wanted):
             path = directory / "started.json"
             since = read(path)["time"] if path.is_file() else (directory / "claim").stat().st_mtime
             cfg = contract["config"]
-            if time.time() - since > cfg["sandbox_timeout_s"] + cfg["verification_timeout_s"] + 180:
+            if time.time() - since > cfg["sandbox_timeout_s"] + 180:
                 fatal = f"Worker lost while evaluating {identity}; task will not be repeated"
         else:
             states[identity] = "queued" if (directory / "request.json").exists() else "missing"

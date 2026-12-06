@@ -1,6 +1,6 @@
 """Slurm evaluation client: one bounded transfer loop, durable task identities."""
 
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict
 import fcntl
@@ -29,7 +29,7 @@ def source_bundle(backend="nibi"):
     root = Path(__file__).resolve().parents[1]
     paths = [root / path for path in (
         "config_validation.py", "evaluation/__init__.py", "evaluation/nibi_worker.py",
-        "evaluation/sandbox.py", "evaluation/reward.py", "problems/__init__.py",
+        "evaluation/sandbox.py", "evaluation/reward.py", "evaluation/execution.py", "problems/__init__.py",
         "problems/registry.py", "problems/base.py", "problems/ac_inequalities.py",
         "problems/erdos.py", "problems/circle_packing.py",
         "generation/__init__.py", "generation/output_validation.py",
@@ -253,6 +253,8 @@ class NibiEvaluator:
         self.acknowledged = set()
         self.accepted = set()
         self.remote_states = {}
+        self.verifying = set()
+        self.verification_pool = None
         self.inspect_before_upload = set()
         self.error = None
         self.stop = threading.Event()
@@ -263,16 +265,20 @@ class NibiEvaluator:
         self.poll_s = 10
         files = source_bundle(self.label)
         config = {key: getattr(cfg, key) for key in CONFIG_KEYS if hasattr(cfg, key)}
-        config.update(verification_timeout_s=120, eval_memory_mb=int(cfg.nibi_memory_mb))
+        config.update(eval_memory_mb=int(cfg.nibi_memory_mb))
         # JSON normalization makes saved tuple/list values identical after a restart.
         self.config = json.loads(canonical(config))
-        self.contract = {"deployment": digest(files), "config": self.config,
+        self.contract = {"protocol": "execution-v1", "deployment": digest(files), "config": self.config,
                          "jobs": cfg.nibi_jobs.split(",")}
         try:
             path = self.directory / "identity.json"
             identity = read(path) if path.exists() else {"run_id": uuid.uuid4().hex}
             if "contract" in identity:
                 saved_contract = identity["contract"]
+                legacy = "protocol" not in saved_contract
+                saved_config = dict(saved_contract["config"])
+                if legacy:
+                    saved_config.pop("verification_timeout_s", None)
                 requested_config = dict(self.config)
                 # Older single-cluster contracts predate the explicit problem key.
                 run_config_path = Path(run_dir) / "config.json"
@@ -280,10 +286,10 @@ class NibiEvaluator:
                         and read(run_config_path).get("problem") == cfg.problem):
                     requested_config.pop("problem", None)
                 differences = [
-                    f"{key}: saved={saved_contract['config'].get(key)!r}, requested={requested_config.get(key)!r}"
-                    for key in sorted(saved_contract["config"].keys() | requested_config.keys())
-                    if saved_contract["config"].get(key) != requested_config.get(key)
-                    or (key in saved_contract["config"]) != (key in requested_config)
+                    f"{key}: saved={saved_config.get(key)!r}, requested={requested_config.get(key)!r}"
+                    for key in sorted(saved_config.keys() | requested_config.keys())
+                    if saved_config.get(key) != requested_config.get(key)
+                    or (key in saved_config) != (key in requested_config)
                 ]
                 if saved_contract["jobs"] != self.contract["jobs"]:
                     differences.append(f"jobs: saved={saved_contract['jobs']!r}, requested={self.contract['jobs']!r}")
@@ -294,19 +300,22 @@ class NibiEvaluator:
                     raise InfrastructureError(
                         "Cannot change pinned evaluation settings on resume; restore the saved values: "
                         + "; ".join(differences))
-                self.contract = saved_contract
-                self.config = saved_contract["config"]
+                if legacy:
+                    from evaluation.upgrade import upgrade_legacy
+                    identity = upgrade_legacy(self, cfg, files, identity, transport_factory)
+                elif saved_contract != self.contract:
+                    raise InfrastructureError(
+                        "Evaluator source changed since this execution-only run started; "
+                        "restore its source revision before resuming")
             publish(path, {"run_id": identity["run_id"], "contract": self.contract,
                            "endpoint": [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]}, immutable=True)
-            self.transport = transport_factory(cfg, identity["run_id"], files)
-            if self.contract["deployment"] != digest(files):
-                self.transport.pin_deployment(self.contract["deployment"])
-                print(f"[{self.label}] retaining original evaluator deployment "
-                      f"{self.contract['deployment'][:12]} for this run", flush=True)
+            if not hasattr(self, "transport"):
+                self.transport = transport_factory(cfg, identity["run_id"], files)
             has_spool = False
             for path in (self.directory / "requests").glob("*.json"):
                 has_spool = True
-                if (self.directory / "results" / path.name).exists():
+                if ((self.directory / "results" / path.name).exists()
+                        or (self.directory / "executions" / path.name).exists()):
                     self.accepted.add(path.stem)
                 else:
                     request = read(path)
@@ -315,19 +324,34 @@ class NibiEvaluator:
             self._startup_retry(self.transport.bootstrap)
             self.remote_started = True
             self._startup_retry(lambda: self._release_abandoned_startups(Path(run_dir), cfg))
+            upgrade_start = ((self.directory / "execution_upgrade.json").exists()
+                             and not (self.directory / "upgrade_started.json").exists())
             for _ in range(60):
                 reply = self._startup_retry(lambda: self.transport.rpc({
-                    "action": "start", "contract": self.contract, "recover": has_spool}))
+                    "action": "start", "contract": self.contract, "recover": has_spool and not upgrade_start}))
                 self.allocations = reply["allocations"]
                 if reply["states"] and all(state in {"ready", "retained"} for state in reply["states"]):
                     break
                 time.sleep(2)
             else:
                 raise InfrastructureError("Nibi workers did not become ready after 60 startup checks; inspect the remote srun logs")
+            if upgrade_start:
+                publish(self.directory / "upgrade_started.json", {}, immutable=True)
+            from problems.registry import get_problem
+            local_config = dict(vars(cfg))
+            local_config.pop("verification_timeout_s", None)
+            local_config.pop("eval_memory_mb", None)
+            self.local_problem = get_problem(cfg.problem, local_config)
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+            self.verification_pool = ThreadPoolExecutor(
+                max_workers=max(1, cpus // max(1, cfg.eval_cpus)),
+                thread_name_prefix=f"{self.label}-local-verification")
             self.capacity = sum(row["slots"] for row in self.allocations)
             label = "resuming retained pools" if "retained" in reply["states"] else "ready"
             print(f"[{self.label}] {label}: " + ", ".join(f"{row['job']}={row['slots']} slots" for row in self.allocations)
                   + f"; {self.capacity} total", flush=True)
+            print(f"[{self.label}] sandbox execution remote; verification/scoring local, "
+                  "without a separate verification timeout", flush=True)
             self.thread = threading.Thread(target=self._run, name="nibi-transfer", daemon=True)
             self.thread.start()
         except BaseException:
@@ -339,6 +363,8 @@ class NibiEvaluator:
                     if close is not None:
                         close()
                 finally:
+                    if self.verification_pool is not None:
+                        self.verification_pool.shutdown(wait=True, cancel_futures=True)
                     self.lock_file.close()
             raise
 
@@ -429,7 +455,7 @@ class NibiEvaluator:
                 slots = next(row["slots"] for row in self.allocations if row["job"] == allocation)
                 ahead = sum(row["allocation"] == allocation and key not in self.accepted
                             for key, row in self.requests.items())
-                max_duration = self.config["sandbox_timeout_s"] + self.config["verification_timeout_s"] + 60
+                max_duration = self.config["sandbox_timeout_s"] + 60
                 request = {"id": identity, "digest": digest(payload), "payload": payload,
                            "allocation": allocation, "created": time.time(),
                            "queue_timeout_s": (math.ceil((ahead + 1) / slots) + 1) * max_duration + 300}
@@ -444,19 +470,27 @@ class NibiEvaluator:
             path = self.directory / "results" / f"{identity}.json"
             if path.exists():
                 future.set_result(self._reward(request, read(path)))
+            else:
+                execution_path = self.directory / "executions" / f"{identity}.json"
+                if execution_path.exists():
+                    self._queue_verification(request, read(execution_path))
             if sum(key not in self.acknowledged and not value.done()
                    for key, value in self.pending.items()) >= BATCH_COUNT:
                 self.wake.set()
             return future
 
     @staticmethod
-    def _reward(request, result):
-        from problems.base import RewardResult
-
+    def _check_identity(request, result):
         if result.get("id") != request["id"] or result.get("digest") != request["digest"]:
             raise InfrastructureError(f"Nibi result identity mismatch: {request['id']}")
         if result.get("error"):
             raise InfrastructureError(f"Nibi task {request['id']}: {result['error']}; task was not requeued")
+
+    @staticmethod
+    def _reward(request, result):
+        from problems.base import RewardResult
+
+        NibiEvaluator._check_identity(request, result)
         value = RewardResult(**result["reward"])
         if (not math.isfinite(value.reward) or value.failure_kind == "infrastructure"
                 or (value.valid and (not value.parsed or not value.ran
@@ -465,9 +499,60 @@ class NibiEvaluator:
             raise InfrastructureError(f"Invalid Nibi result: {request['id']}")
         return value
 
+    def _queue_verification(self, request, result):
+        self._check_identity(request, result)
+        identity = request["id"]
+        if "execution" not in result:
+            raise InfrastructureError(f"Worker returned a reward instead of sandbox output: {identity}")
+        publish(self.directory / "executions" / f"{identity}.json", result, immutable=True)
+        with self.condition:
+            self.accepted.add(identity)
+            if identity in self.verifying or identity not in self.pending:
+                return
+            self.verifying.add(identity)
+
+        def verify():
+            from evaluation.execution import decode_output, score_remote_execution
+            from problems.base import RewardResult
+
+            saved = read(self.directory / "executions" / f"{identity}.json")
+            self._check_identity(request, saved)
+            execution = saved["execution"]
+            reward = score_remote_execution(
+                self.local_problem,
+                RewardResult(**execution["result"]), decode_output(execution["output"]))
+            if reward.raw_score is not None:
+                reward.raw_score = float(reward.raw_score)
+            if reward.construction is not None:
+                reward.construction = [float(value) for value in reward.construction]
+            scored = {"id": identity, "digest": request["digest"],
+                      "worker": saved.get("worker"), "reward": asdict(reward)}
+            self._reward(request, scored)
+            publish(self.directory / "results" / f"{identity}.json", scored, immutable=True)
+            return reward
+
+        def completed(scoring):
+            try:
+                reward = scoring.result()
+            except Exception as error:
+                if not self.stop.is_set():
+                    self._fail(InfrastructureError(f"Local verification failed for {identity}: {error}"))
+            else:
+                with self.condition:
+                    future = self.pending.get(identity)
+                    if future is not None and not future.done():
+                        future.set_result(reward)
+            finally:
+                with self.condition:
+                    self.verifying.discard(identity)
+                self.wake.set()
+
+        self.verification_pool.submit(verify).add_done_callback(completed)
+
     def _synchronize(self):
         with self.condition:
-            outstanding = [identity for identity, future in self.pending.items() if not future.done()]
+            outstanding = [identity for identity, future in self.pending.items()
+                           if not future.done() and identity not in self.accepted]
             uploads, upload_bytes = [], 0
             for identity in outstanding:
                 if identity in self.acknowledged or identity in self.inspect_before_upload:
@@ -481,6 +566,7 @@ class NibiEvaluator:
             requests = [self.requests[identity] for identity in uploads]
             snapshot = {identity: self.requests[identity] for identity in wanted}
         if not wanted:
+            self._report_progress()
             return None
         try:
             reply = self.transport.rpc({"action": "sync", "requests": requests, "wanted": wanted})
@@ -497,16 +583,10 @@ class NibiEvaluator:
             if identity not in wanted:
                 raise InfrastructureError("Nibi returned an unrequested result")
             try:
-                reward = self._reward(snapshot[identity], result)
+                self._queue_verification(snapshot[identity], result)
             except InfrastructureError as error:
                 result_error = error
                 continue
-            publish(self.directory / "results" / f"{identity}.json", result, immutable=True)
-            with self.condition:
-                self.accepted.add(identity)
-                future = self.pending.get(identity)
-                if future is not None and not future.done():
-                    future.set_result(reward)
         if result_error is not None:
             raise result_error
         for identity, state in reply["states"].items():
@@ -531,16 +611,25 @@ class NibiEvaluator:
         with self.condition:
             self.remote_states.update({key: "upload" if state == "missing" else state
                                        for key, state in reply["states"].items()})
-            active = [self.remote_states.get(identity, "upload")
-                      for identity, future in self.pending.items() if not future.done()]
-            more_uploads = any(identity not in self.acknowledged and not future.done()
+            more_uploads = any(identity not in self.accepted and identity not in self.acknowledged and not future.done()
                                for identity, future in self.pending.items())
+        self._report_progress()
+        return more_uploads or reply.get("more_results", False)
+
+    def _report_progress(self):
+        with self.condition:
+            active = [self.remote_states.get(identity, "upload")
+                      for identity, future in self.pending.items()
+                      if not future.done() and identity not in self.accepted]
+            verifying = len(self.verifying)
+        if not active and not verifying:
+            return
         if time.monotonic() - getattr(self, "last_progress", 0) >= 30:
             print(f"[{self.label}] last observed: {active.count('upload')} awaiting transfer, "
                   f"{active.count('queued')} queued, {active.count('running')} running; "
+                  f"{verifying} awaiting/completing local verification; "
                   f"{len(self.accepted)} results received in this run", flush=True)
             self.last_progress = time.monotonic()
-        return more_uploads or reply.get("more_results", False)
 
     def _run(self):
         disconnected = None
@@ -595,6 +684,8 @@ class NibiEvaluator:
                     close()
                 if self.thread is not None:
                     self.thread.join(timeout=3)
+                if self.verification_pool is not None:
+                    self.verification_pool.shutdown(wait=True, cancel_futures=True)
             finally:
                 self.lock_file.close()
 
