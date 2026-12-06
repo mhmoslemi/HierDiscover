@@ -82,7 +82,11 @@ step 8 with newly generated rollouts, even if some of step 8 was already evaluat
 or trained. The checkpoint's adapter, optimizer, archive, and hinge frontier are
 restored together. Partial rollouts, evaluations, and gradients are not reused.
 
-You can add, remove, or replace job IDs in YAML before resuming. Resume releases
+Local-only resume (`--evaluation-backend local`, or empty remote lists in YAML)
+makes no SSH calls and performs no remote cleanup. Old evaluation bookkeeping is
+backed up locally; remote workers and allocations are left alone.
+
+You can add, remove, or replace job IDs in YAML before resuming. Remote resume releases
 only this run's old evaluator workers and their children, then creates fresh
 remote worker pools using the current YAML resources and evaluator code. It does
 not wait for old evaluations to finish. Slurm allocations and unrelated processes

@@ -10,10 +10,7 @@ from evaluation.nibi_worker import InfrastructureError, read
 
 
 @contextmanager
-def restart_from_checkpoint(run_dir, next_step):
-    from evaluation.force_release import force_release_workers
-    from evaluation.nibi import SSHTransport
-
+def restart_from_checkpoint(run_dir, next_step, *, local_only):
     run = Path(run_dir)
     with (run / ".resume.lock").open("a") as lock:
         try:
@@ -32,8 +29,11 @@ def restart_from_checkpoint(run_dir, next_step):
 
             for directory in directories[1:]:
                 path = directory / "identity.json"
-                if not path.is_file():
+                if local_only or not path.is_file():
                     continue
+                from evaluation.force_release import force_release_workers
+                from evaluation.nibi import SSHTransport
+
                 identity = read(path)
                 host, python, root = identity["endpoint"]
                 # Older single-Vulcan runs also used the nibi_eval directory.

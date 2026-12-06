@@ -3769,7 +3769,8 @@ def _main(trainer_startup, run_resources):
             del checkpoint
             if os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") != "1":
                 from evaluation.resume import restart_from_checkpoint
-                run_resources.enter_context(restart_from_checkpoint(resume_dir, restart_step))
+                run_resources.enter_context(restart_from_checkpoint(
+                    resume_dir, restart_step, local_only=cfg.evaluation_backend == "local"))
         exp_dir = make_experiment_dir(cfg, resume_dir=resume_dir, config_dict=merged)
         nibi_evaluator = None
         if cfg.evaluation_backend in ("nibi", "vulcan", "mixed") and restart_step < cfg.num_steps:
