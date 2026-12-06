@@ -6,14 +6,13 @@ from contextlib import ExitStack
 import fcntl
 from pathlib import Path
 import sys
-import threading
-import time
 from types import SimpleNamespace
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evaluation.nibi import NibiEvaluator, SSHTransport, source_bundle
+from evaluation.nibi import SSHTransport
+from evaluation.force_release import force_release_workers
 from evaluation.nibi_worker import InfrastructureError, publish, read
 
 
@@ -94,23 +93,13 @@ def main():
             backend = ("vulcan" if name == "vulcan_eval" or saved_backend == "vulcan" else "nibi")
             cfg = SimpleNamespace(evaluation_backend=backend, nibi_host=host,
                                   nibi_python=python, nibi_root=root)
-            transport = SSHTransport(cfg, uuid.uuid4().hex, source_bundle(backend))
-            owner = SimpleNamespace(label=backend, stop=threading.Event())
-            retry = lambda operation: NibiEvaluator._startup_retry(owner, operation)
+            transport = SSHTransport(cfg, uuid.uuid4().hex, {})
             try:
-                retry(transport.bootstrap)
-                requests = {p.stem: read(p)["digest"] for p in (directory / "requests").glob("*.json")}
-                last_notice = 0
-                while True:
-                    reply = retry(lambda: transport.rpc({"action": "retire_legacy",
-                                  "identity": identity, "requests": requests}))
-                    if not reply["waiting"]:
-                        break
-                    if time.monotonic() - last_notice >= 30:
-                        print(f"[{backend}] waiting for this run's remaining sandboxes/workers to exit; "
-                              "allocations are kept", flush=True)
-                        last_notice = time.monotonic()
-                    time.sleep(2)
+                print(f"[{backend}] force-stopping this run's workers and descendants; "
+                      "allocations are kept", flush=True)
+                reply = force_release_workers(transport, identity, backend)
+                for detail in reply["details"]:
+                    print(detail, flush=True)
                 publish(retired, {}, immutable=True)
             finally:
                 transport.close()
