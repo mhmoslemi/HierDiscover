@@ -33,7 +33,10 @@ and task spool; evaluator source changes require a fresh run or resuming with
 the original source revision.
 
 Each run prints its output directory under `runs/`. The directory label is
-`triout26` or `triout32`. Completed runs save:
+`triout26` or `triout32`. At the end of every completed step, the run directory
+is updated with the best solution found so far. The same files are also saved
+inside that step's directory, for example `step00/`, preserving a copy from
+each step:
 
 - `best_code.py`: the winning program.
 - `best_score.txt`: sum of radii, to 15 decimal places.

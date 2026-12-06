@@ -4741,6 +4741,17 @@ def _main(trainer_startup, run_resources):
                 "group_size": int(cfg.group_size),
                 **(stats or {}),
             }
+            if cfg.problem == "circle_packing":
+                best = (sampler.best_raw_state(maximize=bool(problem.maximize)) or sampler.best_state())
+                if best is not None and best.construction:
+                    from experiment_io import _atomic_write_bytes, _atomic_write_text
+
+                    step_dir = Path(exp_dir) / f"step{step:02d}"
+                    step_dir.mkdir(exist_ok=True)
+                    problem.export_solution(step_dir, best)
+                    _atomic_write_text(step_dir / "best_code.py", best.code or "")
+                    for name in ("best_code.py", "best_score.txt", "best_packing.json", "best_packing.csv"):
+                        _atomic_write_bytes(Path(exp_dir) / name, (step_dir / name).read_bytes())
             save_step_summary(exp_dir, step, step_summary)
             step_plotter.submit_advantages(step)
             if is_trimul:
