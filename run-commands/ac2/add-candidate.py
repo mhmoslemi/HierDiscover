@@ -80,13 +80,14 @@ def add_candidate(run, rollout, timeout):
         raise ValueError("The rollout's original parent is absent from the saved archive; checkpoint unchanged")
 
     print(f"Running {base.name} on CPU with a {timeout:g}s sandbox limit. Keep the trainer stopped.", flush=True)
+    cfg.pop("eval_memory_mb", None)
     problem = ACInequalities(dict(cfg, eval_cpus=2, isolate_eval=True, cpu_pool_eval=False,
                                   os_scheduled_cpu_evaluation=True))
     problem.sandbox_max_cpus = 2
     result = problem.compute_reward(
         response, ParentContext(construction=construction, value=meta["parent_value"],
                                 raw_score=meta["parent_raw_score"]),
-        timeout_s=timeout, memory_limit_bytes=8 * 1024**3,
+        timeout_s=timeout, memory_limit_bytes=None,
     )
     if not result.valid or result.raw_score is None or not math.isfinite(result.raw_score):
         raise RuntimeError(f"Evaluation failed; checkpoint unchanged: {result.msg}\n{result.stdout}")

@@ -1939,7 +1939,7 @@ def _resume_spo_rs_step_from_artifacts(
 # `reward_workers` is configured in YAML (0 = auto). Auto
 # leaves ~one CPU core per GPU worker for the generation loop and divides the
 # remainder by the CPU allocation of each candidate evaluation.
-# AC1 uses one worker per CPU pair. Other isolated tasks use reward_workers
+# AC1, AC2, and Erdős use one worker per CPU pair. Other isolated tasks use reward_workers
 # as the number of processes per logical CPU.
 # ======================================================================
 
@@ -1958,25 +1958,6 @@ def _resolve_reward_workers(cfg, problem, cpu_count=None) -> int:
     return max(1, cpu_budget // per_evaluation)
 
 
-def _automatic_sandbox_memory_limit_bytes(concurrent_sandboxes: int) -> int:
-    """Return an automatic sandbox address-space cap of at most 1 GiB.
-
-    This sets a per-program ceiling, not a promise that the whole evaluator
-    pool fits beside resident models. HostMemoryAdmission separately reserves
-    live RAM at each launch and shares that budget with transfers/activations.
-    """
-    concurrent_sandboxes = max(1, int(concurrent_sandboxes))
-    try:
-        page_size = int(os.sysconf("SC_PAGE_SIZE"))
-        physical_pages = int(os.sysconf("SC_PHYS_PAGES"))
-        total_bytes = page_size * physical_pages
-    except (AttributeError, OSError, TypeError, ValueError):
-        total_bytes = 8 * 1024**3
-    shared_budget = max(1, int(total_bytes * 0.40))
-    per_process = shared_budget // concurrent_sandboxes
-    return max(512 * 1024**2, min(1024**3, per_process))
-
-
 def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                      parallel_trainer=None, *, recovering=False):
     from concurrent.futures import ThreadPoolExecutor
@@ -1987,7 +1968,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     if mixed:
         available = (len(_isolated_evaluation_cpu_ids(cfg)) if hasattr(os, "sched_getaffinity")
                      else (os.cpu_count() or 1))
-        per_evaluation = (1 if cfg.isolate_eval and cfg.problem != "ac1"
+        per_evaluation = (1 if cfg.isolate_eval and cfg.problem not in {"ac1", "ac2", "erdos"}
                           and not getattr(cfg, "os_scheduled_cpu_evaluation", False)
                           else max(1, cfg.eval_cpus))
         local_limit = available // per_evaluation
@@ -2001,17 +1982,14 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
             n_reward_workers = min(n_reward_workers, local_limit)
             # Routing reserves eval_cpus per slot, including cpu_pool_eval mode.
             problem.sandbox_max_cpus = cfg.eval_cpus
-        memory_limit_bytes = (
-            None if getattr(cfg, "cpu_pool_eval", False)
-            else _automatic_sandbox_memory_limit_bytes(n_reward_workers))
-
         def evaluate(text, parent_ctx, **answer_options):
             return problem.compute_reward(
                 text, parent_ctx, cfg.sandbox_timeout_s,
-                memory_limit_bytes=memory_limit_bytes, **answer_options)
+                memory_limit_bytes=None, **answer_options)
 
         setting_log_only(
-            f"[step {step_idx}] Linux-scheduled CPU evaluation: {n_reward_workers} local slots",
+            f"[step {step_idx}] Linux-scheduled CPU evaluation: {n_reward_workers} local slots; "
+            "no application-imposed process memory cap",
             flush=True)
         return ThreadPoolExecutor(max_workers=n_reward_workers), evaluate, {
             "evaluation_isolated": False,
@@ -2029,11 +2007,10 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         host_admission = HostMemoryAdmission(
             multiprocessing.get_context("spawn"), hardware_profile=getattr(cfg, "hardware_profile", "RTX6000"))
     isolated_eval = bool(getattr(cfg, "isolate_eval", False))
-    paired = isolated_eval and getattr(cfg, "problem", None) == "ac1"
+    paired = isolated_eval and getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos"}
     isolated_cpu_slots = None
     isolated_cpu_count = 0
     isolated_processes_per_cpu = 0
-    isolated_memory_limit_bytes = None
     if isolated_eval:
         allocations = (_isolated_ac1_cpu_pairs(cfg) if paired
                        else _isolated_evaluation_cpu_ids(cfg))
@@ -2050,14 +2027,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 isolated_cpu_slots.put(allocation)
         isolated_capacity = len(allocations) * isolated_processes_per_cpu
         n_reward_workers = max(1, min(rollout_count, isolated_capacity))
-        if (getattr(cfg, "hardware_profile", None) == "B200_full_ram"
-                and getattr(cfg, "problem", None) == "circle_packing"):
-            # Upstream TTT uses 1 GiB for task admission and leaves RLIMIT_AS inherited.
-            isolated_memory_reservation_bytes = 1024**3
-        else:
-            isolated_memory_limit_bytes = _automatic_sandbox_memory_limit_bytes(
-                n_reward_workers)
-            isolated_memory_reservation_bytes = min(1024**3, isolated_memory_limit_bytes)
+        # Upstream TTT uses 1 GiB for task admission and leaves RLIMIT_AS inherited.
+        isolated_memory_reservation_bytes = 1024**3
         if paired or not recovering:
             unit = "CPU" if cpus_per_slot == 1 else "CPU pair"
             placement = (f"one sandbox per exclusive {unit}; " if paired else
@@ -2066,11 +2037,6 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
             capture = ("stdout streamed for prompt feedback, stderr capture is bounded"
                        if paired and getattr(cfg, "ac1_ttt_rollouts", False)
                        else "stdout+stderr capture is bounded")
-            ceiling = (
-                "address-space ceiling inherited"
-                if isolated_memory_limit_bytes is None else
-                f"automatic address-space ceiling={isolated_memory_limit_bytes / 1024**3:.2f} GiB/process"
-            )
             setting_log_only(
                 f"[step {step_idx}] isolated evaluation pool: "
                 f"{n_reward_workers} sandbox process(es) across "
@@ -2078,7 +2044,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 "queued; live RAM admission is shared with model transfers and "
                 f"activation offload; RAM reservation="
                 f"{isolated_memory_reservation_bytes / 1024**3:.2f} GiB/process; "
-                f"{ceiling}, {capture}")
+                f"no application-imposed process memory cap, {capture}")
     else:
         n_reward_workers = _resolve_reward_workers(cfg, problem)
         if mixed:
@@ -2094,7 +2060,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         pair = set(isolated_cpu_slots.get_nowait())
         os.sched_setaffinity(0, pair)
         if os.sched_getaffinity(0) != pair:
-            raise RuntimeError(f"AC1 could not pin the evaluation worker to CPUs {sorted(pair)}")
+            raise RuntimeError(f"{cfg.problem} could not pin the evaluation worker to CPUs {sorted(pair)}")
 
     reward_pool = ThreadPoolExecutor(
         max_workers=n_reward_workers, initializer=pin_worker_to_pair if paired else None)
@@ -2107,7 +2073,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
             try:
                 return problem.compute_reward(
                     text, parent_ctx, cfg.sandbox_timeout_s, cpu_id=cpu_id,
-                    memory_limit_bytes=isolated_memory_limit_bytes, **answer_options)
+                    memory_limit_bytes=None, **answer_options)
             finally:
                 if cpu_id is not None:
                     isolated_cpu_slots.put(cpu_id)
@@ -3852,10 +3818,11 @@ def _main(trainer_startup, run_resources):
     # Build the problem from the merged config (the registry reads problem-only
     # knobs like num_circles / problem_type / budget_s / score_scale from here).
     from problems.registry import get_problem
-    problem_config = merged
-    if cfg.isolate_eval and cfg.problem != "ac1":
+    problem_config = dict(merged)
+    problem_config.pop("eval_memory_mb", None)
+    if cfg.isolate_eval and cfg.problem not in {"ac1", "ac2", "erdos"}:
         # Keep rendering these isolated-evaluation prompts with a one-CPU budget.
-        problem_config = {**merged, "eval_cpus": 1}
+        problem_config = {**problem_config, "eval_cpus": 1}
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
