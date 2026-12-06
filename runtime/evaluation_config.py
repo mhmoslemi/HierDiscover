@@ -22,14 +22,28 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
             jobs = getattr(args, f"{backend}_jobs")
             if jobs is None and backend == "vulcan":
                 jobs = args.nibi_jobs  # Older Vulcan commands used the Nibi aliases.
+            if jobs is None and "evaluation" in yaml_config:
+                selected = normalize_evaluation(yaml_config["evaluation"])
+                other = "vulcan" if backend == "nibi" else "nibi"
+                if (args.evaluation_backend is None
+                        and (selected["local"] or selected[other] or not selected[backend])):
+                    raise ValueError(
+                        f"This saved single-cluster run uses {backend}; change its YAML job list "
+                        f"with local: false and {other}: []")
+                if selected[backend]:
+                    jobs = ",".join(selected[backend])
             if jobs is None:
                 jobs = (saved.get("nibi_jobs") if saved.get("evaluation_backend") == backend else None)
             if jobs is None:
                 jobs = DEFAULT_JOBS if backend == "nibi" else "2734895"
             resources[backend] = jobs.split(",")
     else:
-        resources = yaml_config.get("evaluation", saved.get("evaluation", {
-            "local": True, "nibi": [], "vulcan": []}))
+        resources = dict(yaml_config.get("evaluation", saved.get("evaluation", {
+            "local": True, "nibi": [], "vulcan": []})))
+        for name in ("nibi", "vulcan"):
+            jobs = getattr(args, f"{name}_jobs", None)
+            if jobs is not None:
+                resources[name] = jobs.split(",") if jobs else []
     resources = normalize_evaluation(resources)
     merged["evaluation"] = resources
     merged["evaluation_backend"] = backend or ("mixed" if resources["nibi"] or resources["vulcan"] else "local")

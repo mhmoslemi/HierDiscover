@@ -72,10 +72,36 @@ completed local results, reruns unfinished local evaluations, and reconnects to
 the original remote tasks. A disconnected or failed remote task is never
 silently resubmitted locally or to the other cluster.
 
-The resource dictionary, evaluation settings, and endpoints must still match on
-resume. New execution-only runs also pin the evaluator source revision.
+After `[checkpoint] completed step X; resume at step X+1`, stop the trainer
+before the next step has saved rollouts or submitted evaluations. You can then
+add, remove, or replace IDs in the YAML `evaluation.nibi` / `evaluation.vulcan`
+lists and use the usual `--resume` command. No worker cleanup command is needed.
+`--nibi-jobs` / `--vulcan-jobs` can also override the selected lists.
 
-An older remote-scoring run is upgraded once on resume. The controller backs up
+At this boundary, resume asks this run's old idle worker steps to exit and
+creates a fresh remote spool and worker pool on the selected allocations. This
+also recreates workers removed by cleanup, even when the IDs are unchanged.
+Removed allocations can have expired; they do not need to become available
+again. Slurm allocations and unrelated processes are never cancelled. A retained
+allocation with an ambiguous stale worker heartbeat still requires inspection;
+the controller will not launch overlapping workers blindly.
+
+Training checkpoints, adapters, archives, and past evaluation requests/results
+are untouched. `pool_history/` records worker-pool changes. The new pool accepts
+only tasks from the checkpoint's next step onward. If startup is interrupted,
+resume again with the same requested settings.
+
+An unfinished step still requires its original job IDs and evaluator source.
+Changing IDs is rejected if the next step has any saved rollouts, routing
+assignments, or evaluation requests; it does not discard or repeat them. Other
+evaluation settings and cluster endpoints remain pinned. Older single-cluster
+runs keep their original cluster: set `local: false`, populate that cluster's
+YAML job list, and leave the other list empty. Routed runs may add/remove
+clusters at the boundary, with at least one remote cluster remaining.
+
+At a clean checkpoint boundary, an older remote-scoring run can use the same
+pool replacement described above. For an unfinished legacy run, the controller
+instead uses the one-time execution-only upgrade. The controller backs up
 its evaluation metadata in `before_execution_upgrade/`, asks only that run's old
 worker steps to exit cooperatively, and waits for already claimed tasks to finish
 under their original code. It then collects completed rewards and starts execution-only

@@ -37,6 +37,8 @@ class Exchange:
             return self.sync(payload["requests"], payload["wanted"])
         if action == "retire_legacy":
             return self.retire_legacy(payload["identity"], payload["requests"])
+        if action == "retire_checkpoint":
+            return self.retire_checkpoint(payload["identity"], payload["next_step"], payload["jobs"])
         if action == "collect_legacy":
             return self.collect_legacy(payload["identity"], payload["wanted"])
         if action == "stop_idle":
@@ -86,6 +88,35 @@ class Exchange:
                 if time.time() - state.get("time", (pool / "launch").stat().st_mtime) > 90:
                     raise worker.InfrastructureError(f"Cannot confirm legacy worker exit: {pool}")
                 waiting.append(allocation["job"])
+        return {"waiting": waiting}
+
+    def retire_checkpoint(self, identity, next_step, jobs):
+        if not isinstance(next_step, int) or next_step < 1:
+            raise ValueError("Invalid checkpoint cursor")
+        root = self.legacy_root(identity, allow_unstarted=True)
+        for index, path in enumerate((root / "tasks").glob("*/request.json")):
+            task = worker.task_id(path.parent.name)
+            if int(task.split("-", 1)[0][4:]) >= next_step or not path.with_name("result.json").exists():
+                raise worker.InfrastructureError(
+                    f"Cannot replace worker pools with unfinished remote work: {task}")
+            if index % BATCH_COUNT == 0:
+                self.progress("checking completed tasks before pool restart")
+        worker.publish(root / "stop.json", {})
+        allocations = root / "allocations.json"
+        waiting = []
+        for row in worker.read(allocations) if allocations.exists() else []:
+            # Removed/expired allocations need not be reachable to use new ones.
+            if row["job"] not in jobs:
+                continue
+            pool = root / "pools" / row["job"]
+            if not (pool / "launch").exists():
+                continue
+            path = pool / "supervisor.json"
+            state = worker.read(path) if path.exists() else {}
+            if not state.get("error"):
+                if time.time() - state.get("time", (pool / "launch").stat().st_mtime) > 90:
+                    raise worker.InfrastructureError(f"Cannot confirm previous worker exit: {pool}")
+                waiting.append(row["job"])
         return {"waiting": waiting}
 
     def collect_legacy(self, identity, wanted):

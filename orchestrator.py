@@ -3757,6 +3757,7 @@ def _main(trainer_startup, run_resources):
                                    save_final_summary, save_step_summary)
         resume_dir = merged.pop("_resume_dir", None)
         restart_step = 0
+        remote_resume_step = None
         if resume_dir:
             bind_setting_log(Path(resume_dir) / "setting.log")
             # Read only the cursor via memory-mapped CPU storage before model
@@ -3764,6 +3765,7 @@ def _main(trainer_startup, run_resources):
             checkpoint = _load_training_checkpoint(resume_dir, mmap=True)
             if checkpoint is not None:
                 restart_step = int(checkpoint["next_step"])
+                remote_resume_step = restart_step
             else:
                 try:
                     restart_step, _ = _legacy_resume_info(resume_dir)
@@ -3779,10 +3781,10 @@ def _main(trainer_startup, run_resources):
         if cfg.evaluation_backend in ("nibi", "vulcan", "mixed") and restart_step < cfg.num_steps:
             if cfg.evaluation_backend == "mixed":
                 from evaluation.routing import EvaluationRouter
-                nibi_evaluator = EvaluationRouter(cfg, exp_dir)
+                nibi_evaluator = EvaluationRouter(cfg, exp_dir, resume_step=remote_resume_step)
             else:
                 from evaluation.nibi import NibiEvaluator
-                nibi_evaluator = NibiEvaluator(cfg, exp_dir)
+                nibi_evaluator = NibiEvaluator(cfg, exp_dir, resume_step=remote_resume_step)
             run_resources.callback(nibi_evaluator.close)
         supervisor_run_file = os.environ.get("TTT_SUPERVISOR_RUN_FILE")
         if supervisor_run_file:

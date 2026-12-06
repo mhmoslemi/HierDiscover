@@ -35,7 +35,11 @@ execution. Circle geometry exports still use the verified construction.
 Older runs receive the one-time [resume upgrade](README.md#resume), preserving
 completed results and allocations. Already claimed legacy tasks finish under
 their original code before those worker steps are replaced. Subsequent resumes
-require matching evaluation source/settings, endpoints, and allocation IDs.
+require matching evaluation settings and endpoints. At a completed checkpoint
+boundary, change `evaluation.vulcan` in YAML and resume: old worker steps are
+released and a fresh pool starts on the requested allocations, keeping training
+state and past results. Unfinished steps retain their original allocation IDs
+and source. See the [resume rules](README.md#resume).
 
 Each run prints its output directory under `runs/`. The directory label is
 `triout26` or `triout32`. At the end of every completed step, the run directory

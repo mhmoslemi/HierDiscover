@@ -76,13 +76,17 @@ Keep the run directory, its `nibi_eval` directory, and the remote scratch spool.
 Saved candidates and results are reused. Partial batches generate only their
 missing rollouts, with a fresh sampling seed namespace. Hinge training restores
 the previous checkpoint and frontier before applying the unfinished update.
-Changing the endpoint, allocation list, evaluation settings, or an unfinished
-batch's counts/prompts is rejected; use a new run for those changes.
+At a completed checkpoint boundary, edit `evaluation.nibi` in YAML and resume
+to replace the job list and recreate worker pools. No manual cleanup is needed.
+An unfinished step must keep its original jobs. Endpoints, evaluation settings,
+and an unfinished batch's counts/prompts remain pinned. See the
+[checkpoint-boundary rules](README.md#resume).
 
 The transfer handler is separate from the immutable execution bundle. Transport-only
 updates can work with existing runs. Older runs receive the one-time
-[resume upgrade](README.md#resume) to local verification; subsequent resumes
-require the same evaluator source revision. Raw outputs and scored results are
+[resume upgrade](README.md#resume) to local verification. Mid-step resumes
+require the same evaluator source revision; a clean checkpoint-boundary restart
+starts a new pool with the current execution bundle. Raw outputs and scored results are
 saved separately, so an interrupted local check can resume without rerunning
 the remote program.
 On resume or after a lost upload reply, the controller first checks task IDs
@@ -96,8 +100,9 @@ validity/failure classification as local evaluation and has no separate timeout.
 claim is retained and **not automatically retried**. Inspect the task's
 `started.json`, `worker.log`, and `result.json` under the remote run's `tasks/`,
 and the allocation's `pools/<job>/srun.log`. Successful completion asks the worker
-steps to exit; interruption keeps them available for resume. Extending a run after
-its worker steps were released requires a new run.
+steps to exit; interruption keeps them available for resume. A clean checkpoint
+resume recreates released workers. To extend a finished run, also increase
+`--num-steps` explicitly.
 
 If you stop during initial model loading, before a checkpoint or rollout exists,
 the controller asks its unused worker steps to exit. A fresh launch also finds

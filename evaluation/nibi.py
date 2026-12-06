@@ -233,7 +233,8 @@ class SSHTransport:
 
 
 class NibiEvaluator:
-    def __init__(self, cfg, run_dir, *, transport_factory=SSHTransport, directory_name="nibi_eval"):
+    def __init__(self, cfg, run_dir, *, transport_factory=SSHTransport, directory_name="nibi_eval",
+                 resume_step=None):
         self.label = getattr(cfg, "evaluation_backend", "nibi")
         if cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
             raise ValueError("Remote evaluation supports AC1, AC2, Erdős, and circle packing")
@@ -271,6 +272,9 @@ class NibiEvaluator:
         self.contract = {"protocol": "execution-v1", "deployment": digest(files), "config": self.config,
                          "jobs": cfg.nibi_jobs.split(",")}
         try:
+            from evaluation.resume import at_checkpoint, require_checkpoint, restart_pool, task_step
+
+            boundary = at_checkpoint(run_dir, resume_step)
             path = self.directory / "identity.json"
             identity = read(path) if path.exists() else {"run_id": uuid.uuid4().hex}
             if "contract" in identity:
@@ -292,7 +296,7 @@ class NibiEvaluator:
                     or (key in saved_config) != (key in requested_config)
                 ]
                 if saved_contract["jobs"] != self.contract["jobs"]:
-                    differences.append(f"jobs: saved={saved_contract['jobs']!r}, requested={self.contract['jobs']!r}")
+                    require_checkpoint(run_dir, resume_step)
                 endpoint = [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]
                 if identity["endpoint"] != endpoint:
                     differences.append(f"endpoint: saved={identity['endpoint']!r}, requested={endpoint!r}")
@@ -300,19 +304,24 @@ class NibiEvaluator:
                     raise InfrastructureError(
                         "Cannot change pinned evaluation settings on resume; restore the saved values: "
                         + "; ".join(differences))
-                if legacy:
+                if boundary:
+                    identity = restart_pool(self, cfg, files, identity, transport_factory, resume_step)
+                elif legacy:
                     from evaluation.upgrade import upgrade_legacy
                     identity = upgrade_legacy(self, cfg, files, identity, transport_factory)
                 elif saved_contract != self.contract:
                     raise InfrastructureError(
                         "Evaluator source changed since this execution-only run started; "
                         "restore its source revision before resuming")
-            publish(path, {"run_id": identity["run_id"], "contract": self.contract,
-                           "endpoint": [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]}, immutable=True)
+            identity.update(contract=self.contract, endpoint=[cfg.nibi_host, cfg.nibi_python, cfg.nibi_root])
+            publish(path, identity, immutable=True)
+            self.first_step = int(identity.get("first_step", 0))
             if not hasattr(self, "transport"):
                 self.transport = transport_factory(cfg, identity["run_id"], files)
             has_spool = False
             for path in (self.directory / "requests").glob("*.json"):
+                if task_step(path.stem) < self.first_step:
+                    continue
                 has_spool = True
                 if ((self.directory / "results" / path.name).exists()
                         or (self.directory / "executions" / path.name).exists()):
@@ -438,7 +447,10 @@ class NibiEvaluator:
             outstanding[row["job"]] / row["slots"], totals[row["job"]] / row["slots"], row["job"]))["job"]
 
     def submit(self, identity, text, parent, final_answer_text=None):
-        task_id(identity)
+        from evaluation.resume import task_step
+
+        if task_step(identity) < self.first_step:
+            raise InfrastructureError(f"Task {identity} predates this pool's checkpoint; refusing re-execution")
         payload = {"response": text, "parent": asdict(parent), "final_answer": final_answer_text,
                    "config": self.config, "deployment": self.contract["deployment"]}
         payload = json.loads(canonical(payload))
