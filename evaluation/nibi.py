@@ -53,7 +53,6 @@ class SSHTransport:
         self.bundle = f"{root}/code/{digest(files)}"
         self.root = f"{root}/runs/{run_id}"
         self.files = files
-        self.pinned_deployment = None
         self.process = None
         self.lock = threading.Lock()
         self.closed = threading.Event()
@@ -79,26 +78,7 @@ class SSHTransport:
             raise InfrastructureError(value["error"])
         return value
 
-    def pin_deployment(self, deployment):
-        if not re.fullmatch(r"[0-9a-f]{64}", deployment):
-            raise InfrastructureError("Invalid saved evaluation deployment hash")
-        self.bundle = str(Path(self.bundle).with_name(deployment))
-        self.pinned_deployment = deployment
-
     def bootstrap(self):
-        if self.pinned_deployment is not None:
-            script = (
-                "import json,sys,pathlib,hashlib; p=json.load(sys.stdin); "
-                "target=pathlib.Path(p['target']); "
-                "files={str(f.relative_to(target)):f.read_text() for f in target.rglob('*.py')}; "
-                "actual=hashlib.sha256(json.dumps(files,sort_keys=True,separators=(',',':')).encode()).hexdigest(); "
-                "print(json.dumps({} if actual==p['deployment'] else "
-                "{'error':'Saved evaluator bundle is missing or changed: '+str(target)"
-                "+'; restore the original bundle before resuming'}))"
-            )
-            self._call(shlex.join([self.python, "-c", script]), {
-                "target": self.bundle, "deployment": self.pinned_deployment})
-            return
         script = (
             "import json,sys,pathlib,os,tempfile,shutil; "
             "p=json.load(sys.stdin); target=pathlib.Path(p['target']); "
@@ -233,8 +213,7 @@ class SSHTransport:
 
 
 class NibiEvaluator:
-    def __init__(self, cfg, run_dir, *, transport_factory=SSHTransport, directory_name="nibi_eval",
-                 resume_step=None):
+    def __init__(self, cfg, run_dir, *, transport_factory=SSHTransport, directory_name="nibi_eval"):
         self.label = getattr(cfg, "evaluation_backend", "nibi")
         if cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
             raise ValueError("Remote evaluation supports AC1, AC2, Erdős, and circle packing")
@@ -272,56 +251,17 @@ class NibiEvaluator:
         self.contract = {"protocol": "execution-v1", "deployment": digest(files), "config": self.config,
                          "jobs": cfg.nibi_jobs.split(",")}
         try:
-            from evaluation.resume import at_checkpoint, require_checkpoint, restart_pool, task_step
-
-            boundary = at_checkpoint(run_dir, resume_step)
             path = self.directory / "identity.json"
-            identity = read(path) if path.exists() else {"run_id": uuid.uuid4().hex}
-            if "contract" in identity:
-                saved_contract = identity["contract"]
-                legacy = "protocol" not in saved_contract
-                saved_config = dict(saved_contract["config"])
-                if legacy:
-                    saved_config.pop("verification_timeout_s", None)
-                requested_config = dict(self.config)
-                # Older single-cluster contracts predate the explicit problem key.
-                run_config_path = Path(run_dir) / "config.json"
-                if ("problem" not in saved_contract["config"] and run_config_path.is_file()
-                        and read(run_config_path).get("problem") == cfg.problem):
-                    requested_config.pop("problem", None)
-                differences = [
-                    f"{key}: saved={saved_config.get(key)!r}, requested={requested_config.get(key)!r}"
-                    for key in sorted(saved_config.keys() | requested_config.keys())
-                    if saved_config.get(key) != requested_config.get(key)
-                    or (key in saved_config) != (key in requested_config)
-                ]
-                if saved_contract["jobs"] != self.contract["jobs"]:
-                    require_checkpoint(run_dir, resume_step)
-                endpoint = [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]
-                if identity["endpoint"] != endpoint:
-                    differences.append(f"endpoint: saved={identity['endpoint']!r}, requested={endpoint!r}")
-                if differences:
-                    raise InfrastructureError(
-                        "Cannot change pinned evaluation settings on resume; restore the saved values: "
-                        + "; ".join(differences))
-                if boundary:
-                    identity = restart_pool(self, cfg, files, identity, transport_factory, resume_step)
-                elif legacy:
-                    from evaluation.upgrade import upgrade_legacy
-                    identity = upgrade_legacy(self, cfg, files, identity, transport_factory)
-                elif saved_contract != self.contract:
-                    raise InfrastructureError(
-                        "Evaluator source changed since this execution-only run started; "
-                        "restore its source revision before resuming")
-            identity.update(contract=self.contract, endpoint=[cfg.nibi_host, cfg.nibi_python, cfg.nibi_root])
+            identity = read(path) if path.exists() else {
+                "run_id": uuid.uuid4().hex, "contract": self.contract,
+                "endpoint": [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root], "backend": self.label}
             publish(path, identity, immutable=True)
-            self.first_step = int(identity.get("first_step", 0))
-            if not hasattr(self, "transport"):
-                self.transport = transport_factory(cfg, identity["run_id"], files)
+            if (identity["contract"] != self.contract
+                    or identity["endpoint"] != [cfg.nibi_host, cfg.nibi_python, cfg.nibi_root]):
+                raise InfrastructureError("Evaluation settings changed within an active run")
+            self.transport = transport_factory(cfg, identity["run_id"], files)
             has_spool = False
             for path in (self.directory / "requests").glob("*.json"):
-                if task_step(path.stem) < self.first_step:
-                    continue
                 has_spool = True
                 if ((self.directory / "results" / path.name).exists()
                         or (self.directory / "executions" / path.name).exists()):
@@ -333,19 +273,15 @@ class NibiEvaluator:
             self._startup_retry(self.transport.bootstrap)
             self.remote_started = True
             self._startup_retry(lambda: self._release_abandoned_startups(Path(run_dir), cfg))
-            upgrade_start = ((self.directory / "execution_upgrade.json").exists()
-                             and not (self.directory / "upgrade_started.json").exists())
             for _ in range(60):
                 reply = self._startup_retry(lambda: self.transport.rpc({
-                    "action": "start", "contract": self.contract, "recover": has_spool and not upgrade_start}))
+                    "action": "start", "contract": self.contract, "recover": has_spool}))
                 self.allocations = reply["allocations"]
                 if reply["states"] and all(state in {"ready", "retained"} for state in reply["states"]):
                     break
                 time.sleep(2)
             else:
                 raise InfrastructureError("Nibi workers did not become ready after 60 startup checks; inspect the remote srun logs")
-            if upgrade_start:
-                publish(self.directory / "upgrade_started.json", {}, immutable=True)
             from problems.registry import get_problem
             local_config = dict(vars(cfg))
             local_config.pop("verification_timeout_s", None)
@@ -358,7 +294,7 @@ class NibiEvaluator:
             self.capacity = sum(row["slots"] for row in self.allocations)
             label = "resuming retained pools" if "retained" in reply["states"] else "ready"
             print(f"[{self.label}] {label}: " + ", ".join(f"{row['job']}={row['slots']} slots" for row in self.allocations)
-                  + f"; {self.capacity} total", flush=True)
+                  + f"; {self.capacity} total; {self.config['eval_memory_mb'] / 1024:g} GiB per evaluation", flush=True)
             print(f"[{self.label}] sandbox execution remote; verification/scoring local, "
                   "without a separate verification timeout", flush=True)
             self.thread = threading.Thread(target=self._run, name="nibi-transfer", daemon=True)
@@ -447,10 +383,7 @@ class NibiEvaluator:
             outstanding[row["job"]] / row["slots"], totals[row["job"]] / row["slots"], row["job"]))["job"]
 
     def submit(self, identity, text, parent, final_answer_text=None):
-        from evaluation.resume import task_step
-
-        if task_step(identity) < self.first_step:
-            raise InfrastructureError(f"Task {identity} predates this pool's checkpoint; refusing re-execution")
+        task_id(identity)
         payload = {"response": text, "parent": asdict(parent), "final_answer": final_answer_text,
                    "config": self.config, "deployment": self.contract["deployment"]}
         payload = json.loads(canonical(payload))

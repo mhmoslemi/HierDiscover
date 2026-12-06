@@ -2352,7 +2352,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
     from search.sampler import State
-    from experiment_io import (advantage_plot_rollout, archive_unfinished_rollout_step,
+    from experiment_io import (advantage_plot_rollout,
                                load_rollout_logprobs, load_rollout_token_ids,
                                save_best_state_snapshot, save_parent_selections,
                                save_rollout, save_rollout_artifacts, save_rollout_logprobs)
@@ -2399,11 +2399,6 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     admit_on_evaluation = sampler.upstream_archive
     archive_in_evaluation_order = ac1_archive or admit_on_evaluation
     nibi_eval = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed")
-    if (sampler.ac1_ttt_rollouts or cfg.problem == "ac2") and pending_artifacts is None and not nibi_eval:
-        backup = archive_unfinished_rollout_step(exp_dir, step_idx)
-        if backup is not None:
-            setting_log_only(f"[resume] regenerating {cfg.problem.upper()} step {step_idx}; "
-                             f"previous artifacts moved to {backup}")
     parents = _sample_step_parents(sampler, cfg, exp_dir, step_idx, reuse_saved=pending_artifacts is not None)
     if step_idx == 0 and (not sampler.ac1_ttt_rollouts or pending_artifacts is not None):
         _rebind_interrupted_step_zero_selection(sampler, exp_dir, parents)
@@ -3753,11 +3748,9 @@ def _main(trainer_startup, run_resources):
 
         # Save the reusable base configuration before runtime-only adjustments.
         from experiment_io import (append_step_result, make_experiment_dir,
-                                   restart_changed_rollout_step,
                                    save_final_summary, save_step_summary)
         resume_dir = merged.pop("_resume_dir", None)
         restart_step = 0
-        remote_resume_step = None
         if resume_dir:
             bind_setting_log(Path(resume_dir) / "setting.log")
             # Read only the cursor via memory-mapped CPU storage before model
@@ -3765,26 +3758,27 @@ def _main(trainer_startup, run_resources):
             checkpoint = _load_training_checkpoint(resume_dir, mmap=True)
             if checkpoint is not None:
                 restart_step = int(checkpoint["next_step"])
-                remote_resume_step = restart_step
+                adapter = Path(resume_dir) / checkpoint["adapter_dir"]
+                if not adapter.is_dir():
+                    raise FileNotFoundError(f"checkpoint adapter not found: {adapter}")
             else:
                 try:
                     restart_step, _ = _legacy_resume_info(resume_dir)
                 except FileNotFoundError:
                     restart_step = 0
             del checkpoint
-            if restart_changed_rollout_step(cfg, resume_dir, restart_step):
-                # Re-resolve layout without the old step's overflow marker.
-                cfg, merged = load_config()
-                merged.pop("_resume_dir", None)
+            if os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") != "1":
+                from evaluation.resume import restart_from_checkpoint
+                run_resources.enter_context(restart_from_checkpoint(resume_dir, restart_step))
         exp_dir = make_experiment_dir(cfg, resume_dir=resume_dir, config_dict=merged)
         nibi_evaluator = None
         if cfg.evaluation_backend in ("nibi", "vulcan", "mixed") and restart_step < cfg.num_steps:
             if cfg.evaluation_backend == "mixed":
                 from evaluation.routing import EvaluationRouter
-                nibi_evaluator = EvaluationRouter(cfg, exp_dir, resume_step=remote_resume_step)
+                nibi_evaluator = EvaluationRouter(cfg, exp_dir)
             else:
                 from evaluation.nibi import NibiEvaluator
-                nibi_evaluator = NibiEvaluator(cfg, exp_dir, resume_step=remote_resume_step)
+                nibi_evaluator = NibiEvaluator(cfg, exp_dir)
             run_resources.callback(nibi_evaluator.close)
         supervisor_run_file = os.environ.get("TTT_SUPERVISOR_RUN_FILE")
         if supervisor_run_file:

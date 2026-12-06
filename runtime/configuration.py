@@ -224,7 +224,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--vulcan-python", default=None)
     p.add_argument("--vulcan-root", default=None)
     p.add_argument("--vulcan-jobs", default=None)
-    p.add_argument("--nibi-memory-mb", "--vulcan-memory-mb", type=int, default=None, help="Memory budget per evaluation (default 2048 MiB)")
+    p.add_argument("--nibi-memory-mb", "--vulcan-memory-mb", type=int, default=None, help="Memory per evaluation in MiB (default 10240 for Nibi AC1/Erdos; 2048 otherwise)")
     p.add_argument("--nibi-outage-s", "--vulcan-outage-s", type=float, default=None, help="Repeat outage warnings at this interval while reconnecting (default 300s; does not stop training)")
     p.add_argument("--num-steps", type=int, default=None, help="Number of TTT-Discover steps (paper: 50)")
     p.add_argument("--groups-per-step", type=int, default=None, help='Parent states per step.')
@@ -903,7 +903,8 @@ def load_config():
                 "Training requires vLLM generation and at least one training GPU "
                 "with an HF LoRA or packed-MXFP4 GPT-OSS Unsloth replica on each GPU.")
 
-    if (resume_dir is not None and not merged["no_train"]
+    if (resume_dir is not None and os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") == "1"
+            and not merged["no_train"]
             and _uses_replayable_policy_update(advantage_mode)):
         recovery = _read_exact_sharded_recovery(resume_dir)
         if recovery is not None:

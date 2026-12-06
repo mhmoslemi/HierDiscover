@@ -58,6 +58,7 @@ def supervise(command, *, initial_delay=2.0, maximum_delay=60.0):
             TTT_SUPERVISOR_RESTART_FILE=str(restart_file),
             TTT_SUPERVISOR_EVAL_FILE=str(eval_file),
             TTT_SUPERVISOR_CONFIG_SNAPSHOT=str(Path(temporary) / "launch.yaml"),
+            TTT_SUPERVISOR_CONTINUE_STEP="0",
         )
         child = None
         stopping = False
@@ -89,6 +90,8 @@ def supervise(command, *, initial_delay=2.0, maximum_delay=60.0):
                 returncode = child.wait()
                 restart_requested = restart_file.is_file()
                 evaluation_requested = returncode == 0 and eval_file.is_file()
+                environment["TTT_SUPERVISOR_CONTINUE_STEP"] = (
+                    "1" if evaluation_requested or restart_requested else "0")
                 killed = returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
                 if stopping or not (killed or restart_requested or evaluation_requested):
                     return returncode

@@ -1,109 +1,72 @@
-"""Restart remote worker pools only at a durable training checkpoint boundary."""
+"""Discard unfinished work before restoring a completed training checkpoint."""
 
-from contextlib import closing
+from contextlib import ExitStack, contextmanager
 import fcntl
 from pathlib import Path
-import re
-import time
+import tempfile
 from types import SimpleNamespace
-import uuid
 
-from evaluation.nibi_worker import InfrastructureError, publish, read, task_id
-
-
-def task_step(identity):
-    task_id(identity)
-    return int(identity.split("-", 1)[0][4:])
+from evaluation.nibi_worker import InfrastructureError, read
 
 
-def at_checkpoint(run_dir, next_step):
-    root = Path(run_dir)
-    if next_step is None or next_step < 1 or not (root / "training_state.pt").is_file():
-        return False
-    for name in ("nibi_eval", "vulcan_eval", "evaluation_routes"):
-        for folder in ("requests", "assignments"):
-            if any(task_step(p.stem) >= next_step for p in (root / name / folder).glob("*.json")):
-                return False
-    # Parents alone can be retained; generated rollouts belong to an unfinished step.
-    for path in root.glob("step*/step*_group*_rollout*.meta.json"):
-        match = re.match(r"step(\d+)_", path.name)
-        if match and int(match[1]) >= next_step:
-            return False
-    return True
+@contextmanager
+def restart_from_checkpoint(run_dir, next_step):
+    from evaluation.force_release import force_release_workers
+    from evaluation.nibi import SSHTransport
 
-
-def require_checkpoint(run_dir, next_step):
-    if not at_checkpoint(run_dir, next_step):
-        raise InfrastructureError(
-            "Remote job IDs can change only after a saved training checkpoint, before "
-            "the next step has rollouts or evaluation requests. Finish the unfinished "
-            "step with its original jobs first; no tasks were moved or repeated.")
-
-
-def retire_pool(evaluator, identity, next_step, jobs):
-    last_notice = 0
-    while True:
-        reply = evaluator._startup_retry(lambda: evaluator.transport.rpc({
-            "action": "retire_checkpoint", "identity": identity,
-            "next_step": next_step, "jobs": jobs}))
-        if not reply["waiting"]:
-            return
-        if time.monotonic() - last_notice >= 30:
-            print(f"[{evaluator.label}] releasing previous idle worker steps; "
-                  "CPU allocations retained", flush=True)
-            last_notice = time.monotonic()
-        if evaluator.stop.wait(2):
-            raise InfrastructureError("Remote pool restart interrupted")
-
-
-def restart_pool(evaluator, cfg, files, identity, transport_factory, next_step):
-    require_checkpoint(evaluator.directory.parent, next_step)
-    plan_path = evaluator.directory / "pool_history" / f"{identity['run_id']}.json"
-    if plan_path.exists():
-        plan = read(plan_path)
-        if (plan["old"] != identity or plan["new"]["contract"] != evaluator.contract
-                or plan["new"]["first_step"] != next_step):
-            raise InfrastructureError("Resume the interrupted pool switch with the same requested job IDs")
-    else:
-        plan = {"old": identity, "new": {"run_id": uuid.uuid4().hex,
-                "contract": evaluator.contract, "endpoint": identity["endpoint"],
-                "first_step": next_step}}
-        publish(plan_path, plan, immutable=True)
-    evaluator.transport = transport_factory(cfg, plan["new"]["run_id"], files)
-    evaluator._startup_retry(evaluator.transport.bootstrap)
-    retire_pool(evaluator, identity, next_step, evaluator.contract["jobs"])
-    # Historical requests/results stay untouched. The new pool accepts only future steps.
-    publish(evaluator.directory / "identity.json", plan["new"])
-    (evaluator.directory / "workers_stop_requested.json").unlink(missing_ok=True)
-    print(f"[{evaluator.label}] checkpoint {next_step}: starting fresh worker pool on jobs "
-          + ",".join(evaluator.contract["jobs"]), flush=True)
-    return plan["new"]
-
-
-def retire_removed_backend(run_dir, name, next_step):
-    from evaluation.nibi import NibiEvaluator, SSHTransport, source_bundle
-    import threading
-
-    require_checkpoint(run_dir, next_step)
-    directory = Path(run_dir) / f"{name}_eval"
-    if not (directory / "identity.json").exists():
-        return
-    with (directory / "controller.lock").open("a") as handle:
+    run = Path(run_dir)
+    with (run / ".resume.lock").open("a") as lock:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise InfrastructureError(f"Another controller owns {directory}") from error
-        identity = read(directory / "identity.json")
-        marker = directory / "retired_at_checkpoint.json"
-        if marker.exists() and read(marker).get("run_id") == identity["run_id"]:
-            return
-        host, python, root = identity["endpoint"]
-        cfg = SimpleNamespace(evaluation_backend=name, nibi_host=host,
-                              nibi_python=python, nibi_root=root)
-        transport = SSHTransport(cfg, uuid.uuid4().hex, source_bundle(name))
-        owner = SimpleNamespace(label=name, transport=transport, stop=threading.Event())
-        owner._startup_retry = lambda operation: NibiEvaluator._startup_retry(owner, operation)
-        with closing(transport):
-            owner._startup_retry(transport.bootstrap)
-            retire_pool(owner, identity, next_step, [])
-        publish(marker, {"run_id": identity["run_id"], "next_step": next_step})
+            raise InfrastructureError("Another trainer is already resuming this run") from error
+        with ExitStack() as controllers:
+            directories = [run / name for name in ("evaluation_routes", "nibi_eval", "vulcan_eval")]
+            for directory in directories:
+                if directory.exists():
+                    handle = controllers.enter_context((directory / "controller.lock").open("a"))
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as error:
+                        raise InfrastructureError("Stop the running trainer before resuming") from error
+
+            for directory in directories[1:]:
+                path = directory / "identity.json"
+                if not path.is_file():
+                    continue
+                identity = read(path)
+                host, python, root = identity["endpoint"]
+                # Older single-Vulcan runs also used the nibi_eval directory.
+                backend = identity.get("backend") or (
+                    "vulcan" if directory.name == "vulcan_eval"
+                    or (directory.name == "nibi_eval" and not directories[0].exists()
+                        and read(run / "config.json").get("evaluation_backend") == "vulcan")
+                    else "nibi")
+                cfg = SimpleNamespace(evaluation_backend=backend, nibi_host=host,
+                                      nibi_python=python, nibi_root=root)
+                transport = SSHTransport(cfg, identity["run_id"], {})
+                try:
+                    print(f"[{backend}] releasing this run's old evaluator workers; allocations kept", flush=True)
+                    force_release_workers(transport, identity, backend)
+                finally:
+                    transport.close()
+
+            paths = [*directories, run / ".remote_step_restart.json",
+                     run / ".exact_sharded_recovery.json"]
+            paths.extend(run.glob(".exact_spo_rs_overflow_step*.pt*"))
+            for parent in (run, run / "critic"):
+                paths.extend(path for path in parent.glob("step[0-9]*")
+                             if path.name[4:].isdigit() and int(path.name[4:]) >= next_step)
+            paths = [path for path in paths if path.exists()]
+            if paths:
+                backup_root = run / "_restarted_steps"
+                backup_root.mkdir(exist_ok=True)
+                backup = Path(tempfile.mkdtemp(prefix=f"step{next_step:02d}_", dir=backup_root))
+                for path in paths:
+                    target = backup / path.relative_to(run)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    path.rename(target)
+                print(f"[resume] discarded unfinished work; backup: {backup}", flush=True)
+            print(f"[resume] restoring checkpoint; step {next_step} starts fresh", flush=True)
+        # Keep the run lock until this trainer exits, including model loading.
+        yield

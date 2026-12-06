@@ -930,7 +930,7 @@ def _restart_for_exact_resume(run_dir):
     argv = _resume_process_argv(run_dir)
     sys.stdout.flush()
     sys.stderr.flush()
-    os.execvpe(sys.executable, argv, dict(os.environ))
+    os.execvpe(sys.executable, argv, dict(os.environ, TTT_SUPERVISOR_CONTINUE_STEP="1"))
 
 
 def _validate_precomputed_exact_gradients(model, overflow_state, step_idx):

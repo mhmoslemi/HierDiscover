@@ -27,9 +27,6 @@ import zlib
 from dataclasses import asdict
 from pathlib import Path
 
-from config_validation import reject_retired_coder_cap
-
-
 _ROLLOUT_TOKEN_MAGIC = b"TTTtok1\0"
 _ROLLOUT_LOGPROB_MAGIC = b"TTTlp1\0\0"
 _ROLLOUT_IO_RETRY_SECONDS = 5.0
@@ -301,81 +298,6 @@ def make_experiment_dir(cfg, root: str = "runs", resume_dir=None,
                         and not callable(getattr(cfg, k))}
     (path / "config.json").write_text(json.dumps(cfg_dict, indent=2, default=str))
     return path
-
-
-def restart_changed_rollout_step(cfg, exp_dir, step):
-    """Archive an unfinished step whose prompt or rollout budget changed."""
-    run = Path(exp_dir)
-    directory = run / f"step{step:02d}"
-    parents_path = directory / f"step{step:02d}.parents.json"
-    if ((directory / f"step{step:02d}.summary.json").is_file()
-            or not parents_path.is_file()):
-        return None
-    event = json.loads(parents_path.read_text())
-    saved = event.get("rollout_config")
-    source = parents_path
-    if saved is None:
-        source = run / "config.json"
-        saved = json.loads(source.read_text())
-    reject_retired_coder_cap(saved, source=source)
-    values = {key: int(saved[key]) for key in ROLLOUT_BUDGET_KEYS if key in saved}
-    budget_changed = any(getattr(cfg, key, None) != value for key, value in values.items())
-    prompt_changed = (saved.get("rollout_prompt_revision")
-                      != getattr(cfg, "rollout_prompt_revision", None))
-    if not (budget_changed or prompt_changed):
-        return None
-
-    if any((run / name).exists() for name in ("nibi_eval", "vulcan_eval", "evaluation_routes")):
-        raise ValueError("Cannot change rollout counts or prompts for an unfinished remote evaluation step; "
-                         "restore the original configuration or start a new run")
-
-    backup = archive_unfinished_rollout_step(exp_dir, step)
-    reasons = []
-    if budget_changed:
-        reasons.append("rollout counts changed")
-    if prompt_changed:
-        reasons.append("task prompt revision changed")
-    print(f"[resume] {'; '.join(reasons)}: restarting step {step} with "
-          f"{cfg.groups_per_step} parents x {cfg.group_size} rollouts; "
-          f"previous step artifacts moved to {backup}", flush=True)
-    return backup
-
-
-def archive_unfinished_rollout_step(exp_dir, step):
-    import tempfile
-
-    run = Path(exp_dir)
-    directory = run / f"step{step:02d}"
-    if not directory.is_dir() or (directory / f"step{step:02d}.summary.json").is_file():
-        return None
-    # Partial gradients belong to the discarded trajectories.
-    sidecars = [run / f".exact_spo_rs_overflow_step{step:04d}.pt"]
-    marker = run / ".exact_sharded_recovery.json"
-    if marker.is_file():
-        recovery = json.loads(marker.read_text())
-        if int(recovery["step"]) == step:
-            sidecars.insert(0, marker)
-            filename = recovery.get("overflow_gradient_file")
-            if filename:
-                if Path(filename).name != filename:
-                    raise ValueError("invalid overflow gradient filename")
-                sidecars.append(run / filename)
-    backup_root = run / "_restarted_steps"
-    backup_root.mkdir(exist_ok=True)
-    backup = Path(tempfile.mkdtemp(prefix=f"step{step:02d}_", dir=backup_root))
-    # Move the directory last so an interruption during these moves remains
-    # recognizable on the next resume. No checkpoint/adapter is changed.
-    for path in dict.fromkeys(sidecars):
-        if path.is_file():
-            path.rename(backup / path.name)
-    critic_dir = run / "critic" / directory.name
-    if critic_dir.is_dir():
-        (backup / "critic").mkdir()
-        critic_dir.rename(backup / "critic" / directory.name)
-    if directory.is_dir():
-        directory.rename(backup / directory.name)
-
-    return backup
 
 
 def save_rollout(

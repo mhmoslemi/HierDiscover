@@ -11,14 +11,13 @@ from types import SimpleNamespace
 
 from evaluation.nibi import CONFIG_KEYS, NibiEvaluator, source_bundle
 from evaluation.nibi_worker import InfrastructureError, canonical, digest, publish, read, task_id
-from evaluation.resume import at_checkpoint, require_checkpoint, retire_removed_backend
 from problems.base import RewardResult
 
 
 class EvaluationRouter:
     """Own the run's resource contract and remote clients across training steps."""
 
-    def __init__(self, cfg, run_dir, *, evaluator_factory=NibiEvaluator, resume_step=None):
+    def __init__(self, cfg, run_dir, *, evaluator_factory=NibiEvaluator):
         self.directory = Path(run_dir) / "evaluation_routes"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.resources = ExitStack()
@@ -39,22 +38,10 @@ class EvaluationRouter:
             path = self.directory / "contract.json"
             saved = read(path) if path.exists() else None
             if saved is not None and canonical(saved) != canonical(contract):
-                boundary = at_checkpoint(run_dir, resume_step)
-                if saved["resources"] != contract["resources"]:
-                    require_checkpoint(run_dir, resume_step)
-                if (canonical(saved["config"]) != canonical(contract["config"])
-                        or ("protocol" in saved and not boundary
-                            and (saved["protocol"] != contract["protocol"]
-                                 or saved["deployment"] != contract["deployment"]))):
-                    raise InfrastructureError("Cannot change routed evaluation settings/source on resume")
-                publish(self.directory / "contract_history" / f"{digest(saved)}.json", saved, immutable=True)
-                for name in ("nibi", "vulcan"):
-                    if saved["resources"][name] and not contract["resources"][name]:
-                        retire_removed_backend(run_dir, name, resume_step)
+                raise InfrastructureError("Evaluation resources changed within an active run")
             for name, settings in cfg.evaluation_remotes.items():
                 remote_cfg = SimpleNamespace(**(vars(cfg) | settings | {"evaluation_backend": name}))
-                evaluator = evaluator_factory(remote_cfg, run_dir, directory_name=f"{name}_eval",
-                                              resume_step=resume_step)
+                evaluator = evaluator_factory(remote_cfg, run_dir, directory_name=f"{name}_eval")
                 self.resources.callback(evaluator.close)
                 self.remotes[name] = evaluator
             publish(path, contract)

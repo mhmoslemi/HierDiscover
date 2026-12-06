@@ -59,74 +59,42 @@ overrides the dictionary and selects the existing single-backend behavior.
 cluster connections. Both default to the existing cluster SSH aliases and
 `/home/mmoslem3/scratch/unsloth_env/bin/python`.
 
+Nibi evaluations for AC1 and Erdős default to **10 GiB per evaluation** (10240
+MiB), including resumes of runs saved with the old 2 GiB cap. An explicit
+`--nibi-memory-mb` overrides this default. Startup prints the effective limit;
+worker counts are bounded by both allocated CPUs and total allocated RAM.
+
 No Slurm allocation is submitted or cancelled. Each selected allocation must
 belong to you, be running, and have enough CPU, memory, and remaining time.
 See [Nibi](NIBI.md) and [Vulcan](VULCAN.md) for allocation and transport details.
 
 ## Resume
 
-Keep the run's `evaluation_routes`, `nibi_eval`, and `vulcan_eval` directories,
-as applicable, along with the remote scratch spools. Assignments are saved before
-dispatch, and local results are saved before delivery to training. Resume reuses
-completed local results, reruns unfinished local evaluations, and reconnects to
-the original remote tasks. A disconnected or failed remote task is never
-silently resubmitted locally or to the other cluster.
-
-After `[checkpoint] completed step X; resume at step X+1`, stop the trainer
-before the next step has saved rollouts or submitted evaluations. You can then
-add, remove, or replace IDs in the YAML `evaluation.nibi` / `evaluation.vulcan`
-lists and use the usual `--resume` command. No worker cleanup command is needed.
-`--nibi-jobs` / `--vulcan-jobs` can also override the selected lists.
-
-At this boundary, resume asks this run's old idle worker steps to exit and
-creates a fresh remote spool and worker pool on the selected allocations. This
-also recreates workers removed by cleanup, even when the IDs are unchanged.
-Removed allocations can have expired; they do not need to become available
-again. Slurm allocations and unrelated processes are never cancelled. A retained
-allocation with an ambiguous stale worker heartbeat still requires inspection;
-the controller will not launch overlapping workers blindly.
-
-Training checkpoints, adapters, archives, and past evaluation requests/results
-are untouched. `pool_history/` records worker-pool changes. The new pool accepts
-only tasks from the checkpoint's next step onward. If startup is interrupted,
-resume again with the same requested settings.
-
-An unfinished step still requires its original job IDs and evaluator source.
-Changing IDs is rejected if the next step has any saved rollouts, routing
-assignments, or evaluation requests; it does not discard or repeat them. Other
-evaluation settings and cluster endpoints remain pinned. Older single-cluster
-runs keep their original cluster: set `local: false`, populate that cluster's
-YAML job list, and leave the other list empty. Routed runs may add/remove
-clusters at the boundary, with at least one remote cluster remaining.
-
-If the old jobs died during an unfinished step and you choose to regenerate that
-step from the last completed checkpoint, stop the trainer and run:
+Stop the trainer and use the usual command:
 
 ```sh
-python3 run-commands/restart-unfinished-step.py runs/<your-run>
+sh run-commands/ac1/hinge-b300.sh --resume runs/<your-run>
 ```
 
-This explicitly abandons the unfinished step, force-kills only this run's remote
-workers and their descendants, and moves its step artifacts and evaluation bookkeeping
-into `_restarted_steps/`. It keeps the checkpoint, adapters, completed-step
-artifacts, and all Slurm allocations. Then use your usual `--resume` command with
-the new YAML job IDs. The unfinished step's generation/evaluation starts again;
-it is not an exact continuation of that partial step. If the recovery command is
-interrupted, rerun it before starting the trainer.
+Every normal `--resume` restores the last saved training checkpoint and starts
+its next step from scratch. For example, a checkpoint through step 7 restarts
+step 8 with newly generated rollouts, even if some of step 8 was already evaluated
+or trained. The checkpoint's adapter, optimizer, archive, and hinge frontier are
+restored together. Partial rollouts, evaluations, and gradients are not reused.
 
-At a clean checkpoint boundary, an older remote-scoring run can use the same
-pool replacement described above. For an unfinished legacy run, the controller
-instead uses the one-time execution-only upgrade. The controller backs up
-its evaluation metadata in `before_execution_upgrade/`, asks only that run's old
-worker steps to exit cooperatively, and waits for already claimed tasks to finish
-under their original code. It then collects completed rewards and starts execution-only
-workers in a new remote spool inside the same allocations. Never-claimed tasks
-can be dispatched there; completed programs are not rerun. The Slurm allocations
-and unrelated processes are not cancelled. An interrupted upgrade continues from
-its saved plan.
+You can add, remove, or replace job IDs in YAML before resuming. Resume releases
+only this run's old evaluator workers and their children, then creates fresh
+remote worker pools using the current YAML resources and evaluator code. It does
+not wait for old evaluations to finish. Slurm allocations and unrelated processes
+are kept. Expired jobs and already-cleaned remote scratch are supported; worker
+cleanup still requires access to the old cluster if a saved remote identity exists.
 
-A legacy task that already failed, or was claimed without a saved result, stops
-the upgrade with an explicit error. Its raw output was not saved by the old worker,
-so this change cannot recover it or silently repeat its generated program. New
-runs save the raw output, allowing local verification to restart without remote
-re-execution. Keep both old and new spools and the upgrade backup.
+Discarded step artifacts and evaluation bookkeeping are moved to
+`_restarted_steps/` for inspection. The saved training checkpoint, its adapter,
+and completed-step rollout directories are kept. Old recovery markers are moved
+aside automatically. There is no separate restart command or recovery journal to
+complete. If resume startup is interrupted, use the same normal command again.
+
+Internal process handoffs for isolated GPU evaluation and in-progress overflow
+handling continue the same batch. They are separate from stopping the run and
+launching a new `--resume` command.

@@ -8,17 +8,14 @@ from config_validation import normalize_evaluation
 def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
     from evaluation.nibi import DEFAULT_JOBS
 
-    if resume_dir is not None and (resume_dir / ".remote_step_restart.json").exists():
-        raise ValueError("Unfinished-step recovery is in progress; rerun "
-                         "python3 run-commands/restart-unfinished-step.py with this run directory first")
-
     for key in list(merged):
         if key.startswith(("vulcan", "nibi")) or key == "evaluation_remotes":
             merged.pop(key)
 
-    # Existing single-cluster launches keep their CLI and saved-run semantics.
+    # Explicit CLI selection wins; otherwise use the current YAML resources.
     backend = args.evaluation_backend
-    if backend is None and saved.get("evaluation_backend") in ("nibi", "vulcan"):
+    if (backend is None and "evaluation" not in yaml_config
+            and saved.get("evaluation_backend") in ("nibi", "vulcan")):
         backend = saved["evaluation_backend"]
     if backend is not None:
         resources = {"local": backend == "local", "nibi": [], "vulcan": []}
@@ -28,12 +25,6 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
                 jobs = args.nibi_jobs  # Older Vulcan commands used the Nibi aliases.
             if jobs is None and "evaluation" in yaml_config:
                 selected = normalize_evaluation(yaml_config["evaluation"])
-                other = "vulcan" if backend == "nibi" else "nibi"
-                if (args.evaluation_backend is None
-                        and (selected["local"] or selected[other] or not selected[backend])):
-                    raise ValueError(
-                        f"This saved single-cluster run uses {backend}; change its YAML job list "
-                        f"with local: false and {other}: []")
                 if selected[backend]:
                     jobs = ",".join(selected[backend])
             if jobs is None:
@@ -56,12 +47,13 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
     for name in ("nibi", "vulcan"):
         if not resources[name]:
             continue
+        increase_nibi_memory = name == "nibi" and merged["problem"] in {"ac1", "erdos"}
         settings = {
             "nibi_host": name.capitalize(),
             "nibi_python": "/home/mmoslem3/scratch/unsloth_env/bin/python",
             "nibi_root": "/home/mmoslem3/scratch/" + (
                 "hierdiscover-evaluation" if name == "nibi" else "hierdiscover-vulcan"),
-            "nibi_memory_mb": 2048, "nibi_outage_s": 300,
+            "nibi_memory_mb": 10240 if increase_nibi_memory else 2048, "nibi_outage_s": 300,
         }
         previous = saved.get("evaluation_remotes", {}).get(name, {})
         if saved.get("evaluation_backend") == name:
@@ -71,7 +63,10 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
             value = getattr(args, f"{name}_{suffix}", None)
             if value is None and (suffix in ("memory_mb", "outage_s") or backend == "vulcan"):
                 value = getattr(args, key, None)
-            settings[key] = value if value is not None else previous.get(key, default)
+            if value is None:
+                # Apply the current memory default on resume instead of restoring the old 2 GiB cap.
+                value = default if increase_nibi_memory and key == "nibi_memory_mb" else previous.get(key, default)
+            settings[key] = value
         settings["nibi_jobs"] = ",".join(resources[name])
         if (settings["nibi_memory_mb"] < 512 or not math.isfinite(settings["nibi_outage_s"])
                 or settings["nibi_outage_s"] <= 0):
@@ -81,9 +76,3 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
         merged["evaluation_remotes"] = remotes
     if backend in ("nibi", "vulcan"):
         merged.update(remotes[backend])
-    if resume_dir is not None:
-        if ((resume_dir / "nibi_eval").exists() and not (resume_dir / "evaluation_routes").exists()
-                and backend not in ("nibi", "vulcan")):
-            raise ValueError("A durable remote run must resume with its original --evaluation-backend")
-        if (resume_dir / "evaluation_routes").exists() and merged["evaluation_backend"] != "mixed":
-            raise ValueError("A mixed evaluation run must retain its evaluation resource dictionary on resume")

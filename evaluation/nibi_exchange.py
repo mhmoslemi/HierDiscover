@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-import re
 import sys
 import time
 
@@ -35,12 +34,6 @@ class Exchange:
             return worker.start(self.root, payload["contract"], recover=payload.get("recover", False))
         if action == "sync":
             return self.sync(payload["requests"], payload["wanted"])
-        if action == "retire_legacy":
-            return self.retire_legacy(payload["identity"], payload["requests"])
-        if action == "retire_checkpoint":
-            return self.retire_checkpoint(payload["identity"], payload["next_step"], payload["jobs"])
-        if action == "collect_legacy":
-            return self.collect_legacy(payload["identity"], payload["wanted"])
         if action == "stop_idle":
             return worker.stop_idle(self.root, payload["contract"])
         if action == "retire_idle":
@@ -49,94 +42,6 @@ class Exchange:
             worker.publish(self.root / "stop.json", {})
             return {}
         raise ValueError(f"Unknown Nibi exchange action: {action}")
-
-    def legacy_root(self, identity, *, allow_unstarted=False):
-        run_id = identity["run_id"]
-        if not re.fullmatch(r"[0-9a-f]{32}", run_id) or run_id == self.root.name:
-            raise ValueError("Invalid legacy run ID")
-        root = self.root.parent / run_id
-        if allow_unstarted and not (root / "contract.json").exists():
-            if next((root / "tasks").glob("*/request.json"), None) is not None:
-                raise worker.InfrastructureError("Legacy tasks exist without their contract")
-            return root
-        if worker.read(root / "contract.json") != identity["contract"]:
-            raise worker.InfrastructureError("Legacy evaluation contract changed")
-        return root
-
-    def retire_legacy(self, identity, requests):
-        root = self.legacy_root(identity, allow_unstarted=not requests)
-        for path in (root / "tasks").glob("*/request.json"):
-            request = worker.read(path)
-            if requests.get(request["id"]) != request["digest"]:
-                raise worker.InfrastructureError(f"Unrecognized legacy task: {request['id']}")
-        # Cooperative exit: finish already claimed tasks, leave queued tasks untouched.
-        # Only these worker steps exit; their enclosing allocations stay running.
-        worker.publish(root / "stop.json", {})
-        waiting = []
-        allocations = root / "allocations.json"
-        if not allocations.exists():
-            if requests:
-                raise worker.InfrastructureError("Legacy allocations are missing")
-            return {"waiting": []}
-        for allocation in worker.read(allocations):
-            pool = root / "pools" / allocation["job"]
-            if not (pool / "launch").exists():
-                continue
-            path = pool / "supervisor.json"
-            state = worker.read(path) if path.exists() else {}
-            if not state.get("error"):
-                if time.time() - state.get("time", (pool / "launch").stat().st_mtime) > 90:
-                    raise worker.InfrastructureError(f"Cannot confirm legacy worker exit: {pool}")
-                waiting.append(allocation["job"])
-        return {"waiting": waiting}
-
-    def retire_checkpoint(self, identity, next_step, jobs):
-        if not isinstance(next_step, int) or next_step < 1:
-            raise ValueError("Invalid checkpoint cursor")
-        root = self.legacy_root(identity, allow_unstarted=True)
-        for index, path in enumerate((root / "tasks").glob("*/request.json")):
-            task = worker.task_id(path.parent.name)
-            if int(task.split("-", 1)[0][4:]) >= next_step or not path.with_name("result.json").exists():
-                raise worker.InfrastructureError(
-                    f"Cannot replace worker pools with unfinished remote work: {task}")
-            if index % BATCH_COUNT == 0:
-                self.progress("checking completed tasks before pool restart")
-        worker.publish(root / "stop.json", {})
-        allocations = root / "allocations.json"
-        waiting = []
-        for row in worker.read(allocations) if allocations.exists() else []:
-            # Removed/expired allocations need not be reachable to use new ones.
-            if row["job"] not in jobs:
-                continue
-            pool = root / "pools" / row["job"]
-            if not (pool / "launch").exists():
-                continue
-            path = pool / "supervisor.json"
-            state = worker.read(path) if path.exists() else {}
-            if not state.get("error"):
-                if time.time() - state.get("time", (pool / "launch").stat().st_mtime) > 90:
-                    raise worker.InfrastructureError(f"Cannot confirm previous worker exit: {pool}")
-                waiting.append(row["job"])
-        return {"waiting": waiting}
-
-    def collect_legacy(self, identity, wanted):
-        root = self.legacy_root(identity)
-        results, missing, size = [], [], 0
-        for identity in wanted:
-            directory = root / "tasks" / worker.task_id(identity)
-            path = directory / "result.json"
-            if path.exists():
-                length = path.stat().st_size
-                if results and (len(results) >= BATCH_COUNT or size + length > BATCH_BYTES):
-                    break
-                results.append(worker.read(path))
-                size += length
-            elif (directory / "claim").exists():
-                raise worker.InfrastructureError(
-                    f"Legacy task {identity} was claimed but has no result; refusing to repeat it")
-            else:
-                missing.append(identity)
-        return {"results": results, "missing": missing}
 
     def ingest(self, request, contract):
         worker.validate_request(request)

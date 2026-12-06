@@ -93,8 +93,10 @@ def release(payload):
     if (backend not in {"nibi", "vulcan"} or not re.fullmatch(r"[0-9a-f]{32}", identity["run_id"])
             or root.name != identity["run_id"] or root.parent.name != "runs"):
         raise ValueError("Invalid worker identity")
-    if json.loads((root / "contract.json").read_text()) != identity["contract"]:
+    contract = root / "contract.json"
+    if contract.exists() and json.loads(contract.read_text()) != identity["contract"]:
         raise ValueError("Saved remote contract changed")
+    root.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=root)
     with os.fdopen(fd, "w") as handle:
         handle.write("{}")
@@ -103,10 +105,17 @@ def release(payload):
     os.replace(temporary, root / "stop.json")
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
-    listing = subprocess.run(["squeue", "--me", "--noheader", "--format=%A|%T"],
+    listing = subprocess.run(["squeue", "--me", "--noheader", "--format=%A|%T|%D|%N"],
                              capture_output=True, text=True, timeout=15, env=env, check=True)
-    active = {line.split("|", 1)[0].strip() for line in listing.stdout.splitlines() if "|" in line}
-    allocations = json.loads((root / "allocations.json").read_text())
+    active = {}
+    for line in listing.stdout.splitlines():
+        job, state, nodes, node = map(str.strip, line.split("|"))
+        if state == "RUNNING":
+            active[job] = {"job": job, "nodes": int(nodes), "node": node}
+    path = root / "allocations.json"
+    # Scratch may have been cleaned already; Slurm still knows the allocated nodes.
+    allocations = (json.loads(path.read_text()) if path.exists() else
+                   [active[job] for job in identity["contract"]["jobs"] if job in active])
     children, details = [], []
     try:
         for row in allocations:

@@ -72,26 +72,18 @@ Resume with:
 run-commands/ac1/hinge-b300.sh --resume runs/<your-run>
 ```
 
-Keep the run directory, its `nibi_eval` directory, and the remote scratch spool.
-Saved candidates and results are reused. Partial batches generate only their
-missing rollouts, with a fresh sampling seed namespace. Hinge training restores
-the previous checkpoint and frontier before applying the unfinished update.
-At a completed checkpoint boundary, edit `evaluation.nibi` in YAML and resume
-to replace the job list and recreate worker pools. No manual cleanup is needed.
-An unfinished step must keep its original jobs. Endpoints, evaluation settings,
-and an unfinished batch's counts/prompts remain pinned. See the
-[checkpoint-boundary rules](README.md#resume).
+Normal resume restores the last training checkpoint and regenerates its next
+step from scratch. Partial rollouts, evaluations, and gradients are moved to
+`_restarted_steps/` instead of reused. Change `evaluation.nibi` in YAML as needed;
+resume releases this run's old workers and starts fresh pools on those IDs,
+without cancelling allocations. No manual cleanup is required. See the
+[resume behavior](README.md#resume).
 
-The transfer handler is separate from the immutable execution bundle. Transport-only
-updates can work with existing runs. Older runs receive the one-time
-[resume upgrade](README.md#resume) to local verification. Mid-step resumes
-require the same evaluator source revision; a clean checkpoint-boundary restart
-starts a new pool with the current execution bundle. Raw outputs and scored results are
-saved separately, so an interrupted local check can resume without rerunning
-the remote program.
-On resume or after a lost upload reply, the controller first checks task IDs
-remotely and uploads only missing requests. Partially published queue entries
-are repaired without restarting claimed evaluations. Queue deadlines begin at remote publication,
+The transfer handler is separate from the immutable execution bundle. Each
+normal resume deploys the current execution code to a new remote spool. During
+an active run, reconnects after lost upload replies check task IDs remotely and
+upload only missing requests. Partially published queue entries are repaired
+without restarting claimed evaluations. Queue deadlines begin at remote publication,
 so time spent waiting to upload during an outage does not consume them.
 
 A program timeout is a terminal candidate result. A lost worker is an
@@ -100,8 +92,8 @@ validity/failure classification as local evaluation and has no separate timeout.
 claim is retained and **not automatically retried**. Inspect the task's
 `started.json`, `worker.log`, and `result.json` under the remote run's `tasks/`,
 and the allocation's `pools/<job>/srun.log`. Successful completion asks the worker
-steps to exit; interruption keeps them available for resume. A clean checkpoint
-resume recreates released workers. To extend a finished run, also increase
+steps to exit. After interruption, normal resume releases old workers and
+creates fresh pools. To extend a finished run, also increase
 `--num-steps` explicitly.
 
 If you stop during initial model loading, before a checkpoint or rollout exists,
@@ -115,7 +107,7 @@ unused sibling pools and include the last part of `srun.log` in the error.
 
 Rerunning the plain launcher creates a fresh run, with a numeric suffix when
 necessary to avoid a directory collision within the same minute. Once rollouts
-exist, use `--resume` to continue that run and reuse its saved evaluations.
+exist, use `--resume` to restore that run's checkpoint and restart the unfinished step.
 
 Pure remote evaluation still waits for results during an outage; it cannot
 guarantee uninterrupted training. Actual Slurm behavior, authentication,
