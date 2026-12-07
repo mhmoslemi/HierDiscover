@@ -31,3 +31,6 @@ exec python3 runtime/run_supervisor.py -- python3 orchestrator.py \
     --vulcan-python "${VULCAN_PYTHON:-/home/mmoslem3/scratch/unsloth_env/bin/python}" \
     --vulcan-memory-mb "${VULCAN_MEMORY_MB:-20480}" \
     --fused-long-attention "$@"
+
+
+
