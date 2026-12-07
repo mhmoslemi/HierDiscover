@@ -15,8 +15,29 @@ NODE_CLEANUP = r'''
 import os, signal, sys, time
 from pathlib import Path
 module, root, job = sys.argv[1:]
-if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
-    sys.exit('Cleanup requires Linux pidfd support for precise process signalling')
+if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
+    pidfd_open = os.pidfd_open
+    pidfd_send_signal = signal.pidfd_send_signal
+else:
+    # Some cluster Python builds omit wrappers for syscalls their kernels support.
+    import ctypes, platform
+    if platform.system() != 'Linux' or platform.machine() not in {'x86_64', 'aarch64'}:
+        sys.exit('Cleanup requires Linux pidfd support on x86_64 or aarch64')
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+
+    def pidfd_call(number, *args):
+        result = libc.syscall(ctypes.c_long(number), *args)
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return result
+
+    def pidfd_open(pid):
+        return pidfd_call(434, ctypes.c_int(pid), ctypes.c_uint(0))
+
+    def pidfd_send_signal(fd, sig):
+        return pidfd_call(424, ctypes.c_int(fd), ctypes.c_int(sig), ctypes.c_void_p(), ctypes.c_uint(0))
 
 def identity(pid):
     try:
@@ -51,7 +72,7 @@ try:
         if birth is None or identity(pid) != birth or pid in stopped:
             continue
         try:
-            fd = os.pidfd_open(pid)
+            fd = pidfd_open(pid)
         except ProcessLookupError:
             continue
         if identity(pid) != birth:
@@ -59,7 +80,7 @@ try:
             continue
         stopped[pid] = (birth, fd)
         try:
-            signal.pidfd_send_signal(fd, signal.SIGSTOP)
+            pidfd_send_signal(fd, signal.SIGSTOP)
         except ProcessLookupError:
             continue
         # Freeze parents before finding children, including children of other threads.
@@ -72,7 +93,7 @@ try:
 finally:
     for birth, fd in reversed(list(stopped.values())):
         try:
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            pidfd_send_signal(fd, signal.SIGKILL)
         except ProcessLookupError:
             pass
         finally:
