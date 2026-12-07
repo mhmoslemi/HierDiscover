@@ -6,39 +6,84 @@ import os
 from pathlib import Path
 import signal
 import time
-from types import SimpleNamespace
 
 import numpy as np
 
-from config_validation import uses_ttt_policy_loss
 from diagnostics.console import setting_log_only
 from models.coder_profiles import PACKED_GPT_OSS_PROFILES
-from runtime.configuration import (
-    SPO_RS_CLIP_EPSILON_DEFAULT, SPO_RS_CLIP_EPSILON_HIGH_DEFAULT,
-    SPO_RS_CLIP_EPSILON_LOW_DEFAULT,
-    _parse_gpu_ids, _uses_replayable_policy_update, _uses_reward_history,
-)
+from runtime.configuration import _parse_gpu_ids
 from runtime.hardware_profiles import uses_throughput_profile
-from training.exact_overflow import (
-    ExactLongContextTrainingOOM, _clip_sharded_grad_norm_,
-    _commit_exact_spo_rs_overflow_batch, _load_exact_spo_rs_overflow,
-    _read_exact_sharded_recovery, _save_exact_spo_rs_overflow, _write_exact_sharded_recovery,
-    _write_exact_spo_rs_overflow_state, _validate_precomputed_exact_gradients,
-)
 from training.fast_distributed import _move_optimizer_state, _restore_optimizer_state_to_parameters
-from training.hybrid import DEFAULT_SPO_WEIGHT, DEFAULT_TTT_WEIGHT, hybrid_advantages
+
+
+class ExactLongContextTrainingOOM(RuntimeError):
+    """An exact long-context update exhausted its memory fallbacks."""
 
 
 _FUSED_LONG_SINGLETON_MIN_TOKENS = 8192
 
 
 def compute_group_advantages(rewards_np):
-    """Return entropic group advantages and their adaptive beta.
-
-    SPO-RS obtains advantages from its frozen historical tracker instead.
-    """
+    """Return entropic group advantages and their adaptive beta."""
     from training.advantage import entropic_adaptive_advantages
     return entropic_adaptive_advantages(rewards_np)
+
+
+def reference_logprob_mean(scored_responses):
+    """Center the reference correction over all response tokens in batch order."""
+    import torch
+
+    # Each scorer returns only response positions, so the prompt mask is implicit.
+    total = torch.zeros((), dtype=torch.float32)
+    num_tokens = 0
+    for response_length, behavior, reference in scored_responses:
+        if behavior is None or reference is None:
+            raise ValueError("TTT reference KL requires saved sampler and base logprobs")
+        old = torch.as_tensor(behavior, dtype=torch.float32, device="cpu")
+        base = torch.as_tensor(reference, dtype=torch.float32, device="cpu")
+        if old.shape != (response_length,) or base.shape != old.shape:
+            raise ValueError("TTT reference KL logprobs must align to the response tokens")
+        total += (old - base).sum()
+        num_tokens += response_length
+    if not torch.isfinite(total):
+        raise FloatingPointError("nonfinite TTT batch reference KL")
+    return float(total / num_tokens) if num_tokens else 0.0
+
+def importance_sampling_loss(current, example, kl_coef, *, return_tensor_metrics=False,
+                             check_finite=True):
+    """Apply the frozen, reference-adjusted advantage with Tinker's token sum."""
+    import torch
+
+    current = current.float()
+    old = example.get("old_policy_logprobs")
+    if old is None or old.shape != current.shape:
+        raise ValueError("TTT loss requires aligned logprobs from the rollout sampler")
+    old = old.detach().to(current)
+    advantage = torch.as_tensor(example["advantage"], device=current.device, dtype=current.dtype).detach()
+    with torch.no_grad():
+        effective_advantage = advantage
+        mean_delta = current.new_zeros(())
+        if kl_coef:
+            base = example.get("reference_logprobs")
+            if base is None or base.shape != current.shape or example.get("reference_logprob_mean") is None:
+                raise ValueError("TTT loss requires base logprobs and their batch center")
+            delta = old - base.to(current)
+            mean_delta = delta.mean()
+            effective_advantage = advantage + kl_coef * (example["reference_logprob_mean"] - delta)
+
+    ratio = (current - old).exp()
+    loss = -(ratio * effective_advantage).sum()
+    if check_finite and not torch.isfinite(loss):
+        raise FloatingPointError("nonfinite TTT importance-sampling loss")
+    with torch.no_grad():
+        metrics = {
+            "policy_loss": -(ratio * advantage).sum(),
+            "kl_estimate": mean_delta,
+            "ratio": ratio.mean(),
+        }
+    if return_tensor_metrics:
+        return loss, metrics
+    return loss, {key: float(value.item()) for key, value in metrics.items()}
 
 
 def _causal_lm_decoder_and_head(model):
@@ -501,10 +546,7 @@ def _gradient_checkpointing_work_units(batches):
 def _run_oom_resilient_backward(
         model, batches, attempt, *, device_label, expand_memory=None,
         start_checkpointed=False, start_with_headroom=False,
-        headroom_preallocated=False,
-        start_activation_offload=False,
-        activation_offload_semaphore=None, defer_exact_oom=False,
-        allow_activation_offload=True, split_failed_batches=True,
+        start_activation_offload=False, activation_offload_semaphore=None,
         release_cuda_memory=None, activation_offload_context=None):
     """Retry with checkpointing, smaller batches, and memory fallbacks.
 
@@ -519,10 +561,7 @@ def _run_oom_resilient_backward(
     comparable later batches start directly in the proven execution mode.
     Once batches reach one example, fast training uses reserved card headroom
     before trying the caller's memory release and saved-tensor CPU offload.
-    An outlier is quarantined only after every exact fallback has failed. The
-    strict SPO-RS replica path may instead return that singleton in the third
-    result so its gradient can be computed by the exact multi-GPU overflow
-    lane without discarding gradients already completed on other replicas.
+    An outlier is quarantined only after every exact fallback has failed.
     """
     import gc
     import traceback
@@ -532,14 +571,6 @@ def _run_oom_resilient_backward(
                              process_rss_bytes,
                              reclaim_unused_host_memory)
     from models.model_backend import set_gradient_checkpointing
-
-    # Saved-activation offload is safe in the replicated SPO-RS path only when
-    # every process shares a bounded node-wide admission gate. Without that
-    # gate, several 100K+ token graphs can consume host RAM concurrently and
-    # OOM-kill the VM. The model-sharded fallback deliberately supplies no
-    # gate and therefore continues to use GPU checkpointing/headroom only.
-    if defer_exact_oom and activation_offload_semaphore is None:
-        allow_activation_offload = False
 
     def offload_gate_can_admit(work):
         if activation_offload_semaphore is None:
@@ -564,7 +595,7 @@ def _run_oom_resilient_backward(
 
     cached_work_cap = profile.get("safe_work_cap")
     reused_split = False
-    if split_failed_batches and cached_work_cap is not None:
+    if cached_work_cap is not None:
         active, reused_split = _split_training_batches_to_work_cap(active, cached_work_cap)
 
     strict_exact_training = bool(getattr(model, "_ttt_strict_exact_long_training", False))
@@ -608,7 +639,6 @@ def _run_oom_resilient_backward(
 
     active_work = select_checkpointing()
     configured_headroom_min_work = (
-        None if headroom_preallocated else
         getattr(model, "_ttt_reserved_headroom_min_work", None))
     headroom_min_work = profile.get("headroom_min_work", configured_headroom_min_work)
     if ((bool(start_with_headroom) or (headroom_min_work is not None and active_work >= int(headroom_min_work)))
@@ -616,9 +646,8 @@ def _run_oom_resilient_backward(
         memory_expanded = expand_to_next_memory_ceiling() is not None
     configured_offload_min_work = getattr(model, "_ttt_activation_offload_min_work", None)
     offload_min_work = profile.get("activation_offload_min_work", configured_offload_min_work)
-    if (allow_activation_offload
-            and (bool(start_activation_offload)
-                 or (offload_min_work is not None and active_work >= int(offload_min_work)))
+    if ((start_activation_offload
+         or (offload_min_work is not None and active_work >= int(offload_min_work)))
             and offload_gate_can_admit(active_work)
             and hasattr(torch.autograd.graph, "save_on_cpu")):
         activation_offload = True
@@ -746,11 +775,6 @@ def _run_oom_resilient_backward(
                     )
                     continue
                 checkpointing_available = False
-            if not split_failed_batches and any(len(batch) > 1 for batch in active):
-                # The caller commits the children separately. Retrying a
-                # split list here could discard earlier successful backward.
-                set_gradient_checkpointing(model, False)
-                raise
             smaller, changed = _split_training_batches(active)
             if changed:
                 active = smaller
@@ -781,10 +805,7 @@ def _run_oom_resilient_backward(
                     with torch.cuda.device(cuda_device):
                         torch.cuda.empty_cache()
                 continue
-            if (cuda_oom and allow_activation_offload
-                    and not activation_offload
-                    and offload_gate_can_admit(active_work)
-                    and hasattr(torch.autograd.graph, "save_on_cpu")):
+            if (cuda_oom and (not activation_offload) and offload_gate_can_admit(active_work) and hasattr(torch.autograd.graph, 'save_on_cpu')):
                 activation_offload = True
                 offload_trigger_work = active_work
                 setting_log_only(
@@ -803,21 +824,6 @@ def _run_oom_resilient_backward(
             victim = victim_batch[0]
             victim_tokens = int(victim["prompt_ids"].shape[1] + victim["response_ids"].shape[1])
             if strict_exact_training:
-                if defer_exact_oom:
-                    quarantined.append(victim)
-                    setting_log_only(
-                        f"[train-overflow] {device_label}: deferring one "
-                        f"{victim_tokens}-token rollout to the exact "
-                        "multi-GPU overflow lane; completed replica "
-                        "gradients remain valid",
-                        flush=True,
-                    )
-                    # Continue with any other singleton batches in this local
-                    # workload. ``attempt`` starts from zero after every OOM,
-                    # while gradients from earlier work-queue items live in
-                    # the caller's separate accumulators.
-                    active_work = select_checkpointing()
-                    continue
                 set_gradient_checkpointing(model, False)
                 model.zero_grad(set_to_none=True)
                 if kernel_unavailable:
@@ -828,15 +834,9 @@ def _run_oom_resilient_backward(
                     failure = (
                         "insufficient memory after streaming all eligible frozen "
                         f"experts and retrying with reserved headroom; {fallback}")
-                elif allow_activation_offload:
-                    failure = (
-                        "insufficient memory after checkpointing, reserved "
-                        "headroom, and CPU activation offload")
-                else:
-                    failure = (
-                        "insufficient memory after checkpointing and all "
-                        "reserved-headroom stages; CPU activation offload "
-                        "was disabled for this GPU-only overflow pass")
+                failure = (
+                    "insufficient memory after checkpointing, reserved "
+                    "headroom, and CPU activation offload")
                 raise ExactLongContextTrainingOOM(
                     f"exact long-context training failed for a "
                     f"{victim_tokens}-token rollout on {device_label}: "
@@ -887,86 +887,6 @@ def _initialize_behavior_logprobs(examples):
     return missing
 
 
-def clipped_surrogate_loss(
-        current_logprobs, old_logprobs, reference_logprob,
-        advantage, *, clip_epsilon=SPO_RS_CLIP_EPSILON_DEFAULT,
-        clip_epsilon_low=None, clip_epsilon_high=None, kl_coef=0.0,
-        return_tensor_metrics=False):
-    """One trajectory's loss; callers average equally within each parent.
-
-    The per-token ratio exp(current_lp - old_lp) is differentiable. Old
-    log-probabilities and the scalar group advantage are frozen. Reference
-    regularization uses the same centered correction as entropic mode:
-        d = log pi_theta - log pi_ref
-        A_KL = kl_coef * (mean(d) - d).
-    Its policy-gradient surrogate is kept separate from the clipped PPO surrogate
-    so SPO-RS advantages and asymmetric clipping retain their existing behavior.
-    Clipping is asymmetric when requested: [1 - epsilon_low,
-    1 + epsilon_high]. The legacy clip_epsilon remains the fallback for both.
-
-    Accumulation and exponentiation use float64, and nonfinite ratios fail
-    explicitly rather than silently clamping the objective.
-    """
-    import torch
-
-    symmetric_epsilon = float(clip_epsilon)
-    epsilon_low = (symmetric_epsilon if clip_epsilon_low is None else float(clip_epsilon_low))
-    epsilon_high = (symmetric_epsilon if clip_epsilon_high is None else float(clip_epsilon_high))
-    if (not math.isfinite(epsilon_low) or not 0.0 < epsilon_low < 1.0
-            or not math.isfinite(epsilon_high)
-            or not 0.0 < epsilon_high < 1.0):
-        raise ValueError("clip epsilon low/high must be finite and in (0, 1)")
-    if not math.isfinite(float(kl_coef)) or kl_coef < 0.0:
-        raise ValueError("KL coefficient must be finite and nonnegative")
-    cur = current_logprobs.to(dtype=torch.float64)
-    old = torch.as_tensor(old_logprobs, dtype=cur.dtype, device=cur.device).detach()
-    if cur.ndim != 1 or old.shape != cur.shape or cur.numel() == 0:
-        raise ValueError("current and old logprobs must be matching nonempty vectors")
-    ref = (None if reference_logprob is None else
-           torch.as_tensor(reference_logprob, dtype=cur.dtype, device=cur.device).detach())
-    adv = torch.as_tensor(advantage, dtype=cur.dtype, device=cur.device).detach()
-    if adv.numel() != 1 or not torch.isfinite(adv).all():
-        raise ValueError("policy advantage must be a finite scalar")
-    if not torch.isfinite(cur).all() or not torch.isfinite(old).all():
-        raise ValueError("policy logprobs must be finite")
-
-    policy_ratios = (cur - old).exp()
-    clipped_policy_ratios = policy_ratios.clamp(1.0 - epsilon_low, 1.0 + epsilon_high)
-    policy_loss = -torch.minimum(policy_ratios * adv, clipped_policy_ratios * adv).mean()
-    ratio = policy_ratios.mean()
-    clipped_fraction = (policy_ratios.detach() != clipped_policy_ratios.detach()).double().mean()
-    policy_reference_delta = cur.new_zeros(())
-    kl_policy_loss = cur.new_zeros(())
-    if kl_coef:
-        if reference_logprob is None:
-            raise ValueError("reference logprobs are required for nonzero KL coefficient")
-        if ref.shape != cur.shape or not torch.isfinite(ref).all():
-            raise ValueError("reference logprobs must be a finite vector matching current logprobs")
-        logp_difference = (cur - ref).detach()
-        policy_reference_delta = logp_difference.mean()
-        kl_advantage = kl_coef * (policy_reference_delta - (cur - ref))
-        kl_policy_loss = -(policy_ratios.detach() * kl_advantage.detach() * cur).mean()
-
-    prefix_ratio_max = cur.new_ones(())
-    loss = policy_loss + kl_policy_loss
-    if not torch.isfinite(loss).all() or not torch.isfinite(ratio).all():
-        raise FloatingPointError(
-            "nonfinite clipped objective/trajectory ratio; reduce learning "
-            "rate or update epochs and inspect model logprobs")
-    tensor_metrics = {
-        "policy_loss": policy_loss.detach(),
-        # Retain the metric key for checkpoint/log compatibility. Its value now
-        # matches entropic mode's mean log pi_theta - log pi_base diagnostic.
-        "kl_estimate": policy_reference_delta.detach(),
-        "ratio": ratio.detach(),
-        "prefix_ratio_max": prefix_ratio_max.detach(),
-        "clipped": clipped_fraction.detach(),
-    }
-    if return_tensor_metrics:
-        return loss, tensor_metrics
-    return loss, {key: float(value.item()) for key, value in tensor_metrics.items()}
-
-
 @contextmanager
 def _policy_dropout_disabled(model):
     """Disable dropout while retaining training/checkpointing mode."""
@@ -991,40 +911,9 @@ def _policy_dropout_disabled(model):
             setattr(module, name, value)
 
 
-def _clipped_policy_options(cfg):
-    """Return PPO epsilon, lower epsilon, upper epsilon, and reference-KL coef."""
-    epsilon = float(getattr(cfg, "spo_rs_clip_epsilon", SPO_RS_CLIP_EPSILON_DEFAULT))
-    epsilon_low = float(getattr(cfg, "spo_rs_clip_epsilon_low", SPO_RS_CLIP_EPSILON_LOW_DEFAULT))
-    epsilon_high = float(getattr(cfg, "spo_rs_clip_epsilon_high", SPO_RS_CLIP_EPSILON_HIGH_DEFAULT))
-    return epsilon, epsilon_low, epsilon_high, 0.0
-
-
-def historical_policy_loss(cfg, current_logprobs, example, clip_options, *,
-                           return_tensor_metrics=False, check_finite=True):
-    """Use one objective across the replicas and both overflow paths."""
-    if uses_ttt_policy_loss(cfg.advantage_mode):
-        from training.hybrid import importance_sampling_loss
-
-        return importance_sampling_loss(
-            current_logprobs, example, cfg.kl_penalty_coef,
-            return_tensor_metrics=return_tensor_metrics, check_finite=check_finite)
-
-    epsilon, low, high, kl = clip_options
-    return clipped_surrogate_loss(
-        current_logprobs, example["old_policy_logprobs"], None,
-        example["advantage"], clip_epsilon=epsilon, clip_epsilon_low=low,
-        clip_epsilon_high=high, kl_coef=kl,
-        return_tensor_metrics=return_tensor_metrics)
-
-
-def _historical_grad_clip(cfg):
-    # Keep the nonfinite gradient check when the TTT update clips no gradient.
-    return math.inf if uses_ttt_policy_loss(cfg.advantage_mode) else cfg.grad_clip
-
-
 def _prepare_entropic_overlap_group(
         tokenizer, group_id, responses, reward_futures, prompt_jobs,
-        prompt_ids_by_job, num_groups, *, reference_logprob_mean):
+        prompt_ids_by_job, *, reference_logprob_mean):
     """Materialize one reward-complete entropic group on CPU.
 
     The caller filters constant groups and computes the retained batch's KL
@@ -1078,183 +967,11 @@ def _prepare_entropic_overlap_group(
             "group_id": int(group_id),
             "rollout_index": int(rollout_index),
             "prompt_job_id": job_idx,
-            "sample_weight": 1.0 / (int(num_groups) * len(responses)),
             "_overlap_key": (int(group_id), int(rollout_index)),
         }
         record["_entropic_overlap_example"] = example
         prepared.append(example)
     return prepared
-
-
-def _prepare_spo_rs_overlap_inputs(tokenizer, group_responses, reward_futures, prompt_jobs, *,
-                                   reference_logprob_mean=None):
-    """Build every reward-independent SPO-RS training input on CPU.
-
-    SPO-RS uses rollout-policy logprobs produced by vLLM and a frozen
-    pre-step tracker baseline.  Prompt/response tensors, behavior scores, the
-    exact step-wide trajectory weight, and scheduling keys therefore exist
-    before sandbox rewards finish.  The reward future stays only on the local
-    staging object and is removed before the example enters a multiprocessing
-    queue.
-    """
-    import torch
-
-    prompt_ids_by_job = {}
-    prepared = []
-    for group_id in sorted(group_responses):
-        responses = group_responses[group_id]
-        futures = reward_futures[group_id]
-        if len(responses) != len(futures):
-            raise RuntimeError(
-                f"SPO-RS overlap group {group_id} has {len(responses)} "
-                f"responses but {len(futures)} reward futures")
-        for rollout_index, (record, reward_future) in enumerate(zip(responses, futures)):
-            token_ids = list(record.get("token_ids") or ())
-            behavior_values = record.get("behavior_logprobs")
-            if not token_ids or behavior_values is None:
-                continue
-            try:
-                behavior_array = np.asarray(behavior_values, dtype=np.float32)
-            except (TypeError, ValueError):
-                continue
-            if (behavior_array.ndim != 1
-                    or behavior_array.size != len(token_ids)
-                    or not np.isfinite(behavior_array).all()):
-                continue
-
-            job_idx = int(record["job_idx"])
-            if job_idx not in prompt_ids_by_job:
-                prompt_ids_by_job[job_idx] = tokenizer(
-                    prompt_jobs[job_idx]["prompt_text"],
-                    return_tensors="pt").input_ids.cpu()
-            example = {
-                "prompt_ids": prompt_ids_by_job[job_idx],
-                "response_ids": torch.tensor([token_ids], dtype=torch.long, device="cpu"),
-                "advantage": None,
-                "behavior_logprobs": torch.as_tensor(behavior_array, dtype=torch.float32).cpu(),
-                "reference_logprobs": None,
-                "reward_constant": False,
-                "group_id": int(group_id),
-                "rollout_index": int(rollout_index),
-                "prompt_job_id": job_idx,
-                "sample_weight": 0.0,
-                "_overlap_key": (int(group_id), int(rollout_index)),
-                "_overlap_reward_future": reward_future,
-            }
-            if reference_logprob_mean is not None:
-                example["reference_logprobs"] = torch.as_tensor(
-                    record["reference_logprobs"], dtype=torch.float32)
-                example["reference_logprob_mean"] = reference_logprob_mean
-            record["_spo_rs_overlap_example"] = example
-            prepared.append(example)
-
-    if prepared:
-        trajectory_weight = 1.0 / len(prepared)
-        for example in prepared:
-            example["sample_weight"] = trajectory_weight
-    return prepared
-
-
-def _complete_spo_rs_overlap_examples(examples, spo_rs_tracker=None, *, sibling_futures=None,
-                                      ttt_weight=DEFAULT_TTT_WEIGHT,
-                                      spo_weight=DEFAULT_SPO_WEIGHT):
-    """Attach advantages to reward-complete trajectories."""
-    if not examples:
-        return []
-    futures = [example.get("_overlap_reward_future") for example in examples]
-    if any(future is None or not future.done() for future in futures):
-        raise RuntimeError("SPO-RS overlap received an example before its reward completed")
-    if spo_rs_tracker is None:
-        raise RuntimeError("SPO-RS overlap requires its historical tracker")
-    results = [future.result() for future in (futures if sibling_futures is None else sibling_futures)]
-    rewards = [float(result.reward) for result in results]
-    advantages = spo_rs_tracker.rollout_advantages(rewards)
-    if advantages is None:
-        raise RuntimeError("SPO-RS overlap lost its frozen pre-step tracker baseline")
-    if sibling_futures is not None:
-        advantages, _ = hybrid_advantages(
-            rewards, advantages, ttt_weight=ttt_weight, spo_weight=spo_weight)
-        advantages = [advantages[example["rollout_index"]] for example in examples]
-    for example, advantage in zip(examples, advantages):
-        example["advantage"] = float(advantage)
-        # Futures cannot be sent through the process trainer's work queues.
-        example.pop("_overlap_reward_future", None)
-    return examples
-
-
-def _apply_precomputed_exact_gradients(model, overflow_state, step_idx):
-    """Restore the durable gradients for the full process-trainer update."""
-    import torch
-
-    saved_gradients = _validate_precomputed_exact_gradients(model, overflow_state, step_idx)
-    with torch.no_grad():
-        for name, parameter in model.named_parameters():
-            if not parameter.requires_grad:
-                continue
-            saved = saved_gradients[name]
-            if parameter.grad is None:
-                parameter.grad = torch.zeros_like(parameter)
-            parameter.grad.add_(saved.to(device=parameter.device, dtype=parameter.grad.dtype))
-
-
-def _finalize_exact_spo_rs_overflow(
-        model, optimizer, cfg, step_idx, overflow_state, *,
-        completed_before=(), label="durable exact overflow recovery"):
-    """Clip and apply the one full-batch update, never a partial overflow update."""
-    if overflow_state.get("remaining_keys"):
-        raise RuntimeError("cannot update the policy with unfinished trajectories")
-    original_keys = overflow_state.get("deferred_keys", ())
-    # Materialize the saved full-batch gradients before clipping and updating once.
-    finalize_started = time.time()
-    optimizer.zero_grad(set_to_none=True)
-    _apply_precomputed_exact_gradients(model, overflow_state, step_idx)
-    grad_norm = _clip_sharded_grad_norm_(
-        [parameter for parameter in model.parameters() if parameter.requires_grad],
-        _historical_grad_clip(cfg), error_if_nonfinite=True)
-    optimizer.step()
-
-    metric_keys = (
-        "loss", "policy_loss", "kl_estimate",
-        "ratio", "clipped_fraction",
-    )
-    normal_stats = overflow_state.get("normal_stats", {})
-    overflow_stats = overflow_state.get("overflow_stats", {})
-    normal_totals = normal_stats.get("totals", {})
-    overflow_totals = overflow_stats.get("totals", {})
-    totals = {key: (float(normal_totals.get(key, 0.0)) + float(overflow_totals.get(key, 0.0))) for key in metric_keys}
-    max_ratio = max(float(normal_stats.get("max_ratio", 0.0)), float(overflow_stats.get("max_ratio", 0.0)))
-    max_prefix_ratio = max(
-        float(normal_stats.get("max_prefix_ratio", 0.0)),
-        float(overflow_stats.get("max_prefix_ratio", 0.0)))
-    history = [{
-        "epoch": 1,
-        **totals,
-        "ratio_max": max_ratio,
-        "prefix_ratio_max": max_prefix_ratio,
-        "oom_quarantined_examples": 0,
-        "grad_norm": float(grad_norm),
-    }]
-    print(
-        f"[step {step_idx}] {cfg.advantage_mode} epoch 1/1: "
-        f"loss={totals['loss']:.6f} "
-        f"reference={'on' if uses_ttt_policy_loss(cfg.advantage_mode) and cfg.kl_penalty_coef else 'off'} "
-        f"ratio={totals['ratio']:.6f} max={max_ratio:.6f} "
-        f"clipped={totals['clipped_fraction']:.1%} "
-        "OOM-quarantined=0 "
-        f"({label})",
-        flush=True,
-    )
-    return {
-        "policy_updates": history,
-        "training_seconds": (
-            float(normal_stats.get("training_seconds", 0.0))
-            + float(overflow_stats.get("training_seconds", 0.0))
-            + (time.time() - finalize_started)),
-        "oom_quarantined_examples": 0,
-        "exact_overflow_reused_examples": (int(normal_stats.get("trained_examples", 0)) + len(completed_before)),
-        "exact_overflow_sharded_examples": len(original_keys),
-        "exact_overflow_resumed_examples": len(completed_before),
-    }
 
 
 class ProcessDistributedTrainer:
@@ -1274,7 +991,6 @@ class ProcessDistributedTrainer:
         self._closed = False
         self._workers_idle = True
         self._entropic_overlap = None
-        self._spo_rs_overlap = None
         self._dist_initialized = False
         self._queue_module = queue
         self._physical_ids = _parse_gpu_ids(cfg.training_gpu_ids)
@@ -1542,7 +1258,7 @@ class ProcessDistributedTrainer:
             copied_examples.append(copied)
         return copied_examples
 
-    def _queue_examples(self, examples, *, seal=True, announce=True, weighted_offload=False):
+    def _queue_examples(self, examples, *, seal=True, announce=True):
         """Queue expensive examples first; idle ranks steal the next work."""
 
         maximum_length = max(1, int(self.cfg.max_seq_length))
@@ -1566,40 +1282,7 @@ class ProcessDistributedTrainer:
 
         ordered = sorted(copied, key=estimated_cost, reverse=True)
         offload_waves = None
-        if weighted_offload:
-            # First-fit decreasing packs recovery trajectories into
-            # RAM-safe concurrent waves. Unlike the former fixed rank
-            # count, a wave can use every GPU when its shorter activation
-            # graphs fit the same node-wide budget. Flattening the waves
-            # retains asynchronous work stealing; the shared weighted
-            # gate remains the authoritative safety mechanism.
-            gate = self._activation_offload_semaphore
-            waves = []
-            for example in ordered:
-                work = int(example["prompt_ids"].shape[1]) + int(example["response_ids"].shape[1])
-                units = gate.request_units(work)
-                if units is None:
-                    waves.append({
-                        "units": gate.capacity_units + 1,
-                        "items": [example],
-                    })
-                    continue
-                placed = False
-                for wave in waves:
-                    if (len(wave["items"]) < self._world_size
-                            and int(wave["units"]) + int(units)
-                            <= int(gate.capacity_units)):
-                        wave["items"].append(example)
-                        wave["units"] += int(units)
-                        placed = True
-                        break
-                if not placed:
-                    waves.append({
-                        "units": int(units),
-                        "items": [example],
-                    })
-            ordered = [example for wave in waves for example in wave["items"]]
-            offload_waves = [len(wave["items"]) for wave in waves]
+        pass
         for example in ordered:
             self._work_queue.put(example)
         if announce:
@@ -1623,415 +1306,6 @@ class ProcessDistributedTrainer:
                 self._work_queue.put(None)
         return ordered
 
-
-    def train_spo_rs(self, examples, cfg, step_idx):
-        import torch
-        from training.fast_distributed import (
-            broadcast_trainable_parameters, historical_training_memory_fraction,
-            local_spo_rs_update, reduce_trainable_gradients,
-        )
-
-        if self._offloaded:
-            print(f'[train-fast] restoring {self._world_size} process trainers for the update', flush=True)
-            self.restore_after_generation()
-
-        started = time.time()
-        queued_examples = self._queue_examples(examples)
-        supplied_old = sum(_valid_example_token_logprobs(example, "behavior_logprobs") for example in queued_examples)
-        reference_label = (
-            f"{sum(_valid_example_token_logprobs(ex, 'reference_logprobs') for ex in queued_examples)}/{len(examples)}"
-            if uses_ttt_policy_loss(cfg.advantage_mode) and cfg.kl_penalty_coef else "off")
-        setting_log_only(f"[step {step_idx}] {cfg.advantage_mode} logprobs: "
-                         f"vLLM supplied old={supplied_old}/{len(examples)}, reference={reference_label}",
-                         flush=True)
-        update_memory_fraction = historical_training_memory_fraction(
-            self.model, cfg, self._memory_fraction)
-        high_memory_update = update_memory_fraction > self._memory_fraction
-        rescue = "98%->99%" if high_memory_update else "96%->98%->99%"
-        packed_expert_training = getattr(self.model, "_ttt_gpt_oss_shared_lora", False)
-        # Leave multiple work claims when short rollouts fit in big batches,
-        # allowing work stealing to balance the update.
-        max_examples_per_batch = (
-            max(1, math.ceil(len(queued_examples) / (2 * self._world_size)))
-            if packed_expert_training else 64)
-        setting_log_only(f"[train-fast] one process/GPU; memory ceiling="
-                         f"{100.0 * update_memory_fraction:g}%; "
-                         f"exact singleton rescue={rescue}; "
-                         f"initial padded-token budgets/GPU={self._token_budgets}", flush=True)
-
-        # Packed GPT-OSS retries complete microbatches on the live replicas.
-        defer_exact_oom = not packed_expert_training and _uses_replayable_policy_update(cfg.advantage_mode)
-        self._workers_idle = False
-        for rank in range(1, self._world_size):
-            self._command_queues[rank].put({
-                "kind": "train_spo_rs",
-                "step_cfg": dict(vars(cfg)),
-                "token_budget": self._token_budgets[rank],
-                "memory_fraction": self._memory_fraction,
-                "max_examples_per_batch": max_examples_per_batch,
-                "defer_exact_oom": defer_exact_oom,
-            })
-
-        local_stats = local_spo_rs_update(
-            self.backend, self.model, self.tokenizer, (), cfg, 0,
-            self._token_budgets[0],
-            memory_fraction=self._memory_fraction,
-            work_queue=self._work_queue,
-            max_examples_per_batch=max_examples_per_batch,
-            activation_offload_semaphore=(self._activation_offload_semaphore),
-            defer_exact_oom=defer_exact_oom)
-        child_messages = self._collect_event("computed", range(1, self._world_size))
-        rank_stats = [local_stats] + [child_messages[rank]["stats"] for rank in range(1, self._world_size)]
-        accounted_examples = sum(
-            int(stats["trained_examples"])
-            + int(stats["quarantined_examples"])
-            + int(stats.get("deferred_examples", 0))
-            for stats in rank_stats)
-        if accounted_examples != len(queued_examples):
-            raise RuntimeError(
-                "fast trainer shared queue lost or duplicated work: "
-                f"accounted for {accounted_examples}/{len(queued_examples)} "
-                "examples")
-
-        for command_queue in self._command_queues.values():
-            command_queue.put({"kind": "finish_update"})
-        reduce_trainable_gradients(self.model, destination_rank=0)
-
-        update_error = None
-        overflow_error = None
-        grad_norm = None
-        try:
-            deferred_examples = sum(int(stats.get("deferred_examples", 0)) for stats in rank_stats)
-            if deferred_examples:
-                gradient_path, marker, deferred_keys, _normal_stats = (
-                    _save_exact_spo_rs_overflow(
-                        self._exp_dir, step_idx, self.model, rank_stats,
-                        normal_train_seconds=time.time() - started))
-                longest = max(
-                    (int(length) for stats in rank_stats for length in stats.get("deferred_token_lengths", ())),
-                    default=0)
-                print(
-                    f"[train-overflow] step {step_idx}: retained exact "
-                    f"gradients for "
-                    f"{len(queued_examples) - deferred_examples}/"
-                    f"{len(queued_examples)} trajectories; routing only "
-                    f"{deferred_examples} oversized trajectory/trajectories "
-                    "to cooperative GPU overflow "
-                    f"(longest={longest} tokens, "
-                    f"state={gradient_path.name}, marker={marker.name})",
-                    flush=True,
-                )
-                overflow_error = ExactLongContextTrainingOOM(
-                    f"step {step_idx} deferred {len(deferred_keys)} exact "
-                    "trajectory/trajectories to the selective multi-GPU "
-                    "overflow lane")
-            else:
-                grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
-                    [parameter for parameter in self.model.parameters() if parameter.requires_grad],
-                    max_norm=_historical_grad_clip(cfg), error_if_nonfinite=True)
-                self.optimizer.step()
-                grad_norm = float(grad_norm_tensor.item())
-        except BaseException as error:
-            update_error = error
-        finally:
-            self.model.zero_grad(set_to_none=True)
-            broadcast_trainable_parameters(self.model, source_rank=0)
-            self._collect_event("updated", range(1, self._world_size))
-            self._workers_idle = True
-        if update_error is not None:
-            raise update_error
-        if overflow_error is not None:
-            from training.exact_overflow import supports_warm_overflow, complete_warm_overflow
-            if supports_warm_overflow(cfg):
-                return complete_warm_overflow(
-                    self, queued_examples, cfg, step_idx,
-                    _load_exact_spo_rs_overflow(self._exp_dir, step_idx))
-            raise overflow_error
-
-        for rank, stats in enumerate(rank_stats):
-            self._token_budgets[rank] = max(1, int(stats["token_budget"]))
-        metric_keys = (
-            "loss", "policy_loss", "kl_estimate",
-            "ratio", "clipped_fraction",
-        )
-        totals = {key: sum(stats["totals"][key] for stats in rank_stats) for key in metric_keys}
-        max_ratio = max(stats["max_ratio"] for stats in rank_stats)
-        max_prefix_ratio = max(stats["max_prefix_ratio"] for stats in rank_stats)
-        quarantined_examples = sum(stats["quarantined_examples"] for stats in rank_stats)
-        trained_per_gpu = [stats["trained_examples"] for stats in rank_stats]
-        batches_per_gpu = [stats["backward_batches"] for stats in rank_stats]
-        peak_fractions = [stats["peak_memory_fraction"] for stats in rank_stats]
-        allocator_fractions = [stats["allocator_memory_fraction"] for stats in rank_stats]
-        peak_percentages = [round(100.0 * fraction, 1) for fraction in peak_fractions]
-        allocator_percentages = [round(100.0 * fraction, 1) for fraction in allocator_fractions]
-        history = [{
-            "epoch": 1, **totals, "ratio_max": max_ratio,
-            "prefix_ratio_max": max_prefix_ratio,
-            "oom_quarantined_examples": quarantined_examples,
-            "grad_norm": grad_norm,
-        }]
-        setting_log_only(
-            f"[train-fast] trained examples/GPU={trained_per_gpu}; "
-            f"backward batches/GPU={batches_per_gpu}; final padded-token "
-            f"budgets/GPU={self._token_budgets}; peak memory/GPU="
-            f"{peak_percentages}%; allocator caps/GPU={allocator_percentages}%", flush=True)
-        print(f"[step {step_idx}] {cfg.advantage_mode} epoch 1/1: "
-              f"loss={totals['loss']:.6f} "
-              f"reference={reference_label} "
-              f"ratio={totals['ratio']:.6f} max={max_ratio:.6f} "
-              f"clipped={totals['clipped_fraction']:.1%} "
-              f"OOM-quarantined={quarantined_examples}", flush=True)
-        return {
-            "policy_updates": history,
-            "training_seconds": time.time() - started,
-            "training_parallel_gpus": self._world_size,
-            "fast_trained_examples_per_gpu": trained_per_gpu,
-            "fast_backward_batches_per_gpu": batches_per_gpu,
-            "fast_padded_token_budgets": list(self._token_budgets),
-            "fast_peak_memory_fraction": peak_fractions,
-            "fast_allocator_memory_fraction": allocator_fractions,
-            "oom_quarantined_examples": quarantined_examples,
-        }
-
-    def recover_spo_rs_overflow(self, examples, cfg, step_idx, overflow_state):
-        """Finish saved SPO-RS overflow without replaying completed gradients.
-
-        Normal gradients already stored in ``overflow_state`` are never
-        replayed. Remaining trajectories are work-stolen by all replicas. A
-        trajectory that exhausts card memory may use the shared host-RAM
-        admission gate; successful gradients are reduced once and atomically
-        merged into the durable checkpoint. Cooperative recovery can finish the
-        residual trajectories on supported checkpoints.
-        """
-        from training.exact_overflow import supports_warm_overflow, complete_warm_overflow
-        if supports_warm_overflow(cfg):
-            return complete_warm_overflow(self, examples, cfg, step_idx, overflow_state)
-
-        import torch
-        from training.fast_distributed import (
-            broadcast_trainable_parameters, local_spo_rs_update,
-            reduce_trainable_gradients,
-        )
-
-        if not _uses_replayable_policy_update(getattr(cfg, "advantage_mode", "")):
-            raise ValueError("exact overflow recovery requires a replayable policy objective")
-        if self._closed or not self._workers_idle:
-            raise RuntimeError("process trainer is not idle for exact overflow recovery")
-        if self._offloaded:
-            print(
-                f"[{self._process_label}] restoring {self._world_size} "
-                "process trainers for exact overflow recovery",
-                flush=True,
-            )
-            self.restore_after_generation()
-
-        _validate_precomputed_exact_gradients(self.model, overflow_state, step_idx)
-        requested_keys = {tuple(int(value) for value in example["_overlap_key"]) for example in examples}
-        remaining_keys = {tuple(int(value) for value in key) for key in overflow_state.get("remaining_keys", ())}
-        if not requested_keys or requested_keys != remaining_keys:
-            raise RuntimeError(
-                "replicated exact-overflow inputs do not match the durable "
-                f"remaining keys: inputs={len(requested_keys)}, "
-                f"remaining={len(remaining_keys)}")
-
-        started = time.time()
-        recovery_cfg = SimpleNamespace(**dict(vars(cfg)))
-        recovery_cfg._exact_replica_force_activation_offload = True
-        queued_examples = self._queue_examples(examples, weighted_offload=True)
-        print(
-            f"[recovery] step {step_idx}: dispatching "
-            f"{len(queued_examples)} saved oversized trajectories across "
-            f"{self._world_size} GPU replicas. CPU activation admission "
-            f"shares a {self._activation_offload_budget_gib:.0f}-GiB RAM budget "
-            "across every rank whose current trajectory fits",
-            flush=True,
-        )
-        self.model.zero_grad(set_to_none=True)
-        self.optimizer.zero_grad(set_to_none=True)
-        self._workers_idle = False
-        for rank in range(1, self._world_size):
-            self._command_queues[rank].put({
-                "kind": "train_spo_rs",
-                "step_cfg": dict(vars(recovery_cfg)),
-                "token_budget": self._token_budgets[rank],
-                "memory_fraction": self._memory_fraction,
-                "defer_exact_oom": True,
-            })
-
-        try:
-            local_stats = local_spo_rs_update(
-                self.backend, self.model, self.tokenizer, (), recovery_cfg, 0,
-                self._token_budgets[0],
-                memory_fraction=self._memory_fraction,
-                work_queue=self._work_queue,
-                activation_offload_semaphore=(self._activation_offload_semaphore),
-                defer_exact_oom=True,
-            )
-            child_messages = self._collect_event("computed", range(1, self._world_size))
-            rank_stats = [local_stats] + [child_messages[rank]["stats"] for rank in range(1, self._world_size)]
-            accounted_examples = sum(
-                int(stats["trained_examples"])
-                + int(stats["quarantined_examples"])
-                + int(stats.get("deferred_examples", 0))
-                for stats in rank_stats
-            )
-            if accounted_examples != len(queued_examples):
-                raise RuntimeError(
-                    "replicated exact-overflow queue lost or duplicated "
-                    f"work: accounted for {accounted_examples}/"
-                    f"{len(queued_examples)} trajectories")
-
-            deferred_keys = {
-                (int(key[0]), int(key[1]))
-                for stats in rank_stats
-                for key in stats.get("deferred_keys", ())
-            }
-            deferred_count = sum(int(stats.get("deferred_examples", 0)) for stats in rank_stats)
-            quarantined_count = sum(int(stats["quarantined_examples"]) for stats in rank_stats)
-            trained_count = sum(int(stats["trained_examples"]) for stats in rank_stats)
-            if (deferred_count != len(deferred_keys)
-                    or not deferred_keys.issubset(requested_keys)
-                    or quarantined_count):
-                raise RuntimeError(
-                    "replicated exact-overflow recovery produced invalid "
-                    "trajectory accounting: "
-                    f"trained={trained_count}, deferred={deferred_count}, "
-                    f"unique deferred={len(deferred_keys)}, "
-                    f"quarantined={quarantined_count}")
-            successful_keys = requested_keys - deferred_keys
-            if trained_count != len(successful_keys):
-                raise RuntimeError(
-                    "replicated exact-overflow successful-key accounting "
-                    f"changed: trained={trained_count}, "
-                    f"keys={len(successful_keys)}")
-            metric_keys = (
-                "loss", "policy_loss", "kl_estimate",
-                "ratio", "clipped_fraction",
-            )
-            wave_stats = {
-                "totals": {key: sum(float(stats["totals"][key]) for stats in rank_stats) for key in metric_keys},
-                "max_ratio": max(float(stats["max_ratio"]) for stats in rank_stats),
-                "max_prefix_ratio": max(float(stats["max_prefix_ratio"]) for stats in rank_stats),
-                "backward_batches": sum(int(stats["backward_batches"]) for stats in rank_stats),
-            }
-
-            # Workers reduce their local sums into rank 0, then wait at the
-            # parameter broadcast while rank 0 commits or applies the update.
-            for command_queue in self._command_queues.values():
-                command_queue.put({"kind": "finish_update"})
-            reduce_trainable_gradients(self.model, destination_rank=0)
-
-            update_error = None
-            overflow_error = None
-            grad_norm = None
-            try:
-                if successful_keys:
-                    _commit_exact_spo_rs_overflow_batch(
-                        self.model, overflow_state, step_idx,
-                        successful_keys, wave_stats,
-                        training_seconds=time.time() - started,
-                    )
-
-                # The durable checkpoint is now authoritative. Clear the
-                # just-reduced wave before materializing the complete saved
-                # gradient, otherwise successful recovery work is doubled.
-                self.model.zero_grad(set_to_none=True)
-                if deferred_keys:
-                    overflow_state["replica_offload_exhausted"] = True
-                    _write_exact_spo_rs_overflow_state(overflow_state)
-                    marker = _read_exact_sharded_recovery(self._exp_dir) or {}
-                    _write_exact_sharded_recovery(
-                        self._exp_dir, step_idx,
-                        marker.get("reason", "bounded replicated overflow recovery exhausted"),
-                        replica_offload_exhausted=True,
-                        remaining_deferred_keys=[list(key) for key in sorted(deferred_keys)],
-                    )
-                    overflow_error = ExactLongContextTrainingOOM(
-                        f"step {step_idx} retained "
-                        f"{len(successful_keys)} additional exact gradient(s) "
-                        f"but {len(deferred_keys)} trajectory/trajectories "
-                        "still exceed bounded replica activation offload")
-                else:
-                    _apply_precomputed_exact_gradients(self.model, overflow_state, step_idx)
-                    grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
-                        [parameter for parameter in self.model.parameters() if parameter.requires_grad],
-                        max_norm=_historical_grad_clip(cfg),
-                        error_if_nonfinite=True,
-                    )
-                    self.optimizer.step()
-                    grad_norm = float(grad_norm_tensor.item())
-            except BaseException as error:
-                update_error = error
-            finally:
-                self.model.zero_grad(set_to_none=True)
-                broadcast_trainable_parameters(self.model, source_rank=0)
-                self._collect_event("updated", range(1, self._world_size))
-                self._workers_idle = True
-            if update_error is not None:
-                raise update_error
-            if overflow_error is not None:
-                raise overflow_error
-        except BaseException:
-            if not self._workers_idle:
-                self._abort_workers()
-            raise
-
-        for rank, stats in enumerate(rank_stats):
-            self._token_budgets[rank] = max(1, int(stats["token_budget"]))
-        normal_stats = overflow_state.get("normal_stats", {})
-        overflow_stats = overflow_state.get("overflow_stats", {})
-        normal_totals = normal_stats.get("totals", {})
-        overflow_totals = overflow_stats.get("totals", {})
-        totals = {
-            key: (float(normal_totals.get(key, 0.0)) + float(overflow_totals.get(key, 0.0)))
-            for key in metric_keys
-        }
-        max_ratio = max(float(normal_stats.get("max_ratio", 0.0)), float(overflow_stats.get("max_ratio", 0.0)))
-        max_prefix_ratio = max(
-            float(normal_stats.get("max_prefix_ratio", 0.0)),
-            float(overflow_stats.get("max_prefix_ratio", 0.0)),
-        )
-        trained_per_gpu = [int(stats["trained_examples"]) for stats in rank_stats]
-        batches_per_gpu = [int(stats["backward_batches"]) for stats in rank_stats]
-        history = [{
-            "epoch": 1,
-            **totals,
-            "ratio_max": max_ratio,
-            "prefix_ratio_max": max_prefix_ratio,
-            "oom_quarantined_examples": 0,
-            "grad_norm": grad_norm,
-        }]
-        print(
-            f"[{self._process_label}] exact overflow trained examples/GPU="
-            f"{trained_per_gpu}; backward batches/GPU={batches_per_gpu}; "
-            f"final padded-token budgets/GPU={self._token_budgets}",
-            flush=True,
-        )
-        print(
-            f"[step {step_idx}] {cfg.advantage_mode} epoch 1/1: "
-            f"loss={totals['loss']:.6f} "
-            f"reference={'on' if uses_ttt_policy_loss(cfg.advantage_mode) and cfg.kl_penalty_coef else 'off'} "
-            f"ratio={totals['ratio']:.6f} max={max_ratio:.6f} "
-            f"clipped={totals['clipped_fraction']:.1%} "
-            "OOM-quarantined=0 (RAM-bounded replicated exact overflow recovery)",
-            flush=True,
-        )
-        return {
-            "policy_updates": history,
-            "training_seconds": (
-                float(normal_stats.get("training_seconds", 0.0))
-                + float(overflow_stats.get("training_seconds", 0.0))),
-            "training_parallel_gpus": self._world_size,
-            "fast_trained_examples_per_gpu": trained_per_gpu,
-            "fast_backward_batches_per_gpu": batches_per_gpu,
-            "fast_padded_token_budgets": list(self._token_budgets),
-            "oom_quarantined_examples": 0,
-            "exact_overflow_reused_examples": int(normal_stats.get("trained_examples", 0))
-                + len(overflow_state.get("completed_keys", ()))
-                - len(successful_keys),
-            "exact_overflow_replica_examples": len(successful_keys),
-            "exact_overflow_sharded_examples": 0,
-        }
 
     def begin_entropic_overlap(self, cfg, step_idx):
         """Start a streaming entropic backward before CPU evaluation ends."""
@@ -2157,7 +1431,7 @@ class ProcessDistributedTrainer:
                 try:
                     grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
                         [parameter for parameter in self.model.parameters() if parameter.requires_grad],
-                        max_norm=_historical_grad_clip(cfg), error_if_nonfinite=True)
+                        max_norm=math.inf, error_if_nonfinite=True)
                     self.optimizer.step()
                     grad_norm = float(grad_norm_tensor.item())
                 except BaseException as error:
@@ -2227,256 +1501,10 @@ class ProcessDistributedTrainer:
             "oom_quarantined_examples": quarantined_examples,
         }
 
-    def begin_spo_rs_overlap(self, cfg, step_idx):
-        """Start exact clipped SPO-RS backward while CPU evaluation runs."""
-        from concurrent.futures import ThreadPoolExecutor
-        from training.fast_distributed import local_spo_rs_update
-
-        if not _uses_reward_history(getattr(cfg, "advantage_mode", "")):
-            raise ValueError("streaming historical overlap requires a historical advantage mode")
-        if self._closed or not self._workers_idle:
-            raise RuntimeError("process trainer is not idle for an SPO-RS overlap update")
-        if self._spo_rs_overlap is not None:
-            raise RuntimeError("an SPO-RS overlap update is already active")
-        if self._entropic_overlap is not None:
-            raise RuntimeError("an entropic overlap update is already active")
-        if self._offloaded:
-            print(f"[{self._process_label}] restoring {self._world_size} "
-                  "process trainers while CPU evaluation continues",
-                  flush=True)
-            self.restore_after_generation()
-
-        self.model.zero_grad(set_to_none=True)
-        self.optimizer.zero_grad(set_to_none=True)
-        self._workers_idle = False
-        for rank in range(1, self._world_size):
-            self._command_queues[rank].put({
-                "kind": "train_spo_rs",
-                "step_cfg": dict(vars(cfg)),
-                "token_budget": self._token_budgets[rank],
-                "memory_fraction": self._memory_fraction,
-                "defer_exact_oom": True,
-            })
-
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spo-rs-rank0-overlap")
-        state = {
-            "overflow_examples": {},
-            "step_idx": int(step_idx),
-            "started_at": time.time(),
-            "computed_at": None,
-            "executor": executor,
-            "future": None,
-            "queued_examples": 0,
-            "scheduled_keys": set(),
-            "supplied_old": 0,
-            "sealed": False,
-        }
-        future = executor.submit(
-            local_spo_rs_update,
-            self.backend, self.model, self.tokenizer, (), cfg, 0,
-            self._token_budgets[0],
-            memory_fraction=self._memory_fraction,
-            work_queue=self._work_queue,
-            activation_offload_semaphore=(self._activation_offload_semaphore),
-            defer_exact_oom=True)
-        state["future"] = future
-
-        def _record_completion(_future):
-            state["computed_at"] = time.time()
-
-        future.add_done_callback(_record_completion)
-        self._spo_rs_overlap = state
-        return state
-
-    def queue_spo_rs_overlap(self, examples):
-        """Feed reward-complete SPO-RS trajectories to all free GPUs."""
-        state = self._spo_rs_overlap
-        if state is None or state["sealed"]:
-            raise RuntimeError("SPO-RS overlap queue is not open")
-        if any(example.get("advantage") is None for example in examples):
-            raise RuntimeError("SPO-RS overlap cannot queue an unresolved advantage")
-        queued = self._queue_examples(examples, seal=False, announce=False)
-        state["queued_examples"] += len(queued)
-        state["supplied_old"] += sum(_valid_example_token_logprobs(example, "behavior_logprobs") for example in queued)
-        state["scheduled_keys"].update(example["_overlap_key"] for example in queued)
-        state["overflow_examples"].update((tuple(example["_overlap_key"]), example) for example in queued)
-        return len(queued)
-
-    def seal_spo_rs_overlap(self):
-        """Tell every clipped-policy GPU consumer the stream is complete."""
-        state = self._spo_rs_overlap
-        if state is None:
-            return
-        if not state["sealed"]:
-            for _ in range(self._world_size):
-                self._work_queue.put(None)
-            state["sealed"] = True
-
-    def finish_spo_rs_overlap(self, cfg, step_idx, expected_examples, *, apply_update=True):
-        """Reduce and apply the exact streamed SPO-RS gradients once."""
-        import torch
-        from training.fast_distributed import (broadcast_trainable_parameters, reduce_trainable_gradients)
-
-        state = self._spo_rs_overlap
-        if state is None:
-            raise RuntimeError("no SPO-RS overlap update is active")
-        self.seal_spo_rs_overlap()
-        expected_examples = int(expected_examples)
-        queued_examples = int(state["queued_examples"])
-        if apply_update and expected_examples != queued_examples:
-            raise RuntimeError(
-                "SPO-RS overlap final example count changed: "
-                f"queued={queued_examples}, final={expected_examples}")
-
-        try:
-            local_stats = state["future"].result()
-            child_messages = self._collect_event("computed", range(1, self._world_size))
-            # Rank 0 can finish before a longer worker. Record completion only
-            # after every GPU has drained the shared queue.
-            state["computed_at"] = time.time()
-            rank_stats = [local_stats] + [child_messages[rank]["stats"] for rank in range(1, self._world_size)]
-            accounted_examples = sum(
-                int(stats["trained_examples"])
-                + int(stats["quarantined_examples"])
-                + int(stats.get("deferred_examples", 0))
-                for stats in rank_stats)
-            if accounted_examples != queued_examples:
-                raise RuntimeError(
-                    "streaming SPO-RS queue lost or duplicated work: "
-                    f"accounted for {accounted_examples}/{queued_examples} "
-                    "examples")
-
-            deferred_examples = sum(int(stats.get("deferred_examples", 0)) for stats in rank_stats)
-            for command_queue in self._command_queues.values():
-                command_queue.put({
-                    "kind": "finish_update",
-                    "apply_update": bool(apply_update),
-                })
-
-            grad_norm = None
-            update_error = None
-            overflow_error = None
-            if apply_update:
-                reduce_trainable_gradients(self.model, destination_rank=0)
-                try:
-                    if deferred_examples:
-                        gradient_path, marker, deferred_keys, _normal_stats = (
-                            _save_exact_spo_rs_overflow(
-                                self._exp_dir, step_idx, self.model,
-                                rank_stats,
-                                normal_train_seconds=max(0.0, state["computed_at"] - state["started_at"])))
-                        longest = max(
-                            (int(length) for stats in rank_stats for length in stats.get("deferred_token_lengths", ())),
-                            default=0)
-                        print(
-                            f"[train-overflow] step {step_idx}: retained "
-                            f"exact gradients for "
-                            f"{queued_examples - deferred_examples}/"
-                            f"{queued_examples} trajectories; routing only "
-                            f"{deferred_examples} oversized trajectory/"
-                            "trajectories to cooperative GPU overflow "
-                            f"(longest={longest} tokens, "
-                            f"state={gradient_path.name}, "
-                            f"marker={marker.name})",
-                            flush=True,
-                        )
-                        overflow_error = ExactLongContextTrainingOOM(
-                            f"step {step_idx} deferred "
-                            f"{len(deferred_keys)} exact trajectory/"
-                            "trajectories to the selective multi-GPU "
-                            "overflow lane")
-                    else:
-                        grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
-                            [parameter for parameter in self.model.parameters() if parameter.requires_grad],
-                            max_norm=_historical_grad_clip(cfg),
-                            error_if_nonfinite=True)
-                        self.optimizer.step()
-                        grad_norm = float(grad_norm_tensor.item())
-                except BaseException as error:
-                    update_error = error
-                finally:
-                    self.model.zero_grad(set_to_none=True)
-                    broadcast_trainable_parameters(self.model, source_rank=0)
-            else:
-                self.model.zero_grad(set_to_none=True)
-                self.optimizer.zero_grad(set_to_none=True)
-
-            self._collect_event("updated", range(1, self._world_size))
-            self._workers_idle = True
-            if update_error is not None:
-                raise update_error
-        except BaseException:
-            self._workers_idle = False
-            self._abort_workers()
-            raise
-        finally:
-            state["executor"].shutdown(wait=True, cancel_futures=False)
-            self._spo_rs_overlap = None
-
-        if overflow_error is not None:
-            from training.exact_overflow import supports_warm_overflow, complete_warm_overflow
-            if supports_warm_overflow(cfg):
-                return complete_warm_overflow(
-                    self, list(state["overflow_examples"].values()), cfg,
-                    step_idx, _load_exact_spo_rs_overflow(self._exp_dir, step_idx))
-            raise overflow_error
-
-        for rank, stats in enumerate(rank_stats):
-            self._token_budgets[rank] = max(1, int(stats["token_budget"]))
-        if not apply_update:
-            return {}
-
-        metric_keys = (
-            "loss", "policy_loss", "kl_estimate",
-            "ratio", "clipped_fraction",
-        )
-        totals = {key: sum(float(stats["totals"][key]) for stats in rank_stats) for key in metric_keys}
-        max_ratio = max(float(stats["max_ratio"]) for stats in rank_stats)
-        max_prefix_ratio = max(float(stats["max_prefix_ratio"]) for stats in rank_stats)
-        quarantined_examples = sum(int(stats["quarantined_examples"]) for stats in rank_stats)
-        trained_per_gpu = [int(stats["trained_examples"]) for stats in rank_stats]
-        batches_per_gpu = [int(stats["backward_batches"]) for stats in rank_stats]
-        peak_fractions = [float(stats["peak_memory_fraction"]) for stats in rank_stats]
-        allocator_fractions = [float(stats["allocator_memory_fraction"]) for stats in rank_stats]
-        peak_percentages = [round(100.0 * fraction, 1) for fraction in peak_fractions]
-        allocator_percentages = [round(100.0 * fraction, 1) for fraction in allocator_fractions]
-        completed_at = state["computed_at"] or time.time()
-        elapsed = max(0.0, completed_at - state["started_at"])
-        history = [{
-            "epoch": 1, **totals, "ratio_max": max_ratio,
-            "prefix_ratio_max": max_prefix_ratio,
-            "oom_quarantined_examples": quarantined_examples,
-            "grad_norm": grad_norm,
-        }]
-        setting_log_only(
-            f"[{self._process_label}] trained examples/GPU={trained_per_gpu}; "
-            f"backward batches/GPU={batches_per_gpu}; final padded-token "
-            f"budgets/GPU={self._token_budgets}; peak memory/GPU="
-            f"{peak_percentages}%; allocator caps/GPU={allocator_percentages}%", flush=True)
-        print(f"[step {step_idx}] {cfg.advantage_mode} epoch 1/1: "
-              f"loss={totals['loss']:.6f} "
-              f"reference={'on' if cfg.advantage_mode == 'hybrid' and cfg.kl_penalty_coef else 'off'} "
-              f"ratio={totals['ratio']:.6f} max={max_ratio:.6f} "
-              f"clipped={totals['clipped_fraction']:.1%} "
-              f"OOM-quarantined={quarantined_examples} "
-              "(forward/backward overlapped CPU evaluation)", flush=True)
-        return {
-            "policy_updates": history,
-            "training_seconds": elapsed,
-            "training_parallel_gpus": self._world_size,
-            "training_overlapped_evaluation": True,
-            "fast_trained_examples_per_gpu": trained_per_gpu,
-            "fast_backward_batches_per_gpu": batches_per_gpu,
-            "fast_padded_token_budgets": list(self._token_budgets),
-            "fast_peak_memory_fraction": peak_fractions,
-            "fast_allocator_memory_fraction": allocator_fractions,
-            "oom_quarantined_examples": quarantined_examples,
-        }
 
     def train_policy(self, examples, cfg, step_idx):
         """Run the shared TTT loss for entropic and Hinge on every replica."""
         import torch
-        from training.hybrid import reference_logprob_mean
         from training.fast_distributed import (broadcast_trainable_parameters,
                                       local_policy_update,
                                       reduce_trainable_gradients)
@@ -2565,7 +1593,7 @@ class ProcessDistributedTrainer:
         try:
             grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
                 [parameter for parameter in self.model.parameters() if parameter.requires_grad],
-                max_norm=_historical_grad_clip(cfg), error_if_nonfinite=True)
+                max_norm=math.inf, error_if_nonfinite=True)
             self.optimizer.step()
             grad_norm = float(grad_norm_tensor.item())
         except BaseException as error:
@@ -2799,16 +1827,6 @@ class ProcessDistributedTrainer:
                 state["executor"].shutdown(wait=True, cancel_futures=False)
                 self._entropic_overlap = None
 
-        if self._spo_rs_overlap is not None:
-            state = self._spo_rs_overlap
-            self.seal_spo_rs_overlap()
-            try:
-                state["future"].result()
-            except Exception:
-                pass
-            finally:
-                state["executor"].shutdown(wait=True, cancel_futures=False)
-                self._spo_rs_overlap = None
 
         if (not self._workers_idle or not self._dist_initialized or self._dead_workers(range(1, self._world_size))):
             self._abort_workers()

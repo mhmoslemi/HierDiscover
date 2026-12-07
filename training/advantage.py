@@ -1,14 +1,10 @@
-"""Adaptive-beta, leave-one-out entropic advantages for discovery training.
-
-SPO-RS uses its separate run-wide value tracker in spo_rs.py.
-"""
+"""Adaptive-beta, leave-one-out entropic advantages for discovery training."""
 
 import math
 import numpy as np
 
 
 ENTROPIC_KL_BUDGET = math.log(2)
-INVARIANT_LOGIT_CAP = 10.0
 
 
 def _bisect_kl(kl_at, budget, hi, iterations):
@@ -80,68 +76,3 @@ def entropic_adaptive_advantages(
     w = e / (Z_loo + eps)
     advantages = w - 1.0
     return advantages.numpy(), float(beta.item())
-
-
-def capped_weighted_tilt(scaled_rewards, probabilities):
-    """Fit the tilt on centered, range-scaled rewards with a fixed logit cap."""
-    def statistics(theta):
-        logits = theta * scaled_rewards
-        weights = probabilities * np.exp(logits)
-        total = float(weights.sum())
-        log_partition = math.log(total)
-        kl = float(np.sum(weights * logits)) / total - log_partition
-        return log_partition, max(0.0, kl)
-
-    theta = INVARIANT_LOGIT_CAP
-    log_partition, kl = statistics(theta)
-    if kl > ENTROPIC_KL_BUDGET:
-        theta, _ = _bisect_kl(lambda value: statistics(value)[1], ENTROPIC_KL_BUDGET, theta, 60)
-        log_partition, kl = statistics(theta)
-    return theta, log_partition, kl
-
-
-def invariant_group_advantages(rewards):
-    """Leave-one-out advantages using the uniform version of the capped tilt."""
-    if rewards.size < 2:
-        return np.zeros_like(rewards), 0.0, 0.0, 0.0
-    center = float(rewards.max())
-    span = center - float(rewards.min())
-    if not math.isfinite(span):
-        raise FloatingPointError("nonfinite invariant reward range")
-    if span == 0.0:
-        return np.zeros_like(rewards), 0.0, 0.0, 0.0
-    scaled = (rewards - center) / span
-    probabilities = np.full(rewards.size, 1.0 / rewards.size)
-    theta, _, kl = capped_weighted_tilt(scaled, probabilities)
-    logits = theta * scaled
-    weights = np.exp(logits)
-    sibling_mean = (weights.sum() - weights) / (rewards.size - 1)
-    return np.expm1(logits - np.log(sibling_mean)), theta, span, kl
-
-
-def decompose_advantages(log_rewards, group_size, log_history_mean):
-    """Blend the sibling and historical baselines by their estimated errors."""
-    rewards = np.exp(log_rewards).reshape(-1, group_size)
-    group_count = rewards.shape[0]
-    group_means = rewards.mean(axis=1)
-    within = float(np.var(rewards, axis=1, ddof=1).mean())
-    between = 0.0
-    if group_count > 1:
-        between = max(0.0, float(np.var(group_means, ddof=1)) - within / group_size)
-
-    drift = 0.0
-    if log_history_mean is None:
-        history_mean = (rewards.sum() - rewards) / (rewards.size - 1)
-    else:
-        history_mean = math.exp(log_history_mean)
-        drift = max(0.0, (float(group_means.mean()) - history_mean) ** 2
-                    - between / group_count - within / rewards.size)
-
-    historical_error = between + drift
-    sibling_error = within / (group_size - 1)
-    weight = historical_error / (historical_error + sibling_error) if historical_error else 0.0
-    sibling_mean = (rewards.sum(axis=1, keepdims=True) - rewards) / (group_size - 1)
-    baseline = weight * sibling_mean + (1.0 - weight) * history_mean
-    sibling = np.expm1(log_rewards - np.log(sibling_mean.ravel()))
-    applied = np.expm1(log_rewards - np.log(baseline.ravel()))
-    return sibling, applied, weight

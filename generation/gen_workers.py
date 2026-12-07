@@ -1496,10 +1496,9 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                     control_queue.put(
                         ("error", rank, command, detail))
             continue
-        if (isinstance(task, tuple) and len(task) in (2, 3)
+        if (isinstance(task, tuple) and len(task) == 2
                 and task[0] == "__score__"):
             score_jobs = task[1]
-            score_adapter_path = task[2] if len(task) == 3 else None
             if not score_jobs:
                 continue
             try:
@@ -1534,13 +1533,12 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                         ]
                     score_params.append(SamplingParams(**kwargs))
                     exact_limit.append(at_limit)
-                score_lora_request = _lora_request(score_adapter_path)
                 if async_engine:
                     async def _score_all():
                         async def _score_one(job_pos):
                             output = await _async_final_output(
                                 prompts[job_pos], score_params[job_pos],
-                                score_lora_request,
+                                None,
                                 _next_request_id("score"))
                             return job_pos, output
 
@@ -1566,7 +1564,7 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                     outputs = llm.generate(
                         prompts,
                         sampling_params=score_params,
-                        lora_request=score_lora_request,
+                        lora_request=None,
                         use_tqdm=False,
                     )
                 scored = []
@@ -1911,8 +1909,7 @@ class GenerationPool:
         self.vllm_staged_loading = bool(vllm_staged_loading)
         vllm_engine_options = dict(vllm_engine_options or {})
         if vllm_base_policy_only:
-            # Match the LoRA engine's native GPT-OSS kernels for exact
-            # consecutive-policy scoring after the first adapter update.
+            # Keep the base model on the same native GPT-OSS kernels as LoRA.
             vllm_engine_options.update(enable_lora=False, moe_backend="marlin")
             vllm_engine_options.pop("enable_moe_shared_loras", None)
             vllm_engine_options.pop("enable_mixed_moe_lora_format", None)
@@ -2716,16 +2713,15 @@ class GenerationPool:
                 self.shutdown()
 
     def score_token_logprobs(self, prompt_response_pairs, show_progress=True,
-                             adapter_path=None, require_complete=False,
+                             *, require_complete=False,
                              max_retries=None):
-        """Score observed response tokens with the base model or one LoRA.
+        """Score observed response tokens with the fixed base model.
 
-        Calls are length-balanced over the already-awake engines. Omitting
-        ``adapter_path`` scores the fixed base model. A failed engine is
+        Calls are length-balanced over the already-awake engines. A failed engine is
         discarded, reloaded, and assigned only the still-missing trajectories.
         Results align with prompt_response_pairs; None marks an optional input
         that must fall back to HF. ``require_complete`` instead makes any
-        irrecoverable omission fatal, as required for SPO-RS policy KL.
+        irrecoverable omission fatal when exact reference scores are required.
         """
         if self.backend != "vllm":
             raise RuntimeError("token scoring is only available on vLLM pools")
@@ -2749,9 +2745,7 @@ class GenerationPool:
         if not scorable:
             return scores
 
-        score_label = ("vllm policy logprobs" if adapter_path is not None
-                       else "vllm reference logprobs")
-        bar = (make_progress_bar(len(pairs), desc=score_label)
+        bar = (make_progress_bar(len(pairs), desc="vllm reference logprobs")
                if show_progress else None)
         if bar is not None and skipped:
             bar.update(len(skipped))
@@ -2782,7 +2776,7 @@ class GenerationPool:
             failed_workers = set()
             for worker in waiting:
                 self.task_queues[worker].put(
-                    ("__score__", worker_jobs[worker], adapter_path))
+                    ("__score__", worker_jobs[worker]))
 
             while waiting:
                 try:
@@ -3325,10 +3319,10 @@ class PhasedVLLMGenerationPool:
         return pool.generate_groups(prompts_by_group, group_size, adapter_path, *args, **kwargs)
 
     def score_token_logprobs(self, prompt_response_pairs, show_progress=True,
-                             adapter_path=None, *args, **kwargs):
-        pool, adapter_path = self._pool_for_adapter(adapter_path)
+                             **kwargs):
+        pool, _ = self._pool_for_adapter(None)
         return pool.score_token_logprobs(prompt_response_pairs, show_progress,
-                                         adapter_path, *args, **kwargs)
+                                         **kwargs)
 
     def release_for_training(self, trainer):
         """Restore each trainer group as its coder engines release the GPUs."""

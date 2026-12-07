@@ -5,18 +5,15 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 from types import SimpleNamespace
 
 import yaml
 from config_validation import (
-    ADVANTAGE_MODES, COMMON_OPTIONAL_KEYS, COMMON_REQUIRED_KEYS, DEFAULT_EVAL_PROGRESS_INTERVAL_S,
-    HINGE_MODE, LEGACY_CODER_CAP_KEY,
-    HYBRID_INVARIANT_MODE, INVARIANT_ADVANTAGE_MODES, SPO_RS_INVARIANT_MODE,
-    LLM_CRITIC_MODE, PARENT_SELECTION_MODES, RETIRED_BATCH_GROWTH_KEYS, RETIRED_TRAINER_KEYS,
-    UPSTREAM_ARCHIVE_PROBLEMS, reject_retired_coder_cap, retired_search_keys,
-    uses_hybrid_policy_loss, uses_ttt_policy_loss,
-    validate_hybrid_weight, validate_problem_config,
+    ADVANTAGE_MODES,
+    DEFAULT_EVAL_PROGRESS_INTERVAL_S,
+    PARENT_SELECTION_MODES,
+    UPSTREAM_ARCHIVE_PROBLEMS,
+    validate_problem_config,
 )
 from runtime.hardware_profiles import (
     HOPPER_GPU_MEMORY_GIB, generation_cpu_ids, hardware_profile, local_checkpoint,
@@ -28,126 +25,33 @@ from models.coder_profiles import (
     PACKED_GPT_OSS_PROFILES, _apply_coder_model_profile, _model_basename,
     _resolve_coder_token_limits,
 )
-from training.exact_overflow import (
-    _clear_exact_sharded_recovery, _infer_exact_sharded_recovery, _read_exact_sharded_recovery,
-    _write_exact_sharded_recovery, supports_warm_overflow,
-)
-from training.hybrid import DEFAULT_SPO_WEIGHT, DEFAULT_TTT_WEIGHT
-
-
-SPO_RS_BETA_DEFAULT = 2.0
-SPO_RS_D_HALF_DEFAULT = 0.06
-SPO_RS_RHO_MIN_DEFAULT = 0.875
-SPO_RS_RHO_MAX_DEFAULT = 0.96
-SPO_RS_CLIP_EPSILON_DEFAULT = 0.2
-SPO_RS_CLIP_EPSILON_LOW_DEFAULT = 0.2
-SPO_RS_CLIP_EPSILON_HIGH_DEFAULT = 0.35
-
-
-def _is_spo_rs_mode(mode):
-    return str(mode).lower() in ("spo-rs", SPO_RS_INVARIANT_MODE)
-
-
-def _uses_clipped_policy_loss(mode):
-    return _is_spo_rs_mode(mode)
-
-
-def _uses_reward_history(mode):
-    return str(mode).lower() in ("spo-rs", "hybrid", *INVARIANT_ADVANTAGE_MODES)
-
-
-def _uses_replayable_policy_update(mode):
-    return _uses_reward_history(mode) or uses_hybrid_policy_loss(mode)
 
 
 def _normalize_saved_advantage_config(saved):
-    """Migrate retained policy controls without reactivating removed objectives."""
+    """Normalize and validate the saved advantage mode."""
     saved = dict(saved)
     mode = str(saved.get("advantage_mode") or "entropic").lower()
-    if mode not in ADVANTAGE_MODES or saved.get("binary_coder_training", False):
+    if mode not in ADVANTAGE_MODES:
         raise ValueError(
             'saved run uses an unsupported training objective. '
             f'Choose a run that used one of {ADVANTAGE_MODES}.')
     saved["advantage_mode"] = mode
-    if _is_spo_rs_mode(mode) and (
-            saved.get("spo_rs_adaptive_beta")
-            or saved.get("spo_rs_reward_shaping") not in (None, "exponential")):
-        raise ValueError("saved run uses retired adaptive SPO-RS reward shaping")
-    for key in RETIRED_TRAINER_KEYS:
-        saved.pop(key, None)
-    for key in list(saved):
-        if key.startswith(("rank_", "x_grpo_", "cvar_", "binary_coder_")):
-            saved.pop(key)
     return saved
 
 
 def _resolve_policy_options(merged):
     """Match coder sampling to the likelihood used by importance sampling."""
-    clipped = _uses_clipped_policy_loss(merged.get("advantage_mode"))
-    ttt_loss = uses_ttt_policy_loss(merged.get("advantage_mode"))
-    if clipped and int(merged["group_size"]) < 2:
-        raise ValueError("SPO-RS requires group_size >= 2")
-    if clipped or ttt_loss:
-        kl_coef = float(merged["kl_penalty_coef"])
-        if not math.isfinite(kl_coef) or kl_coef < 0.0:
-            raise ValueError("kl_penalty_coef must be finite and nonnegative")
-        if ttt_loss:
-            merged["kl_penalty_coef"] = kl_coef
-        if float(merged["temperature"]) != 1.0 or float(merged["top_p"]) != 1.0:
-            print("[config] full-policy training sets temperature=1 "
-                  "and top_p=1 to match its policy likelihood")
-        merged["temperature"] = 1.0
-        merged["top_p"] = 1.0
-        merged["sampling_top_k"] = 0
-        merged["sampling_min_p"] = 0.0
-
-
-def _resolve_spo_rs_options(merged):
-    mode = merged.get("advantage_mode")
-    if not _uses_reward_history(mode):
-        return
-
-    clipped = _is_spo_rs_mode(mode)
-    raw_clip_epsilon = merged.get("spo_rs_clip_epsilon")
-    defaults = {
-        "spo_rs_d_half": SPO_RS_D_HALF_DEFAULT,
-        "spo_rs_rho_min": SPO_RS_RHO_MIN_DEFAULT,
-        "spo_rs_rho_max": SPO_RS_RHO_MAX_DEFAULT,
-    }
-    if mode not in INVARIANT_ADVANTAGE_MODES:
-        defaults["spo_rs_beta"] = SPO_RS_BETA_DEFAULT
-    if clipped:
-        defaults["spo_rs_clip_epsilon"] = SPO_RS_CLIP_EPSILON_DEFAULT
-    for name, default in defaults.items():
-        raw = merged.get(name)
-        value = default if raw is None else float(raw)
-        if not math.isfinite(value):
-            raise ValueError(f"{name} must be finite")
-        merged[name] = value
-    if "spo_rs_beta" in defaults and merged["spo_rs_beta"] <= 0.0:
-        raise ValueError("spo_rs_beta must be positive")
-    if merged["spo_rs_d_half"] <= 0.0:
-        raise ValueError("spo_rs_d_half must be positive")
-    if not (0.0 < merged["spo_rs_rho_min"] <= merged["spo_rs_rho_max"] < 1.0):
-        raise ValueError("SPO-RS rho bounds must satisfy 0 < rho_min <= rho_max < 1")
-    if not clipped:
-        return
-    if not 0.0 < merged["spo_rs_clip_epsilon"] < 1.0:
-        raise ValueError("spo_rs_clip_epsilon must be in (0, 1)")
-    side_defaults = {
-        "low": SPO_RS_CLIP_EPSILON_LOW_DEFAULT,
-        "high": SPO_RS_CLIP_EPSILON_HIGH_DEFAULT,
-    }
-    for side, default in side_defaults.items():
-        name = f"spo_rs_clip_epsilon_{side}"
-        raw = merged.get(name)
-        if raw is None:
-            value = (merged["spo_rs_clip_epsilon"] if raw_clip_epsilon is not None else default)
-        else:
-            value = float(raw)
-        if not math.isfinite(value) or not 0.0 < value < 1.0:
-            raise ValueError(f"{name} must be finite and in (0, 1)")
-        merged[name] = value
+    kl_coef = float(merged["kl_penalty_coef"])
+    if not math.isfinite(kl_coef) or kl_coef < 0.0:
+        raise ValueError("kl_penalty_coef must be finite and nonnegative")
+    merged["kl_penalty_coef"] = kl_coef
+    if float(merged["temperature"]) != 1.0 or float(merged["top_p"]) != 1.0:
+        print("[config] full-policy training sets temperature=1 "
+              "and top_p=1 to match its policy likelihood")
+    merged["temperature"] = 1.0
+    merged["top_p"] = 1.0
+    merged["sampling_top_k"] = 0
+    merged["sampling_min_p"] = 0.0
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -157,7 +61,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    help="Problem name. Loads configs/<problem>.yaml unless --config "
                         "is given. Defaults to erdos. "
                         "One of: circle_packing, "
-                        "erdos, erdos-c4, ac1, ac2, denoising, gpu_mode.")
+                        "erdos, ac1, ac2, denoising, gpu_mode.")
     p.add_argument("--config", default=None, help="Explicit path to a YAML config (overrides the --problem lookup).")
     p.add_argument("--hardware-profile", type=hardware_profile, default=None,
                    metavar="{RTX6000,B200_full_ram,B300_full_ram,H100,H200}",
@@ -195,12 +99,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Run rollout, evaluation, and search/archive updates but "
              "skip training-only logprob scoring, backward passes, and "
              "optimizer updates entirely.")
-    p.add_argument(
-        "--isolate-eval", action="store_const", const=True, default=None,
-        help="Enable CPU isolation (on by default in the AC1, AC2, and Erdős presets). "
-             "AC1 uses one sandbox per exclusive CPU pair, or per core with eval_cpus: 1. Other isolated tasks "
-             "use one logical CPU per sandbox, with reward_workers setting "
-             "the concurrency per CPU.")
     p.add_argument("--generation-backend", choices=["hf", "vllm"], default=None,
                    help="Engine used by generation workers. Independent of the "
                         "differentiable training backend.")
@@ -246,36 +144,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    choices=list(ADVANTAGE_MODES), default=None,
                    help="Rollout advantage and policy loss. Hinge adjusts sibling "
                         "advantages against the best reward from completed steps.")
-    p.add_argument("--spo-rs-beta", type=float, default=None,
-                   help="Fixed coefficient and advantage divisor for spo-rs and hybrid "
-                        f"(default {SPO_RS_BETA_DEFAULT}).")
-    # Older supervisor commands can still resume an interrupted run.
-    p.add_argument("--hybrid-invariant-lambda", type=float, help=argparse.SUPPRESS)
-    p.add_argument("--hybrid-invariant-target-rms", type=float, help=argparse.SUPPRESS)
-    p.add_argument("--spo-rs-d-half", type=float, default=None,
-                   help="SPO-RS: policy-KL half-life D_half "
-                        f"(default {SPO_RS_D_HALF_DEFAULT}).")
-    p.add_argument("--spo-rs-rho-min", type=float, default=None,
-                   help="SPO-RS: minimum retained-history factor "
-                        f"(default {SPO_RS_RHO_MIN_DEFAULT}).")
-    p.add_argument("--spo-rs-rho-max", type=float, default=None,
-                   help="SPO-RS: maximum retained-history factor "
-                        f"(default {SPO_RS_RHO_MAX_DEFAULT}).")
-    p.add_argument("--spo-rs-clip-epsilon", type=float, default=None,
-                   help="SPO-RS: symmetric shorthand that sets both clipping "
-                        "distances unless a side is specified explicitly.")
-    p.add_argument("--spo-rs-clip-epsilon-low", type=float, default=None,
-                   help="SPO-RS: distance below ratio 1 "
-                        f"(default {SPO_RS_CLIP_EPSILON_LOW_DEFAULT}).")
-    p.add_argument("--spo-rs-clip-epsilon-high", type=float, default=None,
-                   help="SPO-RS: distance above ratio 1 "
-                        f"(default {SPO_RS_CLIP_EPSILON_HIGH_DEFAULT}).")
-    p.add_argument("--grad-clip", type=float, default=None)
-    p.add_argument(
-        "--train-examples-per-microbatch", type=int, default=None,
-        help="Maximum examples in one LoRA forward/backward call per GPU. "
-             "Examples are length-bucketed and may be split further to keep "
-             "the padded-token total within max_seq_length.")
     p.add_argument("--logprob-chunk", type=int, default=None,
                    help="Slice compute_token_logprobs over response positions "
                         "into chunks of at most this many tokens, bounding the "
@@ -296,14 +164,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    help="Max construction length stored per rollout meta. "
                         "0 disables saving it.")
     p.add_argument("--reward-workers", type=int, default=None,
-                   help="Normally, total reward-launcher threads (0 = auto). "
-                        "With --isolate-eval, concurrent sandbox processes per "
-                        "CPU (must be >= 1). Use 1 for any problem whose reward "
-                        "is a measured runtime.")
+                   help="Concurrent sandbox processes per CPU for isolated tasks "
+                        "(must be >= 1). Use 1 when the reward is a measured runtime.")
     p.add_argument("--eval-cpus", type=int, default=None,
-                   help="CPU threads available to each candidate evaluation. "
-                        "Auto reward-worker counts account for this value; "
-                        "--isolate-eval overrides it to one CPU per candidate.")
+                   help="CPU threads per evaluation for AC1, AC2, and Erdős. "
+                        "Other CPU tasks use one logical CPU per candidate.")
     p.add_argument("--training-gpu-id", type=int, default=None,
                    help="Assert the training id derived from AVAILABLE_GPUS.")
     p.add_argument("--available-gpu-ids", type=str, default=None,
@@ -472,19 +337,11 @@ def load_config():
         saved = _normalize_saved_advantage_config(json.loads(saved_config_path.read_text()))
         if str(saved.get("problem_type", saved.get("problem", ""))).lower() == "ac1":
             reward_version = saved.get("ac1_reward_version")
-            if (reward_version != 1 and not (
-                    reward_version is None and uses_hybrid_policy_loss(saved.get("advantage_mode")))):
+            if (reward_version != 1 and True):
                 raise ValueError(
                     f"{saved_config_path}: incompatible AC1 reward scale; archive, frontier, and "
                     "training state cannot mix reward units. Resume on the original revision "
                     "or start a fresh run with the upstream reciprocal reward.")
-        reject_retired_coder_cap(saved, source=saved_config_path)
-        saved.pop(LEGACY_CODER_CAP_KEY, None)
-        if (saved.get("strategies") or saved.get("frozen_solver")
-                or (resume_dir / "frozen_solver").is_dir()):
-            raise ValueError(f"{saved_config_path}: retired search mode; resume on the original revision")
-        for key in retired_search_keys(saved):
-            saved.pop(key)
 
     # The launcher defaults to erdos. Direct Python calls use the same selection
     # when neither --config nor --problem is provided.
@@ -511,17 +368,6 @@ def load_config():
     ydict = yaml.safe_load(yaml_source) or {}
     if not isinstance(ydict, dict) or not ydict:
         raise ValueError(f"problem config must be a non-empty mapping: {cfg_path}")
-    reject_retired_coder_cap(ydict, source=cfg_path)
-    ydict.pop(LEGACY_CODER_CAP_KEY, None)
-    for key in RETIRED_BATCH_GROWTH_KEYS:
-        ydict.pop(key, None)
-    if saved and from_snapshot:
-        for key in RETIRED_TRAINER_KEYS:
-            ydict.pop(key, None)
-    # Old external configs may retain the retired repair-feature settings.
-    for key in list(ydict):
-        if key == "feedback" or key.startswith("feedback_"):
-            ydict.pop(key)
     validate_problem_config(
         ydict,
         source=cfg_path,
@@ -544,8 +390,7 @@ def load_config():
     # while --problem just selects the file). With no YAML, --problem is the key.
     merged["problem"] = ydict.get("problem", problem_name)
 
-    # 2) Saved config overlay. Retired feature keys are ignored so current runs
-    # can resume checkpoints written before those optional systems were removed.
+    # 2) Overlay recognized settings from the saved run.
     if saved:
         # Older runs stored the effective rollout base under model_name.
         saved_coder = saved.pop("model_name", None) or saved.get("coder_model_name")
@@ -556,16 +401,16 @@ def load_config():
         if saved_trainer and saved_trainer != saved_coder:
             raise ValueError("--resume requires a LoRA trained on the saved coder checkpoint")
         saved["coder_model_name"] = saved_coder
-        saved.pop("_max_seq_length_includes_memory_topup", None)
-        saved.pop("model_native_context_length", None)  # Retired diagnostic metadata.
-        for key in list(saved):
-            if (key == "memory" or key.startswith("memory_")
-                    or key == "feedback" or key.startswith("feedback_")
-                    or key.startswith("reranker_")
-                    or key in RETIRED_BATCH_GROWTH_KEYS):
-                saved.pop(key, None)
-        profile_explicit_keys.update(saved)
-        merged.update(saved)
+        resume_keys = set(merged) | {
+            _CLI_TO_CFG.get(action.dest, action.dest) for action in parser._actions
+        } | {
+            "gpt_oss_shared_lora", "ac1_reward_version", "ac1_archive_seed",
+            "ac1_ttt_rollouts", "rollout_prompt_revision", "evaluation_remotes",
+            "trimul_reward_points", "erdos_reward_anchors",
+        }
+        saved_options = {key: value for key, value in saved.items() if key in resume_keys}
+        profile_explicit_keys.update(saved_options)
+        merged.update(saved_options)
         # Older checkpoints must not inherit a new preset's seed resolutions.
         if merged.get("problem") == "erdos":
             merged["seed_min_points"] = saved.get("seed_min_points", 40)
@@ -581,7 +426,7 @@ def load_config():
             if key in ydict:
                 merged[key] = ydict[key]
         # An isolated launch preset specifies workers per CPU, including on resume.
-        if ydict.get("isolate_eval") and "reward_workers" in ydict:
+        if "reward_workers" in ydict:
             merged["reward_workers"] = ydict["reward_workers"]
         # A new YAML selector must not switch an old resumed run's search.
         from search.sampler import parent_selection_mode
@@ -601,10 +446,6 @@ def load_config():
         merged[key] = value
         if value != parser.get_default(arg_name):
             profile_explicit_keys.add(key)
-    # Drop obsolete SPO-RS options inherited from external or saved configs.
-    for key in merged.keys() - (COMMON_REQUIRED_KEYS | COMMON_OPTIONAL_KEYS):
-        if key.startswith("spo_rs_"):
-            merged.pop(key)
     # Disk parking is launch-local; do not inherit another machine's directory.
     merged["trainer_offload_dir"] = args.trainer_offload_dir
     from search.sampler import parent_selection_mode
@@ -612,11 +453,6 @@ def load_config():
     merged["uct"] = merged["parent_selection"] == "uct"
     if saved and merged["parent_selection"] != parent_selection_mode(saved):
         raise ValueError("parent_selection must match the saved run on resume")
-    if args.spo_rs_clip_epsilon is not None:
-        if args.spo_rs_clip_epsilon_low is None:
-            merged["spo_rs_clip_epsilon_low"] = args.spo_rs_clip_epsilon
-        if args.spo_rs_clip_epsilon_high is None:
-            merged["spo_rs_clip_epsilon_high"] = args.spo_rs_clip_epsilon
     # Trainer/evaluator modes are launch-scoped.
     task_revision = {
         "erdos": "-erdos-evaluator",
@@ -645,19 +481,12 @@ def load_config():
         merged.pop("ac1_archive_seed", None)
         merged.pop("ac1_ttt_rollouts", None)
     merged["fused_long_attention"] = bool(args.fused_long_attention)
-    merged.pop("measure_entropy", None)
     merged["no_train"] = bool(args.no_train)
-    merged["isolate_eval"] = bool(args.isolate_eval or ydict.get("isolate_eval"))
     merged["local_eval_workers"] = ydict.get("local_eval_workers")
-    if "cpu_pool_eval" in ydict:
-        merged["cpu_pool_eval"] = ydict["cpu_pool_eval"]
-    else:
-        merged.pop("cpu_pool_eval", None)
     from runtime.evaluation_config import configure_evaluation
     configure_evaluation(merged, ydict, saved, args, resume_dir)
     merged["eval_progress_interval_s"] = ydict.get(
         "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
-    merged.pop("coder_retry", None)
     coder_name = merged.get("coder_model_name")
     if not isinstance(coder_name, str) or not coder_name.strip():
         raise ValueError("coder_model_name must be a non-empty checkpoint name or path")
@@ -704,34 +533,10 @@ def load_config():
                          os.environ.get("TTT_LAUNCH_ADVANTAGE_DEFAULT", "entropic")).lower()
     if advantage_mode not in ADVANTAGE_MODES:
         raise ValueError(f"advantage_mode must be one of {ADVANTAGE_MODES}")
-    if advantage_mode == LLM_CRITIC_MODE and generation_backend != "vllm":
-        raise ValueError("llm-critic requires vLLM generation for the shared-GPU handoff")
     merged["advantage_mode"] = advantage_mode
     saved_mode = str(saved.get("advantage_mode") or "entropic").lower()
-    hybrid_loss = uses_hybrid_policy_loss(advantage_mode)
-    if saved and advantage_mode != saved_mode and (
-            HINGE_MODE in (advantage_mode, saved_mode)
-            or hybrid_loss or uses_hybrid_policy_loss(saved_mode)
-            or advantage_mode in INVARIANT_ADVANTAGE_MODES or saved_mode in INVARIANT_ADVANTAGE_MODES):
+    if saved and advantage_mode != saved_mode:
         raise ValueError(f"Resume this run with its saved advantage mode ({saved_mode}) and reward scale")
-    merged.pop("hybrid_invariant_lambda", None)
-    merged.pop("hybrid_invariant_target_rms", None)
-    if advantage_mode in ("hybrid", HYBRID_INVARIANT_MODE):
-        if advantage_mode == "hybrid" and saved and "hybrid_spo_weight" not in saved:
-            raise ValueError("Start a fresh hybrid run to use the new advantage formula")
-        weight_source = saved_config_path if saved else cfg_path
-        for key, default in (("hybrid_ttt_weight", DEFAULT_TTT_WEIGHT),
-                             ("hybrid_spo_weight", DEFAULT_SPO_WEIGHT)):
-            weight = (saved or merged).get(key, default)
-            validate_hybrid_weight(key, weight, source=weight_source)
-            merged[key] = float(weight)
-    if uses_ttt_policy_loss(advantage_mode):
-        merged["grad_clip"] = 0.0
-    if hybrid_loss:
-        if not saved and args.kl_penalty_coef is None:
-            merged["kl_penalty_coef"] = 0.1
-        if saved and float(merged["kl_penalty_coef"]) != float(saved["kl_penalty_coef"]):
-            raise ValueError(f"{advantage_mode} resume requires the saved reference KL coefficient")
     # Use zero in config to disable top-k filtering in both backends.
     merged["sampling_top_k"] = 0
     if "min_p" in merged:
@@ -739,7 +544,6 @@ def load_config():
     else:
         merged.setdefault("sampling_min_p", None)
     _resolve_policy_options(merged)
-    _resolve_spo_rs_options(merged)
     raw_tp = merged["vllm_tensor_parallel_size"]
     tp = (0 if str(raw_tp or '').strip().lower() in ('', 'auto') else int(raw_tp))
     pp = int(merged["vllm_pipeline_parallel_size"] or 1)
@@ -779,20 +583,8 @@ def load_config():
     available_gpu_ids = parse_gpu_ids(inventory_value, field=inventory_source)
     roles = allocate_gpu_roles(
         available_gpu_ids, merged["problem"], merged.get("problem_type"))
-    os_scheduled_cpu_evaluation = not roles.gpu_problem and (
-        merged.get("cpu_pool_eval", False) or merged["hardware_profile"] == "H100")
-    if merged["isolate_eval"] and roles.gpu_problem:
-        if str(merged.get("problem_type") or "").lower() == "trimul":
-            # run.sh enables CPU isolation for ordinary problems. TriMul has
-            # its own per-GPU benchmark evaluator, so ignore only that default.
-            merged["isolate_eval"] = False
-            print("[config] TriMul uses its per-GPU benchmark evaluator; "
-                  "ignoring run.sh --isolate-eval")
-        else:
-            raise ValueError(
-                "--isolate-eval is for CPU sandbox problems; gpu_mode uses "
-                "its dedicated serialized GPU benchmark evaluator")
-    if merged["isolate_eval"]:
+    os_scheduled_cpu_evaluation = not roles.gpu_problem and merged["hardware_profile"] == "H100"
+    if not roles.gpu_problem:
         if merged["problem"] == "ac1":
             if merged.get("eval_cpus") != 1:
                 merged["eval_cpus"] = 2
@@ -800,17 +592,12 @@ def load_config():
         if not os_scheduled_cpu_evaluation and merged["evaluation"]["local"]:
             if int(merged.get('reward_workers', 0) or 0) < 1:
                 raise ValueError(
-                    "--isolate-eval requires reward_workers >= 1; in this mode "
+                    "Isolated evaluation requires reward_workers >= 1; "
                     "reward_workers is the concurrent process count per CPU")
             # Fail before model loading when the host cannot enforce affinity.
             _isolated_evaluation_cpu_ids()
     training_gpu_id = roles.training
     gpu_ids = roles.generation
-    if advantage_mode == LLM_CRITIC_MODE:
-        from training.critic_step import CRITIC_WORKERS
-
-        if len(gpu_ids) < CRITIC_WORKERS:
-            raise ValueError(f"llm-critic requires {CRITIC_WORKERS} rollout GPUs, one per worker")
     # Training and rollout phases alternate residency, so every rollout card
     # can also hold a shard of the trainable model. In gpu_mode the exclusive
     # evaluation card is absent from roles.generation and remains untouched.
@@ -904,39 +691,6 @@ def load_config():
                 "Training requires vLLM generation and at least one training GPU "
                 "with an HF LoRA or packed-MXFP4 GPT-OSS Unsloth replica on each GPU.")
 
-    if (resume_dir is not None and os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") == "1"
-            and not merged["no_train"]
-            and _uses_replayable_policy_update(advantage_mode)):
-        recovery = _read_exact_sharded_recovery(resume_dir)
-        if recovery is not None:
-            step = int(recovery["step"])
-            summary = resume_dir / f"step{step:02d}" / f"step{step:02d}.summary.json"
-            if summary.is_file():
-                _clear_exact_sharded_recovery(resume_dir)
-                recovery = None
-                print("[recovery] cleared exact-overflow state for an already checkpointed step")
-        if recovery is None:
-            recovery = _infer_exact_sharded_recovery(resume_dir)
-            if recovery is not None:
-                _write_exact_sharded_recovery(resume_dir, recovery["step"], recovery["reason"])
-        if recovery is not None:
-            step = int(recovery["step"])
-            if not recovery.get("overflow_gradient_file"):
-                merged["_exact_replica_capture_step"] = step
-                failed_length = re.search(r"(\d+)-token rollout", str(recovery.get("reason", "")))
-                if failed_length is not None:
-                    merged["_exact_replica_overflow_min_tokens"] = max(1, int(failed_length.group(1)) - 16)
-                print("[recovery] replaying only backward for the saved step on the GPU replicas")
-            elif supports_warm_overflow(SimpleNamespace(**merged)):
-                merged["_exact_inprocess_recovery_step"] = step
-                print("[recovery] saved overflow gradients will finish on the process trainer")
-            elif not recovery.get("replica_offload_exhausted", False):
-                merged["_exact_replica_recovery_step"] = step
-                print("[recovery] retrying only deferred trajectories with bounded replica activation offload")
-            else:
-                raise ValueError(
-                    "Exact SPO-RS overflow exhausted replica recovery. Cooperative recovery "
-                    "requires unquantized HF training. The unfinished step and gradients are saved.")
 
     # Consume every rollout GPU. Prefer compatible TP replicas for throughput.
     # If a complete model plus one full-context request would not fit per
@@ -955,12 +709,6 @@ def load_config():
         known_heads = detect_attention_heads(coder_name)
         layout = derive_vllm_parallel_layout(
             merged, roles, memory, known_heads, model_name=coder_name)
-        if (merged["hardware_profile"] in HOPPER_GPU_MEMORY_GIB
-                and advantage_mode == LLM_CRITIC_MODE
-                and layout.tensor_parallel_size * layout.pipeline_parallel_size > 1):
-            raise ValueError(
-                "llm-critic requires a complete GPT-OSS vLLM engine per GPU, "
-                "but this allocation needs a sharded engine.")
         merged["vllm_tensor_parallel_size"] = layout.tensor_parallel_size
         merged["vllm_pipeline_parallel_size"] = layout.pipeline_parallel_size
         validate_attention_heads(known_heads, merged["vllm_tensor_parallel_size"], coder_name)
@@ -1002,8 +750,7 @@ def load_config():
     # Resumes must keep the reward units stored in the archive and training state.
     from problems.base import TRIMUL_REWARD_POINTS
     reward_task = str(merged.get("problem_type", merged["problem"])).lower()
-    if hybrid_loss or (reward_task == "trimul" and not saved
-                       and advantage_mode in ("entropic", HINGE_MODE)):
+    if reward_task == 'trimul' and (not saved) and True:
         merged["fail_score"] = 0.0
         if reward_task in {"trimul", "mla_decode_nvidia"}:
             merged["score_scale"] = 1500.0 if reward_task == "trimul" else 5000.0
@@ -1021,7 +768,7 @@ def load_config():
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
     if cfg.evaluation_backend != "local" and cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
         raise ValueError("Remote evaluation supports AC1, AC2, Erdős, and circle packing")
-    if (cfg.isolate_eval and cfg.problem in {"ac1", "ac2", "erdos"} and not os_scheduled_cpu_evaluation
+    if (cfg.problem in {"ac1", "ac2", "erdos"} and not os_scheduled_cpu_evaluation
             and cfg.evaluation["local"]):
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:
@@ -1049,12 +796,12 @@ def load_config():
 def _isolated_evaluation_cpu_ids(cfg=None):
     """Use the allowed cpuset, excluding reserved inference cores."""
     if not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
-        raise RuntimeError("--isolate-eval requires Linux CPU affinity support")
+        raise RuntimeError("Isolated CPU evaluation requires Linux CPU affinity support")
     launch_cpus = os.environ.get("TTT_LOCAL_EVAL_CPU_IDS")
     cpu_ids = (sorted({int(cpu) for cpu in launch_cpus.split(",")})
                if launch_cpus else sorted(int(cpu) for cpu in os.sched_getaffinity(0)))
     if not cpu_ids:
-        raise RuntimeError("--isolate-eval found no CPUs in the allowed cpuset")
+        raise RuntimeError("Isolated CPU evaluation found no CPUs in the allowed cpuset")
     if cfg is not None and getattr(cfg, "generation_backend", None) == "vllm":
         reserved = set(generation_cpu_ids(
             getattr(cfg, "hardware_profile", "RTX6000"), len(_parse_gpu_ids(cfg.gpu_ids)),

@@ -1,26 +1,8 @@
 #!/usr/bin/env python3
-"""
-Plot the applied advantages and available RS-GRPO and RS-SPO components.
+"""Plot entropic and applied advantages from saved rollout metadata.
 
-Reads completed step summaries or legacy rollout metadata and writes PDFs to
-<run>/adv_plots/. Linear hybrid components are scaled by their saved weights
-by default. Use --unweighted to display raw component values.
-
-Outputs
-    1_evolution.pdf                how the advantages behave as steps move forward
-    2_distribution_over_steps.pdf  per-step distribution (heatmap) of each advantage
-    3_reward_to_advantage.pdf      reward -> advantage mapping, one curve cloud per step
-    step_snapshots/step_XX.pdf     ONE step: advantage vs reward, available components,
-                                   RS-SPO baseline + best-so-far raw score up to that step,
-                                   same 3 advantage plots vs reward rank (symlog)
-
-Usage
-    python3.11 -m analysis.plot_advantages runs/gpu_mode_gpt-oss-120b_1120-1258
-    python3.11 -m analysis.plot_advantages RUN --compare-steps 0 6 12 18 23
-    python3.11 -m analysis.plot_advantages RUN --snapshots 0 12 23     # only these snapshots
-    python3.11 -m analysis.plot_advantages RUN --no-snapshots
-
---max-step includes only checkpointed steps through that step number.
+Writes evolution, distribution, reward mapping, and per-step snapshots to
+<run>/adv_plots/. --max-step includes only completed steps through that step.
 """
 
 import argparse
@@ -41,19 +23,17 @@ from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 # Running as a script puts analysis/ first on the path.
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from config_validation import HINGE_MODE  # noqa: E402
+from config_validation import ADVANTAGE_MODES, HINGE_MODE  # noqa: E402
 
 # ---- palette (dataviz reference instance, light surface) --------------------
 SURFACE, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
 GRID, AXIS = "#e1e0d9", "#c3c2b7"
-C_TTT, C_SPO, C_ALL = "#2a78d6", "#eb6834", "#1baf7a"   # blue, orange, aqua
-C_BAD = "#d03b3b"
+C_TTT, C_CONTEXT, C_ALL = "#2a78d6", "#eb6834", "#1baf7a"   # blue, orange, aqua
 GROUP_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100",
                 "#e87ba4", "#008300", "#6250d6", "#e34948"]
 SEQ = LinearSegmentedColormap.from_list(
     "seq_blue", ["#cde2fb", "#86b6ef", "#3987e5", "#1c5cab", "#0d366b"])
-ADVANTAGE_SERIES = (("wttt", C_TTT, "RS-GRPO"), ("wspo", C_SPO, "RS-SPO"),
-                    ("adv", C_ALL, "overall"))
+ADVANTAGE_SERIES = (("ttt", C_TTT, "Entropic"), ("adv", C_ALL, "Applied"))
 
 plt.rcParams.update({
     "figure.facecolor": SURFACE, "axes.facecolor": SURFACE,
@@ -70,11 +50,9 @@ plt.rcParams.update({
 
 
 # ---- loading ----------------------------------------------------------------
-def load_run(run, weighted=False, *, max_step=None):
+def load_run(run, *, max_step=None):
     run = Path(run)
     cfg = json.loads((run / "config.json").read_text())
-    wt = float(cfg.get("hybrid_ttt_weight", 1.0))
-    ws = float(cfg.get("hybrid_spo_weight", 1.0))
     steps, skipped = {}, []
     for directory in sorted(run.glob("step*")):
         match = re.fullmatch(r"step(\d+)", directory.name)
@@ -107,36 +85,20 @@ def load_run(run, weighted=False, *, max_step=None):
         if not np.isfinite(advantages).any():
             skipped.append(step)
             continue
-        mode = metas[0].get("advantage_mode") or cfg.get("advantage_mode", "hybrid")
-        spo_info = metas[0].get("spo_rs") or {}
-        linear_hybrid = (mode in {"hybrid", "hybrid-invariant"}
-                         and not metas[0].get("legacy_invariant_rms")
-                         and "hybrid_invariant_mixture_rms" not in spo_info)
+        mode = metas[0].get("advantage_mode") or cfg.get("advantage_mode", "entropic")
+        if mode not in ADVANTAGE_MODES:
+            raise ValueError(f"advantage_mode must be one of {ADVANTAGE_MODES}")
         steps[step] = dict(
             group=f("group").astype(int), rollout=f("rollout").astype(int),
             reward=f("reward"), raw=f("raw_score"),
             valid=np.array([bool(m["valid"]) for m in metas]),
-            ttt=f("ttt_advantage"), spo=f("spo_rs_advantage"),
-            adv=advantages, v_t=f("spo_rs_v_t"),
+            ttt=f("ttt_advantage"),
+            adv=advantages,
             best_seen=summary.get("best_seen_raw_score"), maximize=summary.get("result_maximize"),
-            linear_hybrid=linear_hybrid, advantage_mode=mode,
+            advantage_mode=mode,
             hinge_frontier=summary.get("hinge_frontier_before"),
         )
-        s = steps[step]
-        if weighted and linear_hybrid:
-            s["wttt"], s["wspo"] = wt * s["ttt"], ws * s["spo"]
-        else:
-            s["wttt"], s["wspo"] = s["ttt"], s["spo"]
-    return cfg, wt, ws, steps, skipped
-
-
-def check_weights(wt, ws, steps):
-    errors = [np.abs(s["adv"] - (wt * s["ttt"] + ws * s["spo"]))
-              for s in steps.values() if s["linear_hybrid"]]
-    if errors:
-        finite = finite_values(np.concatenate(errors))
-        if finite.size:
-            print(f"max |advantage - ({wt}*ttt + {ws}*spo)| over run = {finite.max():.2e}")
+    return cfg, steps, skipped
 
 
 # ---- helpers ----------------------------------------------------------------
@@ -221,8 +183,8 @@ def save(fig, path):
 
 
 # ---- figure 1: evolution ----------------------------------------------------
-def fig_evolution(steps, wt, ws, out):
-    fig, axs = plt.subplots(3, 2, figsize=(13, 12))
+def fig_evolution(steps, out):
+    fig, axs = plt.subplots(2, 2, figsize=(13, 8))
     series = available_series(steps.values())
 
     ax = axs[0, 0]
@@ -254,45 +216,15 @@ def fig_evolution(steps, wt, ws, out):
     mark_regimes(ax, steps)
 
     ax = axs[1, 1]
-    if any((np.isfinite(s["ttt"]) & np.isfinite(s["spo"])).any() for s in steps.values()):
-        x, y = per_step(steps, lambda s: corr(s["ttt"], s["spo"]))
-        ax.plot(x, y, color=INK2, label="Pearson", marker="o", ms=3)
-        x, y = per_step(steps, lambda s: spearman(s["ttt"], s["spo"]))
-        ax.plot(x, y, color=MUTED, ls="--", label="Spearman", marker="o", ms=3)
-
-        def sign_agreement(s):
-            paired = np.isfinite(s["ttt"]) & np.isfinite(s["spo"])
-            return (np.sign(s["ttt"][paired]) == np.sign(s["spo"][paired])).mean() if paired.any() else np.nan
-
-        x, y = per_step(steps, sign_agreement)
-        ax.plot(x, y, color=C_ALL, label="sign agreement (frac)", marker="o", ms=3)
-        ax.set_ylim(-1.05, 1.05)
-        style_axis(ax, "step", None, "Do RS-GRPO and RS-SPO agree?")
-        ax.legend()
-        mark_regimes(ax, steps)
-    else:
-        ax.set_visible(False)
-
-    ax = axs[2, 0]
     x, y = per_step(steps, lambda s: s["reward"].mean())
     ax.plot(x, y, color=C_TTT, label="mean reward", marker="o", ms=3)
     x, y = per_step(steps, lambda s: s["reward"].max())
-    ax.plot(x, y, color=C_SPO, label="best reward", marker="o", ms=3)
+    ax.plot(x, y, color=C_CONTEXT, label="best reward", marker="o", ms=3)
     x, y = per_step(steps, lambda s: s["valid"].mean())
     ax.plot(x, y, color=C_ALL, label="valid fraction", marker="o", ms=3)
     style_axis(ax, "step", None, "Context: reward and validity")
     ax.legend()
     mark_regimes(ax, steps)
-
-    ax = axs[2, 1]
-    x, y = per_step(steps, lambda s: s["v_t"][0])
-    if np.isfinite(y).any():
-        ax.plot(x, y, color=C_SPO, marker="o", ms=3)
-        style_axis(ax, "step", "RS-SPO value baseline v_t",
-                   "Context: RS-SPO baseline (before the step's update)")
-        mark_regimes(ax, steps)
-    else:
-        ax.set_visible(False)
 
     for ax in axs.flat:
         ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
@@ -305,7 +237,7 @@ def fig_evolution(steps, wt, ws, out):
 
 
 # ---- figure 2: distribution heatmaps ----------------------------------------
-def fig_distribution(steps, wt, ws, out):
+def fig_distribution(steps, out):
     series = available_series(steps.values())
     xs = sorted(steps)
     fig, axes = plt.subplots(1, len(series), figsize=(5 * len(series), 5.2),
@@ -327,7 +259,7 @@ def fig_distribution(steps, wt, ws, out):
                        vmin=0, vmax=1,
                        extent=[xs[0] - 0.5, xs[-1] + 0.5, lo, hi],
                        interpolation="nearest")
-        ax.plot(xs, [statistic(steps[x][k], np.mean) for x in xs], color=C_SPO, lw=1.8,
+        ax.plot(xs, [statistic(steps[x][k], np.mean) for x in xs], color=C_CONTEXT, lw=1.8,
                 marker="o", ms=3, label="mean")
         ax.plot(xs, [statistic(steps[x][k], np.median) for x in xs], color=C_ALL, lw=1.8,
                 marker="x", ms=3, ls="--", label="median")
@@ -345,7 +277,7 @@ def fig_distribution(steps, wt, ws, out):
 
 
 # ---- figure 3: reward -> advantage per step ---------------------------------
-def fig_reward_map(steps, wt, ws, sel, out):
+def fig_reward_map(steps, sel, out):
     sel = [s for s in sel if s in steps]
     series = available_series(steps.values())
     fig, axes = plt.subplots(1, len(series), figsize=(5.4 * len(series), 5.3),
@@ -400,23 +332,17 @@ def best_so_far(steps):
     return np.array(xs), np.array(best), minimize
 
 
-def fig_snapshot(step, steps, wt, ws, out):
+def fig_snapshot(step, steps, out):
     d = steps[step]
-    ng = int(d["group"].max()) + 1
+    ng = len(np.unique(d["group"]))
     gcol = np.array([GROUP_COLORS[g % len(GROUP_COLORS)] for g in d["group"]])
     v = d["valid"]
     series = available_series((d,))
-    compare_components = len(series) == len(ADVANTAGE_SERIES)
-    xv, yv = per_step(steps, lambda s: s["v_t"][0])
-    baseline = (xv <= step) & np.isfinite(yv)
-    has_baseline = baseline.any()
-
-    # row 1: 4 panels, row 2: 3 panels (same width, white space between),
-    # row 3: the first 3 row-1 panels re-plotted against reward rank (symlog y).
+    # Rows show reward mapping, best raw score, and reward rank.
     H, rh = 13.9, 2.91                 # figure height / panel height, inches
     y1, y2, y3 = 9.86, 5.35, 0.84      # bottom edge of each row, inches
-    top_count = len(series) + int(compare_components)
-    bottom_count = 2 + int(has_baseline)
+    top_count = len(series)
+    bottom_count = 2
     columns = max(top_count, bottom_count)
     fig = plt.figure(figsize=(5 * columns, H))
     L, R, gap = 0.045, 0.94, 0.055
@@ -425,7 +351,7 @@ def fig_snapshot(step, steps, wt, ws, out):
     bot = [fig.add_axes([x, y2 / H, w, rh / H]) for x in np.linspace(L, R - w, bottom_count)]
     rank = [fig.add_axes([L + i * (w + gap), y3 / H, w, rh / H]) for i in range(len(series))]
 
-    # Advantage vs reward, followed by a comparison when both components exist.
+    # Show the sibling baseline and the applied advantage against reward.
     for ax, (k, _, lab) in zip(top, series):
         ax.scatter(d["reward"][v], d[k][v], c=gcol[v], s=22, alpha=0.8, lw=0)
         ax.scatter(d["reward"][~v], d[k][~v], c=gcol[~v], s=26, marker="x", lw=1)
@@ -436,33 +362,9 @@ def fig_snapshot(step, steps, wt, ws, out):
     top[len(series) - 1].legend(handles=handles, ncol=2, fontsize=7.5, title="group",
                                 title_fontsize=8, loc="upper left")
 
-    if compare_components:
-        ax = top[-1]
-        sc = ax.scatter(d["wttt"][v], d["wspo"][v], c=d["adv"][v], cmap="viridis",
-                        s=24, lw=0)
-        ax.scatter(d["wttt"][~v], d["wspo"][~v], c=C_BAD, s=26, marker="x", lw=1,
-                   label="invalid")
-        fig.colorbar(sc, cax=ax.inset_axes([1.03, 0.0, 0.04, 1.0]),
-                     label="overall advantage")
-        ax.axhline(0, color=AXIS, lw=1)
-        ax.axvline(0, color=AXIS, lw=1)
-        style_axis(ax, "RS-GRPO", "RS-SPO",
-                   f"RS-GRPO vs RS-SPO   (corr {corr(d['ttt'], d['spo']):.2f})")
-        if (~v).any():
-            ax.legend()
-
-    # bottom row: RS-SPO baseline so far, best so far (to this step), best so far (whole run)
     xs_all, best, minimize = best_so_far(steps)
     upto = xs_all <= step
     i = int(np.flatnonzero(upto)[-1])
-    if has_baseline:
-        ax = bot[0]
-        ax.plot(xv[baseline], yv[baseline], color=C_SPO, marker="o", ms=3)
-        if np.isfinite(d["v_t"][0]):
-            ax.plot(step, d["v_t"][0], "o", color=C_SPO, ms=8)
-        style_axis(ax, "step", "v_t (before the step's update)",
-                   f"RS-SPO baseline through step {step}")
-
     ax = bot[-2]
     ax.plot(xs_all[upto], best[upto], color=C_TTT, marker="o", ms=3,
             drawstyle="steps-post")
@@ -501,10 +403,9 @@ def fig_snapshot(step, steps, wt, ws, out):
 
     step_best = statistic(d["raw"][v], np.min if minimize else np.max)
     best_text = f"{step_best:.5g}" if np.isfinite(step_best) else "unavailable"
-    baseline_text = f", SPO baseline v_t {d['v_t'][0]:.2f}" if np.isfinite(d["v_t"][0]) else ""
     fig.suptitle(
         f"Step {step}: {len(d['adv'])} rollouts, {ng} groups, valid {v.mean():.0%}, "
-        f"best raw {best_text}, mean reward {d['reward'].mean():.2f}{baseline_text}",
+        f"best raw {best_text}, mean reward {d['reward'].mean():.2f}",
         x=L, y=(y1 + rh + 0.8) / H, ha="left", fontsize=12,
         fontweight="bold")
     save(fig, out / "step_snapshots" / f"step_{step:02d}.pdf")
@@ -548,32 +449,26 @@ def main():
     ap.add_argument("--snapshots", type=int, nargs="*", default=None,
                     help="steps to snapshot (default: all completed steps)")
     ap.add_argument("--no-snapshots", action="store_true")
-    ap.add_argument("--unweighted", action="store_true",
-                    help="plot the raw advantages instead of the hybrid-weighted "
-                         "ones (default: RS-GRPO x hybrid_ttt_weight, RS-SPO x "
-                         "hybrid_spo_weight; labels are the same either way)")
     a = ap.parse_args()
 
-    _, wt, ws, steps, skipped = load_run(a.run_dir, not a.unweighted, max_step=a.max_step)
+    _, steps, skipped = load_run(a.run_dir, max_step=a.max_step)
     if not steps:
         raise SystemExit("no completed steps with advantage fields found")
     if skipped:
         print("skipped (incomplete) steps:", skipped)
-    print(f"{len(steps)} steps loaded; weights ttt={wt}, spo={ws}")
-    check_weights(wt, ws, steps)
-    out =Path(a.out) if a.out else Path(a.run_dir) / (
-        "adv_plots_unweighted" if a.unweighted else "adv_plots")
+    print(f"{len(steps)} steps loaded")
+    out = Path(a.out) if a.out else Path(a.run_dir) / "adv_plots"
 
-    fig_evolution(steps, wt, ws, out)
-    fig_distribution(steps, wt, ws, out)
+    fig_evolution(steps, out)
+    fig_distribution(steps, out)
     xs = sorted(steps)
     sel = a.compare_steps or sorted({xs[int(i)] for i in
                                      np.linspace(0, len(xs) - 1, 7)})
-    fig_reward_map(steps, wt, ws, sel, out)
+    fig_reward_map(steps, sel, out)
     if not a.no_snapshots:
         for s in (a.snapshots if a.snapshots is not None else xs):
             if s in steps:
-                fig_snapshot(s, steps, wt, ws, out)
+                fig_snapshot(s, steps, out)
                 fig_methods(s, steps, out)
 
 

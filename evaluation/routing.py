@@ -31,7 +31,7 @@ class EvaluationRouter:
             contract = {
                 "protocol": "execution-v1",
                 "resources": cfg.evaluation,
-                "config": {key: getattr(cfg, key) for key in (*CONFIG_KEYS, "isolate_eval", "cpu_pool_eval")
+                "config": {key: getattr(cfg, key) for key in CONFIG_KEYS
                            if hasattr(cfg, key)},
                 "deployment": digest(source_bundle()),
             }

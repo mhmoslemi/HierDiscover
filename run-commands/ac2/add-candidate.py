@@ -81,8 +81,7 @@ def add_candidate(run, rollout, timeout):
 
     print(f"Running {base.name} on CPU with a {timeout:g}s sandbox limit. Keep the trainer stopped.", flush=True)
     cfg.pop("eval_memory_mb", None)
-    problem = ACInequalities(dict(cfg, eval_cpus=2, isolate_eval=True, cpu_pool_eval=False,
-                                  os_scheduled_cpu_evaluation=True))
+    problem = ACInequalities(dict(cfg, eval_cpus=2, os_scheduled_cpu_evaluation=True))
     problem.sandbox_max_cpus = 2
     result = problem.compute_reward(
         response, ParentContext(construction=construction, value=meta["parent_value"],

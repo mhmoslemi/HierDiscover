@@ -51,12 +51,9 @@ def restart_from_checkpoint(run_dir, next_step, *, local_only):
                 finally:
                     transport.close()
 
-            paths = [*directories, run / ".remote_step_restart.json",
-                     run / ".exact_sharded_recovery.json"]
-            paths.extend(run.glob(".exact_spo_rs_overflow_step*.pt*"))
-            for parent in (run, run / "critic"):
-                paths.extend(path for path in parent.glob("step[0-9]*")
-                             if path.name[4:].isdigit() and int(path.name[4:]) >= next_step)
+            paths = [*directories, run / ".remote_step_restart.json"]
+            paths.extend(path for path in run.glob("step[0-9]*")
+                         if path.name[4:].isdigit() and int(path.name[4:]) >= next_step)
             paths = [path for path in paths if path.exists()]
             if paths:
                 backup_root = run / "_restarted_steps"

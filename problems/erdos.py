@@ -4,7 +4,6 @@ from __future__ import annotations
 import inspect
 from typing import Any, List
 import numpy as np
-from config_validation import uses_hybrid_policy_loss
 from problems.base import Problem, ParentContext, RewardResult, SeedState
 from prompts.task import erdos
 from prompts.utils import render_state_context
@@ -77,7 +76,6 @@ class ErdosMinOverlap(Problem):
 
     def __init__(self, cfg: dict):
         super().__init__(cfg)
-        self.reward_epsilon = 1e-8 if uses_hybrid_policy_loss(cfg.get("advantage_mode")) else 0.0
         if self.target is None:
             self.target = 0.3808
         self.budget_s = float(cfg.get("budget_s", 60.0))
@@ -126,7 +124,7 @@ class ErdosMinOverlap(Problem):
             return res
         res.valid = True
         res.raw_score = c5_bound
-        res.reward = float(1.0 / (self.reward_epsilon + c5_bound))
+        res.reward = float(1.0 / (c5_bound))
         res.construction = list(h_values)
         res.msg = f"C5 bound: {c5_bound}"
         return res
@@ -148,7 +146,7 @@ class ErdosMinOverlap(Problem):
             c5_bound = float(np.max(correlation))
             seeds.append(SeedState(
                 code="",
-                value=float(1.0 / (self.reward_epsilon + c5_bound)),
+                value=float(1.0 / (c5_bound)),
                 raw_score=c5_bound,
                 construction=list(construction),
             ))

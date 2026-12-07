@@ -536,7 +536,7 @@ class PUCTSampler:
                 payload["archive_problem"] = self.problem_name
             return payload
 
-    def load_state_dict(self, payload, *, erdos_reward_epsilon=0.0):
+    def load_state_dict(self, payload):
         """Restore a snapshot produced by :meth:`state_dict`."""
         if not isinstance(payload, dict) or payload.get("version") != 1:
             raise ValueError("unsupported or invalid sampler checkpoint")
@@ -581,7 +581,7 @@ class PUCTSampler:
         if previous_archive and self.problem_name == "erdos":
             # Older checkpoints stored the reciprocal reward for every parent.
             best_children = {
-                parent_id: erdos_reward_epsilon - 1.0 / reward
+                parent_id: -1.0 / reward
                 for parent_id, reward in best_children.items() if reward > 0.0
             }
 

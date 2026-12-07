@@ -765,15 +765,3 @@ class GpuMode(Problem):
         # up number would seed the tree with a reward nothing can reproduce.
         return [SeedState(code=code, value=0.0, raw_score=None, construction=[])
                 for _ in range(self.num_seed_states)]
-
-    def initial_spo_rs_rewards(self, seeds: List[SeedState]) -> List[float]:
-        if self._reward_points is not None:
-            seed_runtime = self._reward_points[0][0]
-        elif self._legacy_reward_anchors is not None:
-            seed_runtime = self._legacy_reward_anchors[0]
-        else:
-            return super().initial_spo_rs_rewards(seeds)
-        reward = self._runtime_reward(seed_runtime)
-        print(f"[init] TriMul SPO-RS seed anchor: synthetic runtime "
-              f"{seed_runtime:g} us, reward={reward:.9f}", flush=True)
-        return [reward] * len(seeds)

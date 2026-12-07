@@ -164,10 +164,7 @@ def dashboard_sections(fields, run_dir, *, resuming=False):
             row("Training layout"), row("Training scheduler"), row("LoRA"),
             row("Logprob chunk"),
             row("MoE policy ratio"), row("Sequence clip eps low/high"),
-            row("SPO-RS beta", "SPO-RS D_half"),
-            row("SPO-RS rho min/max"),
-            row("SPO-RS clip eps low/high"),
-            row("Hybrid sibling weight", "Policy loss"),
+            row("Policy loss"),
         ]),
         ("HARDWARE & EVALUATION", 94, [
             row("Hardware profile"),

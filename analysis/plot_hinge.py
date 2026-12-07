@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-One step, RS-GRPO and frontier hinge side by side: advantage vs reward (full) + top-15% zoom.
+One step, Entropic and frontier hinge side by side: advantage vs reward (full) + top-15% zoom.
 
-Recomputes the hinge from RS-GRPO sibling advantages (same call as training)
+Recomputes the hinge from Entropic sibling advantages (same call as training)
 with frontier = best valid reward before the step. The zoom panel draws a dotted
 curve through each linked group's points, continued past the frontier.
 
@@ -109,7 +109,7 @@ def fig_hinge(steps, step, kappa, link, out):
     hi = max(frontier, r.max())
     pad = 0.08 * (hi - lo)
     m = v & (r >= lo)
-    for (top, zoom), (name, adv) in zip(axs.T, (("RS-GRPO", d["ttt"]), ("Frontier hinge", hinge))):
+    for (top, zoom), (name, adv) in zip(axs.T, (("Entropic", d["ttt"]), ("Frontier hinge", hinge))):
         top.scatter(r[v], adv[v], c=col[v], s=DOT, alpha=0.85, lw=0)
         top.scatter(r[~v], adv[~v], c=col[~v], s=22, marker="x", lw=1)
         style_axis(top, "Reward", "Advantage", name, zero=True)
@@ -125,7 +125,7 @@ def fig_hinge(steps, step, kappa, link, out):
                 zoom.plot(*curves[-1][:2], color=c, ls=":", lw=1.0, zorder=2)
         zoom.set_xlim(lo - pad, hi + pad)
         style_axis(zoom, "Reward", "Advantage", zero=True)
-        if name == "RS-GRPO":                       # hinge pivots each curve at the frontier
+        if name == "Entropic":                       # hinge pivots each curve at the frontier
             zoom.set_ylim(zoom.get_ylim())
             for xs, ys, c, grp in curves:
                 y0 = np.interp(frontier, xs, ys)
@@ -155,5 +155,5 @@ if __name__ == "__main__":
     ap.add_argument("--link", type=int, nargs="*", default=[0, 3],
                     help="groups joined by a dotted curve in the zoom (default: 0 blue, 3 yellow)")
     a = ap.parse_args()
-    steps = load_run(a.run_dir)[3]
+    _, steps, _ = load_run(a.run_dir)
     fig_hinge(steps, a.step, a.kappa, a.link, Path(a.run_dir) / "adv_plots")

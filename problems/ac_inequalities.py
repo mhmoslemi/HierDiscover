@@ -160,7 +160,7 @@ class ACInequalities(Problem):
         # and no numerical comparison tolerance to tune: independently run the
         # authoritative evaluator once and trust only that result.
         try:
-            if self.problem_type == "ac1" and self.cfg.get("isolate_eval"):
+            if self.problem_type == "ac1":
                 # Use the same thread policy for the independent verifier.
                 verification = run_code(
                     f"import numpy as np\n\n{self._eval_src}\n\ndef verify():\n"

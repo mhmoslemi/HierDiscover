@@ -44,6 +44,16 @@ def _resume_command(command, run_dir):
     return [*cleaned, "--resume", str(run_dir)]
 
 
+def restart_training(run_dir):
+    """Replace a stopped trainer while retaining its unfinished rollout batch."""
+    command = [sys.executable, str(Path(__file__).resolve().parents[1] / "orchestrator.py"),
+               *sys.argv[1:]]
+    argv = _resume_command(command, Path(run_dir).resolve())
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvpe(sys.executable, argv, dict(os.environ, TTT_SUPERVISOR_CONTINUE_STEP="1"))
+
+
 def supervise(command, *, initial_delay=2.0, maximum_delay=60.0):
     if not command:
         raise ValueError("missing trainer command")

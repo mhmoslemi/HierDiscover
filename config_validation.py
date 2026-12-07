@@ -8,25 +8,11 @@ from numbers import Real
 from pathlib import Path
 
 
-LLM_CRITIC_MODE = "llm-critic"
 HINGE_MODE = "hinge"
-SPO_RS_INVARIANT_MODE = "spo-rs-invariant"
-HYBRID_INVARIANT_MODE = "hybrid-invariant"
-DECOMPOSE_MODE = "decompose"
-INVARIANT_ADVANTAGE_MODES = (SPO_RS_INVARIANT_MODE, HYBRID_INVARIANT_MODE, DECOMPOSE_MODE)
-ADVANTAGE_MODES = ("entropic", HINGE_MODE, "spo-rs", "hybrid", *INVARIANT_ADVANTAGE_MODES, LLM_CRITIC_MODE)
+ADVANTAGE_MODES = ("entropic", HINGE_MODE)
 PARENT_SELECTION_MODES = ("puct", "uct")
 UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing"})
-LEGACY_CODER_CAP_KEY = "coder_thinking_budget"
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
-
-
-def uses_hybrid_policy_loss(mode):
-    return mode in ("hybrid", HYBRID_INVARIANT_MODE, DECOMPOSE_MODE, LLM_CRITIC_MODE)
-
-
-def uses_ttt_policy_loss(mode):
-    return mode in ("entropic", HINGE_MODE) or uses_hybrid_policy_loss(mode)
 
 
 # These settings are consumed by the shared training, generation, search,
@@ -48,8 +34,8 @@ vllm_max_num_batched_tokens vllm_enable_expert_parallel vllm_sleep_level
 vllm_staged_loading
 num_steps groups_per_step group_size
 num_seed_states learning_rate adam_beta1 adam_beta2 adam_epsilon weight_decay
-kl_penalty_coef grad_clip
-spo_rs_beta logprob_chunk
+kl_penalty_coef
+logprob_chunk
 puct_c max_buffer_size topk_children_per_parent
 temperature top_p top_k
 deterministic seed
@@ -61,33 +47,14 @@ COMMON_OPTIONAL_KEYS = frozenset({
     "hardware_profile",
     "coder_reasoning_effort",
     "max_seq_length", "max_new_tokens",  # Otherwise derived from the coder.
-    "advantage_mode", "isolate_eval", "cpu_pool_eval", "eval_progress_interval_s",
+    "advantage_mode", "eval_progress_interval_s",
     "local_eval_workers",
     "fused_long_attention",
     "min_p", "uct", "parent_selection",
-    "spo_rs_d_half", "spo_rs_rho_min", "spo_rs_rho_max",
-    "spo_rs_clip_epsilon", "spo_rs_clip_epsilon_low",
-    "spo_rs_clip_epsilon_high",
-    "hybrid_ttt_weight", "hybrid_spo_weight",
-    # Accept older presets that still carry the former mixing settings.
-    "hybrid_invariant_lambda", "hybrid_invariant_target_rms",
-})
-
-# Compatibility filter only: these keys cannot activate any runtime behavior.
-# Archived configs may still contain them; fresh presets no longer do.
-RETIRED_BATCH_GROWTH_KEYS = frozenset({
-    "max_groups_per_step", "max_group_size", "growth_force_step",
-    "growth_valid_yield", "growth_distinct_min", "growth_factor",
-})
-
-RETIRED_TRAINER_KEYS = frozenset({
-    "fast", "training_layout", "train_examples_per_microbatch", "spo_rs_update_epochs",
-    "print_responses", "thinking", "coder_template_kind", "coder_preserve_thinking",
-    "sequence_clip_epsilon_low", "sequence_clip_epsilon_high",
 })
 
 CPU_PROBLEMS = frozenset({
-    "circle_packing", "erdos", "erdos-c4", "ac1", "ac2", "denoising",
+    "circle_packing", "erdos", "ac1", "ac2", "denoising",
 })
 
 PROBLEM_REQUIRED_KEYS = {
@@ -96,9 +63,6 @@ PROBLEM_REQUIRED_KEYS = {
     }),
     "erdos": frozenset({
         "budget_s", "eval_cpus",
-    }),
-    "erdos-c4": frozenset({
-        "budget_s", "eval_cpus", "max_coeff_count", "benchmark_c4",
     }),
     "ac1": frozenset({"problem_type", "budget_s", "eval_cpus"}),
     "ac2": frozenset({"problem_type", "budget_s", "eval_cpus"}),
@@ -113,7 +77,6 @@ PROBLEM_REQUIRED_KEYS = {
 PROBLEM_OPTIONAL_KEYS = {
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
-    "erdos-c4": frozenset(),
     "ac1": frozenset({"target_print"}),
     "ac2": frozenset({"target_print"}),
     "denoising": frozenset(),
@@ -131,12 +94,9 @@ EXCLUSIVE_KEY_OWNERS = {
     "eval_seed": frozenset({"denoising"}),
     "seed_min_points": frozenset({"erdos"}),
     "seed_max_points": frozenset({"erdos"}),
-    "budget_s": frozenset({"erdos", "erdos-c4", "ac1", "ac2", "circle_packing"}),
+    "budget_s": frozenset({"erdos", "ac1", "ac2", "circle_packing"}),
     "eval_cpus": CPU_PROBLEMS,
-    "cpu_pool_eval": CPU_PROBLEMS,
     "local_eval_workers": CPU_PROBLEMS,
-    "max_coeff_count": frozenset({"erdos-c4"}),
-    "benchmark_c4": frozenset({"erdos-c4"}),
     "problem_type": frozenset({"ac1", "ac2", "gpu_mode"}),
     "score_scale": frozenset({"gpu_mode"}),
     "gpu_type": frozenset({"gpu_mode"}),
@@ -157,23 +117,6 @@ def _label(source) -> str:
     return str(source) if source is not None else "configuration"
 
 
-def reject_retired_coder_cap(data: Mapping, *, source) -> None:
-    """Reject old inputs that relied on the retired coder cap or its loss mask."""
-    cap = data.get(LEGACY_CODER_CAP_KEY, 0)
-    if type(cap) is not int or cap != 0 or data.get("forced_token_indices"):
-        raise ValueError(
-            f"{source}: the coder uses native reasoning effort. A legacy capped "
-            "config or rollout cannot be used with this version.")
-
-
-def retired_search_keys(data):
-    """Recognize retired input fields for validation and old single-coder saves."""
-    return {key for key in data if str(key).startswith(("strategy_", "jev_"))
-            or key in {"strategies", "strategies_per_parent", "programs_per_strategy",
-                       "strict_strategy_validation", "frozen_solver",
-                       "frozen_programs_per_parent", "separate_strategy_inference_pool"}}
-
-
 def _positive_number(data: Mapping, key: str, source) -> None:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, Real) or value <= 0:
@@ -184,11 +127,6 @@ def _positive_int(data: Mapping, key: str, source) -> None:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{_label(source)}: {key} must be a positive integer")
-
-
-def validate_hybrid_weight(key: str, value, *, source=None) -> None:
-    if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value < 0:
-        raise ValueError(f"{_label(source)}: {key} must be a finite nonnegative number")
 
 
 def normalize_evaluation(value):
@@ -222,27 +160,6 @@ def validate_problem_config(
     if not isinstance(data, Mapping) or not data:
         raise ValueError(f"{_label(source)}: config must be a non-empty mapping")
 
-    obsolete = sorted(key for key in data if str(key).startswith(
-        ("rank_", "x_grpo_", "cvar_", "binary_coder_")))
-    if obsolete:
-        raise ValueError(f"{_label(source)}: removed objective options: {obsolete}")
-
-    retired_model_keys = data.keys() & {
-        "model_name", "training_model_name", "coder_training_model_name",
-    }
-    if retired_model_keys:
-        raise ValueError(
-            f"{_label(source)}: use coder_model_name in place of {sorted(retired_model_keys)}")
-
-    retired_trainer_keys = data.keys() & RETIRED_TRAINER_KEYS
-    if retired_trainer_keys:
-        raise ValueError(
-            f"{_label(source)}: remove retired settings {sorted(retired_trainer_keys)}")
-
-    retired_search = retired_search_keys(data)
-    if retired_search:
-        raise ValueError(f"{_label(source)}: removed search options: {sorted(retired_search)}")
-
     problem = str(data.get("problem", "")).strip().lower()
     if problem not in PROBLEM_REQUIRED_KEYS:
         raise ValueError(
@@ -264,11 +181,11 @@ def validate_problem_config(
             raise ValueError(
                 f"{_label(source)}: missing required keys: {sorted(missing)}"
             )
-        unknown = set(data) - allowed
-        if unknown:
-            raise ValueError(
-                f"{_label(source)}: unknown or misplaced keys: {sorted(unknown)}"
-            )
+    unknown = set(data) - allowed
+    if unknown:
+        raise ValueError(
+            f"{_label(source)}: unknown or misplaced keys: {sorted(unknown)}"
+        )
 
     if "hardware_profile" in data:
         from runtime.hardware_profiles import hardware_profile
@@ -319,15 +236,10 @@ def validate_problem_config(
             and data["advantage_mode"] not in ADVANTAGE_MODES):
         raise ValueError(
             f"{_label(source)}: advantage_mode must be one of {ADVANTAGE_MODES}")
-    for key in ("hybrid_ttt_weight", "hybrid_spo_weight"):
-        if key in data:
-            validate_hybrid_weight(key, data[key], source=source)
     if "eval_cpus" in data:
         _positive_int(data, "eval_cpus", source)
     if "local_eval_workers" in data:
         _positive_int(data, "local_eval_workers", source)
-    if "cpu_pool_eval" in data and not isinstance(data["cpu_pool_eval"], bool):
-        raise ValueError(f"{_label(source)}: cpu_pool_eval must be true or false")
     if "evaluation" in data:
         normalize_evaluation(data["evaluation"])
         if problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
@@ -338,14 +250,8 @@ def validate_problem_config(
             raise ValueError(f"{_label(source)}: eval_progress_interval_s must be finite and positive")
     if "num_circles" in data:
         _positive_int(data, "num_circles", source)
-    if "max_coeff_count" in data:
-        _positive_int(data, "max_coeff_count", source)
-        if int(data["max_coeff_count"]) < 3:
-            raise ValueError(
-                f"{_label(source)}: max_coeff_count must be at least 3"
-            )
     for key in ("sandbox_timeout_s", "budget_s", "score_scale",
-                "kernel_timeout_s", "benchmark_c4"):
+                "kernel_timeout_s"):
         if key in data:
             _positive_number(data, key, source)
 
@@ -368,8 +274,6 @@ def validate_problem_config(
         _positive_number(data, "adam_epsilon", source)
     if "weight_decay" in data and float(data["weight_decay"]) < 0:
         raise ValueError(f"{_label(source)}: weight_decay must be >= 0")
-    if "spo_rs_beta" in data:
-        _positive_number(data, "spo_rs_beta", source)
     if "uct" in data and not isinstance(data["uct"], bool):
         raise ValueError(f"{_label(source)}: uct must be true or false")
     if "reward_workers" in data and int(data["reward_workers"]) < 0:
@@ -379,7 +283,7 @@ def validate_problem_config(
         raise ValueError(
             f"{_label(source)}: gpu_mode requires reward_workers=1"
         )
-    if problem in {"erdos", "erdos-c4", "ac1", "ac2"} and all(
+    if problem in {"erdos", "ac1", "ac2"} and all(
         key in data for key in ("budget_s", "sandbox_timeout_s")
     ) and float(data["sandbox_timeout_s"]) <= float(data["budget_s"]):
         raise ValueError(

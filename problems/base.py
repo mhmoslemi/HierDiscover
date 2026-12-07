@@ -113,12 +113,9 @@ class Problem(ABC):
         self.eval_cpus = int(self.cfg.get("eval_cpus", 1))
         if self.eval_cpus < 1:
             raise ValueError("eval_cpus must be >= 1")
-        if self.cfg.get("cpu_pool_eval"):
-            self.sandbox_max_cpus = None
-        else:
-            # The legacy H100 mode sizes native thread pools to fit its RAM cap.
-            self.sandbox_max_cpus = (
-                1 if self.cfg.get("os_scheduled_cpu_evaluation") else self.eval_cpus)
+        # H100 scheduling sizes native thread pools to fit its RAM cap.
+        self.sandbox_max_cpus = (
+            1 if self.cfg.get("os_scheduled_cpu_evaluation") else self.eval_cpus)
 
     # ---- prompt / sandbox program / scoring (subclasses implement) ----
     @abstractmethod
@@ -140,9 +137,6 @@ class Problem(ABC):
     def seed_states(self) -> List[SeedState]:
         ...
 
-    def initial_spo_rs_rewards(self, seeds: List[SeedState]) -> List[float]:
-        """Rewards available before the first policy rollout."""
-        return [seed.value for seed in seeds]
 
     # ---- default reward path (subprocess sandbox) --------------------
     def compute_reward(self, response_text: str, parent: ParentContext,

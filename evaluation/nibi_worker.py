@@ -102,8 +102,7 @@ def evaluate(directory):
     request = read(directory / "request.json")
     validate_request(request)
     payload = request["payload"]
-    cfg = dict(payload["config"], isolate_eval=True, cpu_pool_eval=False,
-               os_scheduled_cpu_evaluation=True)
+    cfg = dict(payload["config"], os_scheduled_cpu_evaluation=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[name] = str(cfg["eval_cpus"])

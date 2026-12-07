@@ -38,7 +38,7 @@ ROLLOUT_BUDGET_KEYS = (
 ROLLOUT_CONFIG_KEYS = ROLLOUT_BUDGET_KEYS
 _ADVANTAGE_PLOT_FIELDS = (
     "group", "rollout", "valid", "reward", "raw_score", "advantage_mode",
-    "advantage", "ttt_advantage", "spo_rs_advantage", "spo_rs_v_t",
+    "advantage", "ttt_advantage",
 )
 
 
@@ -445,8 +445,6 @@ def save_parent_selections(exp_dir: Path, step: int, sampler_type: str,
 def advantage_plot_rollout(meta):
     """Keep the plot inputs without copying saved constructions or logs."""
     row = {key: meta[key] for key in _ADVANTAGE_PLOT_FIELDS if key in meta}
-    if "hybrid_invariant_mixture_rms" in (meta.get("spo_rs") or {}):
-        row["legacy_invariant_rms"] = True
     return row
 
 

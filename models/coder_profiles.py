@@ -125,11 +125,6 @@ def _apply_coder_model_profile(merged, explicit_keys=frozenset()):
     _profile_default(merged, "vllm_max_num_batched_tokens", "auto", explicit_keys)
     merged["vllm_runtime_reserve_override_gib"] = float(profile["vllm_runtime_reserve_gib"])
     _profile_default(merged, "vllm_staged_loading", True, explicit_keys)
-    # Discard the obsolete hardware-name bypass, including resumed runs.
-    # Admission now depends on the bounded-conversion worker contract in
-    # gpu_runtime.py, rather than assuming a backend from the GPU's name.
-    merged.pop("allow_gpt_oss_tp1", None)
-
     # Exact long-context training policy. This does not shorten, approximate,
     # or discard a trajectory. It selects exact memory-saving execution modes
     # before known-failing ordinary attempts and raises if all exact modes are
