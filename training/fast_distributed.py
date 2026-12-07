@@ -796,7 +796,7 @@ def worker_main(rank, world_size, cfg_dict, init_method, work_queue,
                         torch, cuda_devices=(int(rank),), force=True)
                     offloaded = False
                 result_queue.put({"event": "restored", "rank": int(rank)})
-            if kind == "train_policy":
+            elif kind == "train_policy":
                 if offloaded:
                     raise RuntimeError(
                         "fast worker received training while offloaded")
@@ -813,7 +813,7 @@ def worker_main(rank, world_size, cfg_dict, init_method, work_queue,
                     "event": "computed", "rank": int(rank),
                     "stats": stats,
                 })
-            if kind == "sync_update":
+            elif kind == "sync_update":
                 broadcast_trainable_parameters(model, source_rank=0)
                 model.zero_grad(set_to_none=True)
                 result_queue.put({"event": "updated", "rank": int(rank)})

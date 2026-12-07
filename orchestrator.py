@@ -2280,16 +2280,17 @@ def _main(trainer_startup, run_resources):
                 if initial_adapter.is_dir():
                     _load_adapter(model, initial_adapter)
                     current_policy_adapter_path = initial_adapter
-            legacy_resume = _legacy_resume_info(exp_dir)
-            start_step, adapter_path = legacy_resume
-            _load_adapter(model, adapter_path)
-            current_policy_adapter_path = adapter_path
-            print(
-                f"[resume] legacy run (no training_state.pt): restarting "
-                f"step {start_step} from {adapter_path.name}. The archive "
-                "will be reconstructed, but old PUCT/optimizer statistics "
-                "are unavailable."
-            )
+            else:
+                legacy_resume = _legacy_resume_info(exp_dir)
+                start_step, adapter_path = legacy_resume
+                _load_adapter(model, adapter_path)
+                current_policy_adapter_path = adapter_path
+                print(
+                    f"[resume] legacy run (no training_state.pt): restarting "
+                    f"step {start_step} from {adapter_path.name}. The archive "
+                    "will be reconstructed, but old PUCT/optimizer statistics "
+                    "are unavailable."
+                )
 
     optimizer_class = torch.optim.AdamW
     optimizer_options = {}

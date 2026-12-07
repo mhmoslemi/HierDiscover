@@ -834,9 +834,10 @@ def _run_oom_resilient_backward(
                     failure = (
                         "insufficient memory after streaming all eligible frozen "
                         f"experts and retrying with reserved headroom; {fallback}")
-                failure = (
-                    "insufficient memory after checkpointing, reserved "
-                    "headroom, and CPU activation offload")
+                else:
+                    failure = (
+                        "insufficient memory after checkpointing, reserved "
+                        "headroom, and CPU activation offload")
                 raise ExactLongContextTrainingOOM(
                     f"exact long-context training failed for a "
                     f"{victim_tokens}-token rollout on {device_label}: "
