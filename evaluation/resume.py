@@ -9,6 +9,86 @@ from types import SimpleNamespace
 from evaluation.nibi_worker import InfrastructureError, read
 
 
+class SavedStepPool:
+    """Replay verified results without starting evaluators or submitting work."""
+
+    def __init__(self, run_dir, step, cfg):
+        self.run = Path(run_dir)
+        self.step = step
+        self.cfg = cfg
+        self.resources = ExitStack()
+
+    def __enter__(self):
+        from evaluation.nibi import partial_rollouts
+        from experiment_io import ROLLOUT_CONFIG_KEYS
+
+        try:
+            for path in (self.run / ".resume.lock", *(self.run / name / "controller.lock"
+                         for name in ("evaluation_routes", "nibi_eval", "vulcan_eval")
+                         if (self.run / name).exists())):
+                handle = self.resources.enter_context(path.open("a"))
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise InfrastructureError("Stop the running trainer before finishing its pending step") from error
+            rows = partial_rollouts(self.run, self.step, self.cfg)
+            if (rows is None or len(rows) != self.cfg.groups_per_step * self.cfg.group_size
+                    or any(row["meta"].get("status") != "evaluated" for row in rows)):
+                raise InfrastructureError("--finish-pending-step requires every rollout to be saved and evaluated")
+            path = self.run / f"step{self.step:02d}" / f"step{self.step:02d}.parents.json"
+            saved = read(path).get("rollout_config", {})
+            for key in (*ROLLOUT_CONFIG_KEYS, "rollout_prompt_revision"):
+                if key not in saved or saved[key] != getattr(self.cfg, key):
+                    raise InfrastructureError(f"Saved pending-step setting changed: {key}; restore the original launch config")
+            self.identities = {f"step{self.step}-group{row['meta']['group']}-rollout{row['meta']['rollout']}"
+                               for row in rows}
+            return self
+        except BaseException:
+            self.resources.close()
+            raise
+
+    def submit(self, identity, text, parent, final_answer_text=None):
+        from concurrent.futures import Future
+        from dataclasses import asdict
+        from evaluation.nibi import CONFIG_KEYS, NibiEvaluator
+        from evaluation.nibi_worker import canonical, digest
+
+        if identity not in self.identities:
+            raise InfrastructureError(f"No saved rollout for {identity}; refusing new evaluation")
+        inputs = {"text": text, "parent": asdict(parent), "final_answer": final_answer_text}
+        backend = self.cfg.evaluation_backend
+        if backend == "mixed":
+            assignment = read(self.run / "evaluation_routes" / "assignments" / f"{identity}.json")
+            if assignment["digest"] != digest(inputs):
+                raise InfrastructureError(f"Saved evaluation inputs changed: {identity}")
+            backend = assignment["backend"]
+        if backend == "local":
+            reward = read(self.run / "evaluation_routes" / "results" / f"{identity}.json")
+            request = {"id": identity, "digest": digest(inputs)}
+            result = dict(request, reward=reward)
+        else:
+            directory = self.run / f"{backend}_eval"
+            contract = read(directory / "identity.json")["contract"]
+            for key in CONFIG_KEYS:
+                if canonical(contract["config"].get(key)) != canonical(getattr(self.cfg, key, None)):
+                    raise InfrastructureError(f"Saved evaluation setting changed: {key}")
+            payload = {"response": text, "parent": asdict(parent), "final_answer": final_answer_text,
+                       "config": contract["config"], "deployment": contract["deployment"]}
+            request = read(directory / "requests" / f"{identity}.json")
+            if request["digest"] != digest(payload) or digest(request["payload"]) != request["digest"]:
+                raise InfrastructureError(f"Saved evaluation inputs changed: {identity}")
+            result = read(directory / "results" / f"{identity}.json")
+        future = Future()
+        future.set_result(NibiEvaluator._reward(request, result))
+        return future
+
+    def shutdown(self, wait=True):
+        pass
+
+    def __exit__(self, *error):
+        self.resources.close()
+
+
 @contextmanager
 def restart_from_checkpoint(run_dir, next_step, *, local_only):
     run = Path(run_dir)

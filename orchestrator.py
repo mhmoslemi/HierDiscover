@@ -858,7 +858,12 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     from problems.base import RewardResult
 
     remote = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed")
-    if getattr(cfg, "evaluation_backend", "local") == "mixed":
+    if getattr(problem, "_saved_step_pool", None) is not None:
+        reward_pool = problem._saved_step_pool
+        stats = {"evaluation_backend": "saved", "evaluation_isolated": True,
+                 "evaluation_workers": 0, "evaluation_cpu_count": 0,
+                 "evaluation_processes_per_cpu": 0}
+    elif getattr(cfg, "evaluation_backend", "local") == "mixed":
         from evaluation.routing import EvaluationStepPool
         router = problem._nibi_evaluator
         local_pool, evaluate = None, None
@@ -1997,6 +2002,7 @@ def _main(trainer_startup, run_resources):
     startup_log = StartupLog()
     with startup_log.capture():
         cfg, merged = load_config()
+        finish_pending_step = merged.pop("_finish_pending_step", False)
         from runtime.gpu_runtime import GPU_PROBLEM_NAMES
         is_trimul = (str(cfg.problem).lower() in GPU_PROBLEM_NAMES
                      and str(getattr(cfg, "problem_type", "trimul")).lower() == "trimul")
@@ -2015,6 +2021,7 @@ def _main(trainer_startup, run_resources):
         from experiment_io import (append_step_result, make_experiment_dir,
                                    save_final_summary, save_step_summary)
         resume_dir = merged.pop("_resume_dir", None)
+        saved_step_pool = None
         restart_step = 0
         if resume_dir:
             bind_setting_log(Path(resume_dir) / "setting.log")
@@ -2032,13 +2039,21 @@ def _main(trainer_startup, run_resources):
                 except FileNotFoundError:
                     restart_step = 0
             del checkpoint
-            if os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") != "1":
+            if finish_pending_step:
+                if cfg.evaluation_backend not in ("nibi", "vulcan", "mixed"):
+                    raise ValueError("--finish-pending-step requires saved remote or mixed evaluations")
+                if restart_step >= cfg.num_steps:
+                    raise ValueError("No pending training step remains")
+                from evaluation.resume import SavedStepPool
+                saved_step_pool = run_resources.enter_context(SavedStepPool(resume_dir, restart_step, cfg))
+            elif os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") != "1":
                 from evaluation.resume import restart_from_checkpoint
                 run_resources.enter_context(restart_from_checkpoint(
                     resume_dir, restart_step, local_only=cfg.evaluation_backend == "local"))
         exp_dir = make_experiment_dir(cfg, resume_dir=resume_dir, config_dict=merged)
         nibi_evaluator = None
-        if cfg.evaluation_backend in ("nibi", "vulcan", "mixed") and restart_step < cfg.num_steps:
+        if (not finish_pending_step and cfg.evaluation_backend in ("nibi", "vulcan", "mixed")
+                and restart_step < cfg.num_steps):
             if cfg.evaluation_backend == "mixed":
                 from evaluation.routing import EvaluationRouter
                 nibi_evaluator = EvaluationRouter(cfg, exp_dir)
@@ -2122,6 +2137,8 @@ def _main(trainer_startup, run_resources):
     problem = get_problem(cfg.problem, problem_config)
     if nibi_evaluator is not None:
         problem._nibi_evaluator = nibi_evaluator
+    if saved_step_pool is not None:
+        problem._saved_step_pool = saved_step_pool
     if getattr(problem, "problem_type", "") == "trimul":
         from problems.gpu_mode import verify_benchmark_environment
         for gpu_id in problem.kernel_gpu_ids:
@@ -2710,7 +2727,8 @@ def _main(trainer_startup, run_resources):
     try:
         if start_step >= cfg.num_steps:
             print(f"[resume] run already reached requested num_steps={cfg.num_steps}")
-        for step in range(start_step, cfg.num_steps):
+        stop_step = min(cfg.num_steps, start_step + 1) if finish_pending_step else cfg.num_steps
+        for step in range(start_step, stop_step):
             active_step = int(step)
             step_cfg = cfg
             setting_log_only(
@@ -2831,6 +2849,14 @@ def _main(trainer_startup, run_resources):
 
     if nibi_evaluator is not None:
         nibi_evaluator.finish()
+
+    if finish_pending_step:
+        print(f"[resume] pending step {start_step} checkpointed; automatically resuming step {start_step + 1}")
+        if os.environ.get("TTT_SUPERVISOR_RESTART_FILE"):
+            from runtime.run_supervisor import NEXT_STEP_RESTART, request_restart
+            request_restart(NEXT_STEP_RESTART)
+            return
+        restart_training(exp_dir, continue_step=False)
 
     # ---- summary ----
     print("\n" + "=" * 70)

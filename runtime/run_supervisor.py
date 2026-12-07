@@ -16,6 +16,8 @@ if not __package__:
 
 from diagnostics.console import bind_setting_log, setting_log_only
 
+NEXT_STEP_RESTART = "pending step checkpointed; starting the next step"
+
 
 def request_restart(reason):
     path = os.environ.get("TTT_SUPERVISOR_RESTART_FILE")
@@ -44,14 +46,16 @@ def _resume_command(command, run_dir):
     return [*cleaned, "--resume", str(run_dir)]
 
 
-def restart_training(run_dir):
+def restart_training(run_dir, *, continue_step=True):
     """Replace a stopped trainer while retaining its unfinished rollout batch."""
     command = [sys.executable, str(Path(__file__).resolve().parents[1] / "orchestrator.py"),
                *sys.argv[1:]]
     argv = _resume_command(command, Path(run_dir).resolve())
+    if not continue_step:
+        argv = [argument for argument in argv if argument != "--finish-pending-step"]
     sys.stdout.flush()
     sys.stderr.flush()
-    os.execvpe(sys.executable, argv, dict(os.environ, TTT_SUPERVISOR_CONTINUE_STEP="1"))
+    os.execvpe(sys.executable, argv, dict(os.environ, TTT_SUPERVISOR_CONTINUE_STEP="1" if continue_step else "0"))
 
 
 def supervise(command, *, initial_delay=2.0, maximum_delay=60.0):
@@ -105,6 +109,9 @@ def supervise(command, *, initial_delay=2.0, maximum_delay=60.0):
                 evaluation_requested = returncode == 0 and eval_file.is_file()
                 environment["TTT_SUPERVISOR_CONTINUE_STEP"] = (
                     "1" if evaluation_requested or restart_requested else "0")
+                if restart_requested and restart_file.read_text(encoding="utf-8").strip() == NEXT_STEP_RESTART:
+                    command = [argument for argument in command if argument != "--finish-pending-step"]
+                    environment["TTT_SUPERVISOR_CONTINUE_STEP"] = "0"
                 killed = returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
                 if stopping or not (killed or restart_requested or evaluation_requested):
                     return returncode

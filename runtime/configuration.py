@@ -71,6 +71,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    metavar="RUN_DIR",
                    help="Continue an existing run directory from its latest "
                         "completed checkpoint.")
+    p.add_argument("--finish-pending-step", action="store_true",
+                   help="With --resume, reuse a fully generated and evaluated pending "
+                        "batch, finish its training checkpoint, then resume the next step.")
     p.add_argument("--gpu-type", default=None,
                    help="Target hardware for a kernel problem: L40S, A100, H100, "
                         "H200, ... Sets the prompt's arch notes and rules line, "
@@ -321,6 +324,8 @@ def load_config():
     """
     parser = _build_arg_parser()
     args = parser.parse_args()
+    if args.finish_pending_step and args.resume is None:
+        parser.error("--finish-pending-step requires --resume")
 
     # Read the saved run identity early enough to select its YAML. New runs
     # persist the complete merged config; older ones can recover standard
@@ -419,11 +424,11 @@ def load_config():
         # policy/optimizer/search state still comes from the last checkpoint.
         from experiment_io import ROLLOUT_CONFIG_KEYS
         for key in ROLLOUT_CONFIG_KEYS:
-            if key in ydict:
+            if key in ydict and not args.finish_pending_step:
                 merged[key] = ydict[key]
         # Evaluation resources follow the current launch, including on resume.
         for key in ("budget_s", "sandbox_timeout_s", "eval_cpus", "kernel_python"):
-            if key in ydict:
+            if key in ydict and not args.finish_pending_step:
                 merged[key] = ydict[key]
         # An isolated launch preset specifies workers per CPU, including on resume.
         if "reward_workers" in ydict:
@@ -438,7 +443,7 @@ def load_config():
     restore_hardware_settings(merged, ydict, saved, profile_override=args.hardware_profile)
 
     # 3) CLI overlay (only explicitly-provided values)
-    skip = {"problem", "config", "problem_type", "resume", "hardware_profile"}
+    skip = {"problem", "config", "problem_type", "resume", "hardware_profile", "finish_pending_step"}
     for arg_name, value in vars(args).items():
         if arg_name in skip or value is None:
             continue
@@ -790,6 +795,7 @@ def load_config():
               f"replica(s), TP={resolved_tp}, PP={pp}, "
               f"{engine_gpus} GPU(s)/engine")
     merged["_resume_dir"] = str(resume_dir) if resume_dir is not None else None
+    merged["_finish_pending_step"] = args.finish_pending_step
     return cfg, merged
 
 
