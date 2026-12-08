@@ -750,7 +750,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     if mixed:
         available = (len(_isolated_evaluation_cpu_ids(cfg)) if hasattr(os, "sched_getaffinity")
                      else (os.cpu_count() or 1))
-        per_evaluation = (1 if cfg.problem not in {"ac1", "ac2", "erdos"}
+        per_evaluation = (1 if cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}
                           and not getattr(cfg, "os_scheduled_cpu_evaluation", False)
                           else max(1, cfg.eval_cpus))
         local_limit = available // per_evaluation
@@ -790,7 +790,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         import multiprocessing
         host_admission = HostMemoryAdmission(
             multiprocessing.get_context("spawn"), hardware_profile=getattr(cfg, "hardware_profile", "RTX6000"))
-    paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos"}
+    paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing"}
     allocations = (_isolated_ac1_cpu_pairs(cfg) if paired
                    else _isolated_evaluation_cpu_ids(cfg))
     if mixed and not allocations:
@@ -2134,7 +2134,7 @@ def _main(trainer_startup, run_resources):
     from problems.registry import get_problem
     problem_config = dict(merged)
     problem_config.pop("eval_memory_mb", None)
-    if cfg.problem in {"circle_packing", "denoising"}:
+    if cfg.problem == "denoising":
         # Keep rendering these isolated-evaluation prompts with a one-CPU budget.
         problem_config = {**problem_config, "eval_cpus": 1}
     if cfg.os_scheduled_cpu_evaluation:
@@ -2184,7 +2184,7 @@ def _main(trainer_startup, run_resources):
         evaluation_mode = "dedicated GPU benchmark evaluator"
     elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
-    elif cfg.problem in {"ac1", "ac2", "erdos"}:
+    elif cfg.problem in {"ac1", "ac2", "erdos", "circle_packing"}:
         unit = "CPU" if cfg.eval_cpus == 1 else "CPU pair"
         evaluation_mode = f"isolated, one sandbox per exclusive {unit}"
     else:

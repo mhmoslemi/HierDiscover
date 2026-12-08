@@ -775,7 +775,7 @@ def load_config():
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
     if cfg.evaluation_backend != "local" and cfg.problem not in ROUTED_PROBLEMS:
         raise ValueError(f"Remote evaluation supports {sorted(ROUTED_PROBLEMS)}")
-    if (cfg.problem in {"ac1", "ac2", "erdos"} and not os_scheduled_cpu_evaluation
+    if (cfg.problem in {"ac1", "ac2", "erdos", "circle_packing"} and not os_scheduled_cpu_evaluation
             and cfg.evaluation["local"]):
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:
