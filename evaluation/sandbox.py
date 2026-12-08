@@ -275,7 +275,7 @@ class _StdoutFeedback:
 
 def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int | None = 1,
              *, cpu_id=None, memory_limit_bytes=None, on_sandbox_deadline=None,
-             stdout_feedback=False, hard_timeout=False):
+             stdout_feedback=False, hard_timeout=False, python_executable=None):
     """
     Execute `code` (Python source) in a subprocess. Calls `entrypoint()`
     and returns whatever it returns.
@@ -289,6 +289,9 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
       {"ok": True,  "value": <return value>, "stdout": "..."}
       {"ok": False, "error": "...", "stdout": "..."}
     """
+    if python_executable is not None:
+        from evaluation.python_environment import resolve_evaluation_python
+        python_executable = resolve_evaluation_python(python_executable)
     pinned_cpu = None
     if cpu_id is not None:
         if not (hasattr(os, "sched_getaffinity")
@@ -334,6 +337,9 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
         # Limit BLAS threads in the child so generated code cannot fork one
         # thread per host CPU.
         env = os.environ.copy()
+        if python_executable is not None:
+            from evaluation.python_environment import evaluation_environment
+            env = evaluation_environment(python_executable)
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["HIP_VISIBLE_DEVICES"] = ""
         env["ROCR_VISIBLE_DEVICES"] = ""
@@ -367,7 +373,7 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
         deadline = None
         with _SANDBOX_LAUNCH_LOCK:
             proc = subprocess.Popen(
-                [sys.executable, runner_path],
+                [sys.executable if python_executable is None else python_executable, runner_path],
                 stdout=subprocess.PIPE if stdout_feedback else subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=env,

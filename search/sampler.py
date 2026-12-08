@@ -200,7 +200,8 @@ class PUCTSampler:
                 self._best_raw_max = state
 
     def _search_value(self, state):
-        if self.ac1_archive or self.problem_name == "erdos":
+        if (self.ac1_archive or self.problem_name == "erdos"
+                or (self.problem_name == "denoising" and state.id not in self._seed_ids)):
             raw = self._finite_raw(state)
             return -raw if raw is not None else -np.inf
         return state.value if state.value is not None else -np.inf
@@ -543,6 +544,8 @@ class PUCTSampler:
         if bool(payload.get("ac1_archive")) != self.ac1_archive:
             raise ValueError("sampler checkpoint uses different AC1 archive scoring rules")
         archive_problem = payload.get("archive_problem")
+        if self.problem_name == "denoising" and archive_problem != "denoising":
+            raise ValueError("denoising checkpoint contains legacy reciprocal-MSE PUCT statistics; start a new run")
         if archive_problem is not None and archive_problem != self.problem_name:
             raise ValueError("sampler checkpoint uses a different archive problem")
         saved_mode = payload.get("selection_mode")

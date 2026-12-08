@@ -261,6 +261,7 @@ def _evaluated_rollout_meta(pending_meta, result):
         "failure_kind": result.failure_kind,
         "sandbox_stdout": _saved_evaluator_output(result.stdout),
         "poisson": result.poisson,
+        **result.metrics,
         **({"geometry": json.dumps(result.geometry, allow_nan=False)}
            if result.geometry is not None else {}),
     }
@@ -750,7 +751,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     if mixed:
         available = (len(_isolated_evaluation_cpu_ids(cfg)) if hasattr(os, "sched_getaffinity")
                      else (os.cpu_count() or 1))
-        per_evaluation = (1 if cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}
+        per_evaluation = (1 if cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}
                           and not getattr(cfg, "os_scheduled_cpu_evaluation", False)
                           else max(1, cfg.eval_cpus))
         local_limit = available // per_evaluation
@@ -790,7 +791,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         import multiprocessing
         host_admission = HostMemoryAdmission(
             multiprocessing.get_context("spawn"), hardware_profile=getattr(cfg, "hardware_profile", "RTX6000"))
-    paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing"}
+    paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}
     allocations = (_isolated_ac1_cpu_pairs(cfg) if paired
                    else _isolated_evaluation_cpu_ids(cfg))
     if mixed and not allocations:
@@ -1764,6 +1765,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 meta["evaluation_order"] = record["evaluation_order"]
             if res.geometry is not None:
                 meta["geometry"] = json.dumps(res.geometry, allow_nan=False)
+            meta.update(res.metrics)
             meta["included_in_policy_batch"] = bool(training_enabled and g in training_groups and token_ids)
             if sampler.construction_limits is not None:
                 meta.update(_archive_construction_metadata(res, sampler.construction_limits))
@@ -2134,13 +2136,15 @@ def _main(trainer_startup, run_resources):
     from problems.registry import get_problem
     problem_config = dict(merged)
     problem_config.pop("eval_memory_mb", None)
-    if cfg.problem == "denoising":
-        # Keep rendering these isolated-evaluation prompts with a one-CPU budget.
-        problem_config = {**problem_config, "eval_cpus": 1}
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
-    if cfg.problem == "optical_fiber" and cfg.evaluation["local"]:
+    if (cfg.problem in {"denoising", "optical_fiber"} and cfg.evaluation["local"]
+            and merged.get("eval_python")):
+        from evaluation.python_environment import check_evaluation_environment
+        identity = check_evaluation_environment(cfg.problem, merged["eval_python"])
+        print(f"[evaluation] {cfg.problem} Python: {identity['python']} (prefix: {identity['prefix']})")
+    elif cfg.problem == "optical_fiber" and cfg.evaluation["local"]:
         from evaluation.optical_fiber import require_environment
         require_environment()
     if nibi_evaluator is not None:
@@ -2184,7 +2188,7 @@ def _main(trainer_startup, run_resources):
         evaluation_mode = "dedicated GPU benchmark evaluator"
     elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
-    elif cfg.problem in {"ac1", "ac2", "erdos", "circle_packing"}:
+    elif cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}:
         unit = "CPU" if cfg.eval_cpus == 1 else "CPU pair"
         evaluation_mode = f"isolated, one sandbox per exclusive {unit}"
     else:

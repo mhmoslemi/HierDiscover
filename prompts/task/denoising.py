@@ -43,8 +43,8 @@ Your output is evaluated using these exact functions:
 
 ## Budget & Resources
 
-- **Time budget**: 400s for your code to run. You should time your code and make sure it runs within the time budget.
-- **CPUs**: 2 available
+- **Time budget**: {budget_s}s for your code to run. You should time your code and make sure it runs within the time budget.
+- **CPUs**: {eval_cpus} available
 
 ## Function Signature to return
 

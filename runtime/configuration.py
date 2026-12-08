@@ -84,6 +84,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel-timeout-s", type=float, default=None)
     p.add_argument("--kernel-python", default=None,
                    help="Python executable for the GPU benchmark evaluator.")
+    p.add_argument("--eval-python", default=None,
+                   help="Python executable for local denoising or optical evaluation; launch-scoped, including resume.")
     p.add_argument("--problem-type", default=None,
                    help="Sub-type for multi-mode problems (ac1/ac2, trimul/mla_decode_nvidia).")
 
@@ -452,6 +454,16 @@ def load_config():
         merged[key] = value
         if value != parser.get_default(arg_name):
             profile_explicit_keys.add(key)
+    if merged["problem"] in {"denoising", "optical_fiber"}:
+        # This machine's path must never come from a previous run's host.
+        merged.pop("eval_python", None)
+        eval_python = args.eval_python if args.eval_python is not None else ydict.get("eval_python")
+        if eval_python is not None:
+            if not isinstance(eval_python, str) or not eval_python.strip():
+                raise ValueError("eval_python must be a non-empty Python executable path")
+            merged["eval_python"] = eval_python
+    elif args.eval_python is not None:
+        raise ValueError("--eval-python supports denoising and optical_fiber only")
     # Disk parking is launch-local; do not inherit another machine's directory.
     merged["trainer_offload_dir"] = args.trainer_offload_dir
     from search.sampler import parent_selection_mode
@@ -775,7 +787,7 @@ def load_config():
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
     if cfg.evaluation_backend != "local" and cfg.problem not in ROUTED_PROBLEMS:
         raise ValueError(f"Remote evaluation supports {sorted(ROUTED_PROBLEMS)}")
-    if (cfg.problem in {"ac1", "ac2", "erdos", "circle_packing"} and not os_scheduled_cpu_evaluation
+    if (cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising"} and not os_scheduled_cpu_evaluation
             and cfg.evaluation["local"]):
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:

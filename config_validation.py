@@ -11,7 +11,7 @@ from pathlib import Path
 HINGE_MODE = "hinge"
 ADVANTAGE_MODES = ("entropic", HINGE_MODE)
 PARENT_SELECTION_MODES = ("puct", "uct")
-UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber"})
+UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising"})
 ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber"})
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
 
@@ -68,7 +68,7 @@ PROBLEM_REQUIRED_KEYS = {
     }),
     "ac1": frozenset({"problem_type", "budget_s", "eval_cpus"}),
     "ac2": frozenset({"problem_type", "budget_s", "eval_cpus"}),
-    "denoising": frozenset({"eval_seed", "eval_cpus"}),
+    "denoising": frozenset({"eval_seed", "eval_cpus", "budget_s"}),
     "gpu_mode": frozenset({
         "problem_type", "gpu_type", "gpu_lease_timeout_s",
         "triton_version", "task_yaml", "lib_dir", "kernel_log_chars",
@@ -77,12 +77,12 @@ PROBLEM_REQUIRED_KEYS = {
 }
 
 PROBLEM_OPTIONAL_KEYS = {
-    "optical_fiber": frozenset(),
+    "optical_fiber": frozenset({"eval_python"}),
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
     "ac1": frozenset({"target_print"}),
     "ac2": frozenset({"target_print"}),
-    "denoising": frozenset(),
+    "denoising": frozenset({"eval_python"}),
     "gpu_mode": frozenset({
         "kernel_lib_dir", "kernel_python", "mla_seed_runtime_us", "score_scale",
     }),
@@ -95,9 +95,10 @@ EXCLUSIVE_KEY_OWNERS = {
     "num_circles": frozenset({"circle_packing"}),
     "degenerate_threshold": frozenset({"circle_packing"}),
     "eval_seed": frozenset({"denoising"}),
+    "eval_python": frozenset({"denoising", "optical_fiber"}),
     "seed_min_points": frozenset({"erdos"}),
     "seed_max_points": frozenset({"erdos"}),
-    "budget_s": frozenset({"erdos", "ac1", "ac2", "circle_packing"}),
+    "budget_s": frozenset({"erdos", "ac1", "ac2", "circle_packing", "denoising"}),
     "eval_cpus": CPU_PROBLEMS,
     "local_eval_workers": CPU_PROBLEMS,
     "problem_type": frozenset({"ac1", "ac2", "gpu_mode"}),
@@ -241,11 +242,17 @@ def validate_problem_config(
             f"{_label(source)}: advantage_mode must be one of {ADVANTAGE_MODES}")
     if "eval_cpus" in data:
         _positive_int(data, "eval_cpus", source)
+    if "eval_python" in data and (
+        not isinstance(data["eval_python"], str) or not data["eval_python"].strip()
+    ):
+        raise ValueError(f"{_label(source)}: eval_python must be a non-empty Python executable path")
     if "local_eval_workers" in data:
         _positive_int(data, "local_eval_workers", source)
     if "evaluation" in data:
-        normalize_evaluation(data["evaluation"])
-        if problem not in ROUTED_PROBLEMS:
+        resources = normalize_evaluation(data["evaluation"])
+        if problem not in ROUTED_PROBLEMS and not (
+            problem == "denoising" and not resources["nibi"] and not resources["vulcan"]
+        ):
             raise ValueError(f"evaluation resource selection supports {sorted(ROUTED_PROBLEMS)}")
     if "eval_progress_interval_s" in data:
         value = data["eval_progress_interval_s"]
@@ -286,7 +293,7 @@ def validate_problem_config(
         raise ValueError(
             f"{_label(source)}: gpu_mode requires reward_workers=1"
         )
-    if problem in {"erdos", "ac1", "ac2"} and all(
+    if problem in {"erdos", "ac1", "ac2", "denoising"} and all(
         key in data for key in ("budget_s", "sandbox_timeout_s")
     ) and float(data["sandbox_timeout_s"]) <= float(data["budget_s"]):
         raise ValueError(

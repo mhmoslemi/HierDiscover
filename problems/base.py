@@ -69,6 +69,7 @@ class RewardResult:
     # distinct from code failures.
     failure_kind: str = ""
     poisson: Optional[float] = None
+    metrics: dict = field(default_factory=dict)
 
 
 def is_code_failure(res) -> bool:
@@ -165,6 +166,9 @@ class Problem(ABC):
         res.code = stored_code
 
         full_code = self.preprocess(code, parent)
+        sandbox_options = {}
+        if self.name in {"denoising", "optical_fiber"} and self.cfg.get("eval_python"):
+            sandbox_options["python_executable"] = self.cfg["eval_python"]
         out = run_code(
             full_code,
             entrypoint=self.entrypoint,
@@ -175,6 +179,7 @@ class Problem(ABC):
             on_sandbox_deadline=on_sandbox_deadline,
             hard_timeout=bool(self.cfg.get("os_scheduled_cpu_evaluation")),
             stdout_feedback=True,
+            **sandbox_options,
         )
         diagnostics = [out.get("stdout", ""), out.get("traceback", ""),
                        out.get("stderr", "")]

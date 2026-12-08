@@ -55,10 +55,11 @@ class Denoising(Problem):
         if self.target is None:
             self.target = 0.97  # poisson_norm constraint threshold (informational)
         self.eval_seed = int(cfg.get("eval_seed", 42))
+        self.budget_s = float(cfg.get("budget_s", 400))
 
     # ------------------------------------------------------------------
     def build_prompt(self, parent: ParentContext) -> List[dict]:
-        from examples.denoising.utils import EVALUATE_MSE_FUNC, EVALUATE_POISSON_FUNC
+        from examples.denoising.source import EVALUATE_MSE_FUNC, EVALUATE_POISSON_FUNC
 
         metrics = []
         if parent.raw_score is not None:
@@ -85,14 +86,15 @@ class Denoising(Problem):
             evaluate_mse=EVALUATE_MSE_FUNC,
             evaluate_poisson=EVALUATE_POISSON_FUNC,
             code_section=code_section,
+            budget_s=f"{self.budget_s:g}",
+            eval_cpus=self.eval_cpus,
         )
         return [{"role": "user", "content": user}]
 
     # ------------------------------------------------------------------
     def preprocess(self, code: str, parent: ParentContext) -> str:
-        import inspect
-        from examples.denoising.utils import (
-            evaluate_mse, evaluate_poisson, run_denoising_eval,
+        from examples.denoising.source import (
+            EVALUATE_MSE_FUNC, EVALUATE_POISSON_FUNC, RUN_DENOISING_EVAL_FUNC,
         )
 
         imports = f"""import numpy as np
@@ -121,9 +123,9 @@ def run_denoising():
 """
         return (
             imports + "\n\n"
-            + inspect.getsource(evaluate_mse) + "\n\n"
-            + inspect.getsource(evaluate_poisson) + "\n\n"
-            + inspect.getsource(run_denoising_eval) + "\n\n"
+            + EVALUATE_MSE_FUNC + "\n\n"
+            + EVALUATE_POISSON_FUNC + "\n\n"
+            + RUN_DENOISING_EVAL_FUNC + "\n\n"
             + code + "\n\n"
             + wrapper
         )
@@ -148,10 +150,26 @@ def run_denoising():
             return res
         mse, poisson = output[0], output[1]
         current_mse = mse if mse is not None else float("inf")
+        try:
+            reward = float(1 / current_mse)
+        except ZeroDivisionError:
+            # Match the official outer grading boundary for Python float zero.
+            res.msg = "float division by zero"
+            res.failure_kind = "code"
+            return res
         res.valid = True
         res.raw_score = float(current_mse)
         res.poisson = float(poisson)
-        res.reward = float(1.0 / current_mse) if current_mse > 0 else self.fail_score
+        res.reward = reward
+        baseline = BASELINES["pancreas"]
+        res.metrics = {
+            "mse": res.raw_score,
+            "poisson": res.poisson,
+            "mse_normalized": float(max(0.0, min(1.0, (baseline["baseline_mse"] - mse)
+                                                / (baseline["baseline_mse"] - baseline["perfect_mse"])))),
+            "poisson_normalized": float(max(0.0, min(1.0, (baseline["baseline_poisson"] - poisson)
+                                                    / (baseline["baseline_poisson"] - baseline["perfect_poisson"])))),
+        }
         res.construction = []  # not reused
         res.msg = f"mse={current_mse}, poisson={poisson}"
         return res
@@ -159,13 +177,11 @@ def run_denoising():
     # ------------------------------------------------------------------
     def seed_states(self) -> List[SeedState]:
         # Initial state mirrors create_initial_state: MAGIC baseline.
-        try:
-            from examples.denoising.utils import MAGIC_FUNC
-            code = MAGIC_FUNC
-        except Exception:
-            code = ""  # bio stack absent; model will write from scratch
+        from examples.denoising.source import MAGIC_FUNC
+
+        code = MAGIC_FUNC
         baseline_mse = 0.2316  # value used in create_initial_state
-        value = float(1.0 / baseline_mse)
+        value = 0.24
         return [SeedState(code=code, value=value, raw_score=baseline_mse,
                           construction=[], poisson=0.0370)
                 for _ in range(self.num_seed_states)]
