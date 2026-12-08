@@ -170,8 +170,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--reward-workers", type=int, default=None,
                    help="Concurrent sandbox processes per CPU for isolated tasks "
                         "(must be >= 1). Use 1 when the reward is a measured runtime.")
-    p.add_argument("--local-eval-workers", type=int, default=None,
-                   help="Maximum concurrent local evaluations (must be >= 1).")
     p.add_argument("--eval-cpus", type=int, default=None,
                    help="CPU threads per evaluation for AC1, AC2, and Erdős. "
                         "Other CPU tasks use one logical CPU per candidate.")
@@ -327,8 +325,6 @@ def load_config():
     """
     parser = _build_arg_parser()
     args = parser.parse_args()
-    if args.local_eval_workers is not None and args.local_eval_workers < 1:
-        parser.error("--local-eval-workers must be >= 1")
     if args.finish_pending_step and args.resume is None:
         parser.error("--finish-pending-step requires --resume")
 
@@ -493,8 +489,7 @@ def load_config():
         merged.pop("ac1_ttt_rollouts", None)
     merged["fused_long_attention"] = bool(args.fused_long_attention)
     merged["no_train"] = bool(args.no_train)
-    merged["local_eval_workers"] = (args.local_eval_workers if args.local_eval_workers is not None
-                                    else ydict.get("local_eval_workers"))
+    merged["local_eval_workers"] = ydict.get("local_eval_workers")
     from runtime.evaluation_config import configure_evaluation
     configure_evaluation(merged, ydict, saved, args, resume_dir)
     merged["eval_progress_interval_s"] = ydict.get(
