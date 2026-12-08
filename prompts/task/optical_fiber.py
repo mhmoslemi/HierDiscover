@@ -1,0 +1,109 @@
+"""Hollow-core fiber design with the fixed local-FEM, centre-only objective.
+
+Source: requirements/optical/tasks/_hcf-task-localFEM-template.
+This prompt selects 1530/1570 nm, HCF_DISP_N_POINTS=1, and the default geometry
+and surface-scattering settings. The Problem adapter must use the same settings.
+"""
+
+import inspect
+
+from evaluation.optical_fiber import TARGET, score_metrics
+
+
+
+TASK_PROMPT = """You are an expert in fiber optics, electromagnetic modeling, and computational geometry.
+
+Your task is to write a Python program that generates a hollow-core anti-resonant fiber cross-section with the lowest Final Validation Score.
+
+{description}
+
+Geometry API and an example of the required program structure:
+```python
+{geometry_api}
+```
+
+We will validate your geometry and run a fixed full-vectorial finite-element mode solver. The solver measures the metrics used by this read-only scoring function:
+```python
+{evaluator}
+```
+
+{state_ctx}
+
+Reason about how you could improve this fiber. Consider:
+- Could a different tube arrangement, nesting pattern, or cross-sectional shape improve guidance at both wavelengths?
+- Could different wall thicknesses or gaps reduce the worst-wavelength loss?
+- Could you increase higher-order-mode suppression without sacrificing the weaker wavelength?
+- Does every feature preserve the structural constraints and remain practical to mesh?
+
+{rules}
+
+Include a short docstring at the top summarizing your design. Briefly describe your strategy, then return the complete program in one final ```python ``` block.
+"""
+
+
+DESCRIPTION = """One geometry must guide at both 1530 nm and 1570 nm. All geometry lengths are in micrometres.
+
+For each wavelength, the evaluator selects a core-guided fundamental mode and measures:
+- loss_dB_km: confinement loss plus surface-scattering loss, in dB/km. Lower is better.
+- hom_extinction_ratio_dB: HOMER, the higher-order-mode extinction ratio, in dB. Higher is better.
+
+HOMER is 10 * log10(higher-order-mode total loss / fundamental-mode total loss), using the evaluator's mode-selection rules. The surface-scattering contribution is 100 * (1550 / wavelength_nm)**2.5 * surface_overlap_um_inv, where the interface field is measured by the solver.
+
+The score takes the highest loss and the lowest HOMER across the two wavelengths independently. Loss below 0.1 dB/km and HOMER above 20 dB earn no further credit. The score can be negative; lower is always better. Chromatic dispersion is disabled and does not contribute to this task.
+
+A geometry violation, a failed wavelength solve, or missing or nonfinite required metrics rejects the whole candidate. Successful results at only one wavelength are insufficient. The runner performs the validation and physical evaluation after your program constructs its geometry."""
+
+
+GEOMETRY_API = '''import math
+from hcf_geometry import Circle, HollowCoreFiber, Polygon, Ring, TopologyGenerator
+
+# Circle(cx, cy, r, material="air" or "glass")
+# Ring(cx, cy, r_inner, r_outer, material="glass")
+# Polygon(vertices=[(x, y), ...], material="air" or "glass")
+# Later elements overwrite earlier material where they overlap.
+# Unpainted space is glass, including the outer jacket.
+# This example shows a six-tube geometry; its physical score is not assumed.
+
+class DiscoveredTopology(TopologyGenerator):
+    def generate(self) -> HollowCoreFiber:
+        fiber = HollowCoreFiber(outer_radius=40.0)
+        fiber.add_element(Circle(0.0, 0.0, 34.75, material="air"))
+        for index in range(6):
+            angle = 2.0 * math.pi * index / 6
+            fiber.add_element(Ring(
+                24.58 * math.cos(angle), 24.58 * math.sin(angle),
+                9.8, 10.17, material="glass",
+            ))
+        return fiber
+
+    def to_params(self) -> dict:
+        return {}
+
+    @classmethod
+    def from_params(cls, params):
+        return cls(**params)
+'''
+
+
+EVALUATOR = "import math\n\n" + inspect.getsource(score_metrics)
+
+
+RULES = """Geometry constraints:
+- Use only the supplied Circle, Ring, and Polygon element types with air or glass materials. Generate custom curves as Polygon vertices.
+- Use finite coordinates and positive radii, with r_inner < r_outer for a Ring. Polygon vertices must be distinct, counter-clockwise, and free of self-intersections. Omit a repeated closing vertex.
+- Set outer_radius between 40 and 62.5 micrometres, inclusive. No glass may extend beyond that boundary.
+- Leave a solid outer glass jacket between 5 and 10 micrometres thick. Its thickness is outer_radius minus the greatest radial extent of any air feature.
+- Every glass tube must connect to the jacket through glass contacts. Nested tubes may touch their parent's inner surface. Disconnected glass remaining after all material overlays is rejected.
+- Each air element must create a real glass-air interface in the final material map. An inert air shape floating inside an existing air region is rejected.
+- Include at least one enclosed air lumen separated from the main hollow core by a surviving anti-resonant glass membrane. A solid spoke, an erased wall, or a ring painted entirely into the glass jacket is insufficient. Membranes thinner than 0.05 micrometres do not count.
+- Overlapping elements are allowed. The final material map follows insertion order, with later elements taking precedence. Add the air region before its glass tube walls.
+
+Program rules:
+- Define class DiscoveredTopology inheriting from TopologyGenerator. It must be instantiable with no arguments.
+- Implement generate(self) -> HollowCoreFiber, to_params(self) -> dict, and from_params(cls, params). Parameters must reproduce the same geometry; an empty dictionary is valid for a design with fixed constants.
+- Construct one deterministic geometry. You may change topology, tube counts, positions, gaps, wall thicknesses, and shapes subject to the constraints.
+- Make all helper functions top level. Do not use closures or lambda functions.
+- No filesystem or network IO, subprocesses, or calls to the physical evaluator from your program.
+- Use the supplied geometry classes unchanged. Do not modify the verifier, solver, scoring function, material model, or evaluation settings.
+- Return geometry, not predicted metrics or a claimed score. The fixed evaluator supplies all physical measurements.
+- When improving a parent, change the generated geometry. Editing only comments or docstrings does not create a new design."""

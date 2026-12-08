@@ -29,6 +29,7 @@ from config_validation import (
     DEFAULT_EVAL_PROGRESS_INTERVAL_S,
     HINGE_MODE,
     PARENT_SELECTION_MODES,
+    UPSTREAM_ARCHIVE_PROBLEMS,
 )
 from generation.output_validation import (
     coder_output_issue, ttt_ac1_program, ttt_ac1_python_block, ttt_ac1_response_code,
@@ -260,6 +261,8 @@ def _evaluated_rollout_meta(pending_meta, result):
         "failure_kind": result.failure_kind,
         "sandbox_stdout": _saved_evaluator_output(result.stdout),
         "poisson": result.poisson,
+        **({"geometry": json.dumps(result.geometry, allow_nan=False)}
+           if result.geometry is not None else {}),
     }
 
 
@@ -805,8 +808,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     n_reward_workers = max(1, min(rollout_count, isolated_capacity))
     if worker_limit is not None:
         n_reward_workers = min(n_reward_workers, worker_limit)
-    # Upstream TTT uses 1 GiB for task admission and leaves RLIMIT_AS inherited.
-    isolated_memory_reservation_bytes = 1024**3
+    # FEM needs a larger admission reservation; neither path imposes RLIMIT_AS.
+    isolated_memory_reservation_bytes = (8 if cfg.problem == "optical_fiber" else 1) * 1024**3
     unit = "CPU" if cpus_per_slot == 1 else "CPU pair"
     placement = (f"one sandbox per exclusive {unit}; " if paired else
                  f"up to {isolated_processes_per_cpu}/CPU from reward_workers; each "
@@ -1759,6 +1762,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             }
             if archive_in_evaluation_order:
                 meta["evaluation_order"] = record["evaluation_order"]
+            if res.geometry is not None:
+                meta["geometry"] = json.dumps(res.geometry, allow_nan=False)
             meta["included_in_policy_batch"] = bool(training_enabled and g in training_groups and token_ids)
             if sampler.construction_limits is not None:
                 meta.update(_archive_construction_metadata(res, sampler.construction_limits))
@@ -2135,6 +2140,9 @@ def _main(trainer_startup, run_resources):
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
+    if cfg.problem == "optical_fiber" and cfg.evaluation["local"]:
+        from evaluation.optical_fiber import require_environment
+        require_environment()
     if nibi_evaluator is not None:
         problem._nibi_evaluator = nibi_evaluator
     if saved_step_pool is not None:
@@ -2354,7 +2362,7 @@ def _main(trainer_startup, run_resources):
         ac1_archive_seed=ac1_archive_seed,
         refresh_seed=refresh_seed,
         ac1_ttt_rollouts=ac1_ttt_rollouts,
-        seed_timestep=-1 if cfg.problem in {"erdos", "ac2", "circle_packing"} else 0,
+        seed_timestep=-1 if cfg.problem in UPSTREAM_ARCHIVE_PROBLEMS else 0,
         problem_name=cfg.problem,
     )
     if resume_payload is not None:

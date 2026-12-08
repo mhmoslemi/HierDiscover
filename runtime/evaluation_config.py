@@ -53,7 +53,9 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
             "nibi_python": "/home/mmoslem3/scratch/unsloth_env/bin/python",
             "nibi_root": "/home/mmoslem3/scratch/" + (
                 "hierdiscover-evaluation" if name == "nibi" else "hierdiscover-vulcan"),
-            "nibi_memory_mb": 20480 if increase_nibi_memory else 2048, "nibi_outage_s": 300,
+            "nibi_memory_mb": (20480 if increase_nibi_memory else
+                               12288 if merged["problem"] == "optical_fiber" else 2048),
+            "nibi_outage_s": 300,
         }
         previous = saved.get("evaluation_remotes", {}).get(name, {})
         if saved.get("evaluation_backend") == name:

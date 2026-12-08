@@ -12,6 +12,7 @@ from config_validation import (
     ADVANTAGE_MODES,
     DEFAULT_EVAL_PROGRESS_INTERVAL_S,
     PARENT_SELECTION_MODES,
+    ROUTED_PROBLEMS,
     UPSTREAM_ARCHIVE_PROBLEMS,
     validate_problem_config,
 )
@@ -61,7 +62,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    help="Problem name. Loads configs/<problem>.yaml unless --config "
                         "is given. Defaults to erdos. "
                         "One of: circle_packing, "
-                        "erdos, ac1, ac2, denoising, gpu_mode.")
+                        "erdos, ac1, ac2, denoising, optical_fiber, gpu_mode.")
     p.add_argument("--config", default=None, help="Explicit path to a YAML config (overrides the --problem lookup).")
     p.add_argument("--hardware-profile", type=hardware_profile, default=None,
                    metavar="{RTX6000,B200_full_ram,B300_full_ram,H100,H200}",
@@ -463,6 +464,7 @@ def load_config():
         "erdos": "-erdos-evaluator",
         "ac2": "-ac2-seeds",
         "circle_packing": "-circle-packing",
+        "optical_fiber": "-optical-localfem-1530-1570-v1",
     }.get(merged["problem"], "")
     if merged["problem"] in UPSTREAM_ARCHIVE_PROBLEMS:
         merged["max_buffer_size"] = ydict.get("max_buffer_size", 1000)
@@ -771,8 +773,8 @@ def load_config():
     merged["target_modules"] = tuple(merged["target_modules"])
     cfg = SimpleNamespace(**merged)
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
-    if cfg.evaluation_backend != "local" and cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
-        raise ValueError("Remote evaluation supports AC1, AC2, Erdős, and circle packing")
+    if cfg.evaluation_backend != "local" and cfg.problem not in ROUTED_PROBLEMS:
+        raise ValueError(f"Remote evaluation supports {sorted(ROUTED_PROBLEMS)}")
     if (cfg.problem in {"ac1", "ac2", "erdos"} and not os_scheduled_cpu_evaluation
             and cfg.evaluation["local"]):
         _isolated_ac1_cpu_pairs(cfg)

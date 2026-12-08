@@ -11,7 +11,8 @@ from pathlib import Path
 HINGE_MODE = "hinge"
 ADVANTAGE_MODES = ("entropic", HINGE_MODE)
 PARENT_SELECTION_MODES = ("puct", "uct")
-UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing"})
+UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber"})
+ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber"})
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
 
 
@@ -54,10 +55,11 @@ COMMON_OPTIONAL_KEYS = frozenset({
 })
 
 CPU_PROBLEMS = frozenset({
-    "circle_packing", "erdos", "ac1", "ac2", "denoising",
+    "circle_packing", "erdos", "ac1", "ac2", "denoising", "optical_fiber",
 })
 
 PROBLEM_REQUIRED_KEYS = {
+    "optical_fiber": frozenset({"eval_cpus"}),
     "circle_packing": frozenset({
         "num_circles", "eval_cpus",
     }),
@@ -75,6 +77,7 @@ PROBLEM_REQUIRED_KEYS = {
 }
 
 PROBLEM_OPTIONAL_KEYS = {
+    "optical_fiber": frozenset(),
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
     "ac1": frozenset({"target_print"}),
@@ -242,8 +245,8 @@ def validate_problem_config(
         _positive_int(data, "local_eval_workers", source)
     if "evaluation" in data:
         normalize_evaluation(data["evaluation"])
-        if problem not in {"ac1", "ac2", "erdos", "circle_packing"}:
-            raise ValueError("evaluation resource selection supports AC1, AC2, Erdős, and circle packing")
+        if problem not in ROUTED_PROBLEMS:
+            raise ValueError(f"evaluation resource selection supports {sorted(ROUTED_PROBLEMS)}")
     if "eval_progress_interval_s" in data:
         value = data["eval_progress_interval_s"]
         if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value <= 0:

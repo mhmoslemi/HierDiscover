@@ -5,6 +5,7 @@ Names accepted:
   erdos | erdos_min_overlap        -> ErdosMinOverlap
   ac1 | ac2 | ac_inequalities      -> ACInequalities      (problem_type in cfg)
   denoising | single_cell          -> Denoising
+  optical_fiber                   -> OpticalFiber
   gpu_mode | kernel | trimul        -> GpuMode             (problem_type in cfg)
        | mla_decode_nvidia
   ahc | algorithm_engineering      -> Not Implemented 
@@ -17,7 +18,7 @@ from __future__ import annotations
 def available_problems():
     return [
         "circle_packing", "erdos", "ac1", "ac2",
-        "denoising", "gpu_mode", "ahc",
+        "denoising", "optical_fiber", "gpu_mode", "ahc",
     ]
 
 
@@ -42,6 +43,10 @@ def get_problem(name: str, cfg: dict):
     if key in ("denoising", "single_cell", "single_cell_analysis", "scrna"):
         from problems.denoising import Denoising
         return Denoising(cfg)
+
+    if key == "optical_fiber":
+        from problems.optical_fiber import OpticalFiber
+        return OpticalFiber(cfg)
 
     if key in ("gpu_mode", "kernel", "kernel_engineering", "trimul", "mla_decode_nvidia", "mla"):
         from problems.gpu_mode import GpuMode

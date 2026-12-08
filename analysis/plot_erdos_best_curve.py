@@ -85,6 +85,8 @@ def _run_info(run_dir):
         return config, problem, "sum of radii", True
     if problem in ("erdos", "erdos_min_overlap", "erdos_minimum_overlap"):
         return config, "erdos", "C₅ bound", False
+    if problem == "optical_fiber":
+        return config, problem, "Final Validation Score", False
     if problem in ("denoising", "single_cell", "single_cell_analysis", "scrna"):
         return config, problem, "MSE", False
     if problem in ("ac1", "ac2", "ac_inequalities", "autocorrelation",

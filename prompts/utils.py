@@ -32,7 +32,10 @@ def render_state_context(metric_name: str, target: float, parent: ParentContext,
                 before=parent.previous_raw_score, after=score,
             )
         else:
-            context += base.CURRENT_VALUE.format(metric_name=metric_name, after=score)
+            context += base.CURRENT_VALUE.format(
+                metric_name=metric_name, direction="higher" if maximize else "lower",
+                after=score,
+            )
         gap = target - score if maximize else score - target
         context += base.TARGET_GAP.format(target=target, gap=gap)
 

@@ -62,6 +62,7 @@ class RewardResult:
     stdout: str = ""
     code: str = ""
     construction: Optional[list] = None  
+    geometry: Optional[dict] = None  # exact evaluated optical cross-section
     # Failure stage preserved in rollout diagnostics.
     # code = malformed source/runtime/interface bug; constraint = a runnable
     # program rejected by the scientific verifier; timeout/infrastructure are

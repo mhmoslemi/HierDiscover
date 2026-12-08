@@ -32,11 +32,15 @@ def source_bundle(backend="nibi"):
         "evaluation/sandbox.py", "evaluation/reward.py", "evaluation/execution.py", "problems/__init__.py",
         "problems/registry.py", "problems/base.py", "problems/ac_inequalities.py",
         "problems/erdos.py", "problems/circle_packing.py",
+        "problems/optical_fiber.py", "evaluation/optical_fiber.py",
+        "requirements/requirements-optical.txt",
         "generation/__init__.py", "generation/output_validation.py",
         "examples/ac_inequalities/seeds.py")]
     if backend == "vulcan":
         paths.append(root / "evaluation/vulcan_worker.py")
     paths.extend((root / "prompts").rglob("*.py"))
+    from evaluation.optical_fiber import source_files
+    paths.extend(source_files())
     return {str(path.relative_to(root)): path.read_text() for path in sorted(paths)}
 
 
