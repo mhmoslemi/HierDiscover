@@ -161,7 +161,8 @@ def load_rollout_logprobs(path):
 class StepPlotter:
     """Refresh step plots off the training thread, in order.
 
-    Use the same Python environment, headless CPU-only subprocesses, and a
+    Optical geometry plots use the configured evaluation Python; other plots
+    use the current Python. All are headless CPU-only subprocesses with a
     bounded timeout per script. A single worker avoids competing plot writes;
     --max-step prevents a queued plot from including a later unfinished step.
     Diagnostics go to plots.log, and failures never invalidate training.
@@ -205,12 +206,13 @@ class StepPlotter:
         import subprocess
         import sys
 
-        environment = dict(os.environ)
-        environment.update({
+        plot_settings = {
             "MPLBACKEND": "Agg", "CUDA_VISIBLE_DEVICES": "",
             "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
             "MKL_NUM_THREADS": "1",
-        })
+        }
+        environment = dict(os.environ)
+        environment.update(plot_settings)
         script_dir = Path(__file__).resolve().parent
         try:
             with (self.run_dir / "plots.log").open("a", encoding="utf-8") as log:
@@ -220,10 +222,18 @@ class StepPlotter:
                     log.write(f"\n=== step {step}: {script} ===\n")
                     log.flush()
                     try:
+                        python, script_environment = sys.executable, environment
+                        if script == "analysis.plot_optical_fiber":
+                            config = json.loads((self.run_dir / "config.json").read_text())
+                            if config.get("eval_python"):
+                                from evaluation.python_environment import resolve_evaluation_python, evaluation_environment
+                                python = resolve_evaluation_python(config["eval_python"])
+                                script_environment = evaluation_environment(python)
+                                script_environment.update(plot_settings)
                         result = subprocess.run(
-                            [sys.executable, "-m", script,
+                            [python, "-m", script,
                              str(self.run_dir), "--max-step", str(step), *options],
-                            cwd=script_dir, env=environment, stdin=subprocess.DEVNULL,
+                            cwd=script_dir, env=script_environment, stdin=subprocess.DEVNULL,
                             stdout=log, stderr=subprocess.STDOUT,
                             timeout=120, check=False,
                         )

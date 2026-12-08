@@ -12,6 +12,7 @@ import argparse
 import json
 from pathlib import Path
 
+from analysis.optical_metrics import read_optical_metrics, optical_metric_rows
 from evaluation.optical_fiber import geometry_from_data, geometry_program
 from experiment_io import load_best_state_snapshot
 
@@ -29,7 +30,8 @@ def _material_map(geometry):
 
 
 def render_geometry(geometry, output, *, score=None, title="Best optical fiber",
-                    subtitle="Fiber cross-section  |  1530 / 1570 nm benchmark", caption=None):
+                    subtitle="Fiber cross-section  |  1530 / 1570 nm benchmark", caption=None,
+                    metrics=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -43,6 +45,7 @@ def render_geometry(geometry, output, *, score=None, title="Best optical fiber",
     from shapely.ops import nearest_points
 
     fiber, disc, glass = _material_map(geometry)
+    metrics = read_optical_metrics(metrics)
     if glass.is_empty:
         raise ValueError("The cross-section contains no glass")
     radius = float(fiber.outer_radius)
@@ -110,13 +113,33 @@ def render_geometry(geometry, output, *, score=None, title="Best optical fiber",
                             Patch(facecolor="white", edgecolor=ink, label="Air")],
                    loc="upper left", bbox_to_anchor=(.695, .355), frameon=False,
                    ncol=2, fontsize=11, handlelength=1.3, columnspacing=1.5)
-        fig.text(.705, .245, f"Outer diameter: {2 * radius:g} µm\n"
-                 f"Geometry elements: {len(fiber.elements)}",
-                 fontsize=12, color=ink, linespacing=1.7)
+        if metrics:
+            fig.text(.065, .035, f"Outer diameter: {2 * radius:g} µm  |  Geometry elements: {len(fiber.elements)}",
+                     fontsize=10.5, color=muted)
+            table_axis = fig.add_axes([.695, .17, .28, .135])
+            table_axis.axis("off")
+            table = table_axis.table(
+                cellText=[[label, f"{loss:.6g}", f"{homer:.6g}"]
+                          for label, loss, homer in optical_metric_rows(metrics)],
+                colLabels=["Wavelength", "Loss (dB/km)", "HOMER (dB)"],
+                colWidths=[.29, .36, .35], cellLoc="right", bbox=[0, 0, 1, 1],
+            )
+            table.auto_set_font_size(False)
+            table.set_fontsize(10)
+            for (row, column), cell in table.get_celld().items():
+                cell.set_edgecolor("#ced9df")
+                cell.get_text().set_color(ink)
+                if row in (0, 3):
+                    cell.set_facecolor("#eef5f8")
+                    cell.get_text().set_weight("bold")
+        else:
+            fig.text(.705, .245, f"Outer diameter: {2 * radius:g} µm\n"
+                     f"Geometry elements: {len(fiber.elements)}",
+                     fontsize=12, color=ink, linespacing=1.7)
         if caption is None:
             caption = ("Geometry example\nNo FEM score measured" if score is None else
                        f"Final Validation Score: {score:.7g}\nLower is better")
-        fig.text(.705, .135, caption, fontsize=11, color=muted, linespacing=1.7)
+        fig.text(.705, .08 if metrics else .135, caption, fontsize=11, color=muted, linespacing=1.7)
 
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -125,7 +148,7 @@ def render_geometry(geometry, output, *, score=None, title="Best optical fiber",
             fig.savefig(temporary, format=path.suffix.lstrip("."), dpi=220, facecolor="white")
             temporary.replace(path)
         output.with_suffix(".json").write_text(json.dumps({
-            "geometry": geometry, "raw_score": score,
+            "geometry": geometry, "raw_score": score, **metrics,
         }, indent=2, allow_nan=False) + "\n")
         return output
     finally:
@@ -151,7 +174,7 @@ def plot_best(run_dir, *, max_step=None, output=None):
         if not isinstance(geometry, dict):
             break
         return render_geometry(geometry, output or run_dir / "best_optical_fiber.png",
-                               score=float(best["raw_score"]))
+                               score=float(best["raw_score"]), metrics=read_optical_metrics(meta))
     raise ValueError("The winning rollout has no saved geometry; the plot was not regenerated")
 
 
@@ -183,7 +206,8 @@ def main():
             elif score is None:
                 caption = "Saved geometry\nNo benchmark score supplied"
             output = render_geometry(payload.get("geometry", payload), output, score=score,
-                                     title="Optical fiber solution", subtitle=subtitle, caption=caption)
+                                     title="Optical fiber solution", subtitle=subtitle, caption=caption,
+                                     metrics=read_optical_metrics(payload))
         elif args.file:
             from evaluation.sandbox import run_code
 

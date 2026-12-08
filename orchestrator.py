@@ -1055,6 +1055,14 @@ def _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value):
     else:
         message = (f'[step {step_idx}] best-ever raw {problem.metric_name}: unavailable')
         print(f"\033[93m{message}\033[0m", flush=True)
+    if getattr(problem, "name", None) == "optical_fiber":
+        from analysis.optical_metrics import read_optical_metrics, optical_metric_rows
+        metrics = read_optical_metrics(stdout=getattr(best_raw, "observation", ""))
+        if metrics:
+            for label, loss, homer in optical_metric_rows(metrics):
+                print(f"[step {step_idx}] best-ever optical {label}: loss={loss:.6g} dB/km; HOMER={homer:.6g} dB", flush=True)
+        else:
+            print(f"[step {step_idx}] best-ever optical loss/HOMER: unavailable", flush=True)
     return best_seen_result
 
 
@@ -2147,6 +2155,14 @@ def _main(trainer_startup, run_resources):
     elif cfg.problem == "optical_fiber" and cfg.evaluation["local"]:
         from evaluation.optical_fiber import require_environment
         require_environment()
+    denoising_report_cpus = ()
+    if cfg.problem == "denoising":
+        from runtime.denoising_reporting import ensure_report_data, reporting_cpu_ids
+        if cfg.os_scheduled_cpu_evaluation:
+            raise ValueError("Denoising background reporting needs isolated local CPU evaluation")
+        denoising_report_cpus = reporting_cpu_ids(cfg)
+        ensure_report_data(cfg)
+        print(f"[denoising-report] dedicated CPUs {list(denoising_report_cpus)}; rollout workers unchanged")
     if nibi_evaluator is not None:
         problem._nibi_evaluator = nibi_evaluator
     if saved_step_pool is not None:
@@ -2717,6 +2733,15 @@ def _main(trainer_startup, run_resources):
     # ---- main loop ----
     from experiment_io import StepPlotter
     step_plotter = StepPlotter(exp_dir, cfg.problem)
+    denoising_reporter = None
+    evaluation_complete = step_plotter.submit
+    # A finish-pending launch immediately restarts; the next launch replays its snapshots.
+    if cfg.problem == "denoising" and not finish_pending_step:
+        from runtime.denoising_reporting import DenoisingReporter
+        denoising_reporter = DenoisingReporter(exp_dir, cfg, denoising_report_cpus)
+        def evaluation_complete(step):
+            denoising_reporter.submit(step)
+            step_plotter.submit(step)
     cumulative_training_seconds = 0.0
     for completed_step in range(start_step):
         summary_path = (Path(exp_dir) / f"step{completed_step:02d}" / f"step{completed_step:02d}.summary.json")
@@ -2761,7 +2786,7 @@ def _main(trainer_startup, run_resources):
                 sampling_adapter_path=(current_policy_adapter_path
                                        if nibi_ttt_rollouts and not sample_base_policy else None),
                 sample_base_policy=sample_base_policy,
-                evaluation_complete=step_plotter.submit,
+                evaluation_complete=evaluation_complete,
                 pending_artifacts=pending_artifacts, hinge_frontier=hinge_frontier)
 
             stats = stats or {}
@@ -2846,6 +2871,8 @@ def _main(trainer_startup, run_resources):
             print("[shutdown] stopping process-distributed trainer ...")
             parallel_trainer.shutdown(
                 for_restart=(generation_restart_reason is not None))
+        if denoising_reporter is not None:
+            denoising_reporter.close(wait=sys.exc_info()[0] is None and generation_restart_reason is None)
 
     if evaluation_handoff is not None:
         from runtime.run_supervisor import request_evaluation

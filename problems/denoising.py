@@ -92,7 +92,7 @@ class Denoising(Problem):
         return [{"role": "user", "content": user}]
 
     # ------------------------------------------------------------------
-    def preprocess(self, code: str, parent: ParentContext) -> str:
+    def preprocess(self, code: str, parent: ParentContext, *, evaluation_driver=None) -> str:
         from examples.denoising.source import (
             EVALUATE_MSE_FUNC, EVALUATE_POISSON_FUNC, RUN_DENOISING_EVAL_FUNC,
         )
@@ -125,7 +125,7 @@ def run_denoising():
             imports + "\n\n"
             + EVALUATE_MSE_FUNC + "\n\n"
             + EVALUATE_POISSON_FUNC + "\n\n"
-            + RUN_DENOISING_EVAL_FUNC + "\n\n"
+            + (RUN_DENOISING_EVAL_FUNC if evaluation_driver is None else evaluation_driver) + "\n\n"
             + code + "\n\n"
             + wrapper
         )

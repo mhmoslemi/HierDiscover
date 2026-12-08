@@ -52,6 +52,13 @@ class OpticalFiber(Problem):
         result.valid = True
         result.geometry = output.get("geometry")
         result.raw_score = raw
+        result.metrics = {
+            f"band_{label}_{name}": float(metrics[f"band_{label}_{name}"])
+            for label in ("1530", "1570")
+            for name in ("loss_dB_km", "hom_extinction_ratio_dB")
+        }
+        result.metrics["worst_loss_dB_km"] = max(result.metrics[f"band_{label}_loss_dB_km"] for label in ("1530", "1570"))
+        result.metrics["worst_hom_extinction_ratio_dB"] = min(result.metrics[f"band_{label}_hom_extinction_ratio_dB"] for label in ("1530", "1570"))
         # Valid rewards are positive, bounded by 1; invalid programs keep fail_score.
         result.reward = 1.0 / (1.0 + raw - evaluator.TARGET)
         result.msg = f"{evaluator.BENCHMARK_VERSION}; Final Validation Score: {raw:.9g}"
