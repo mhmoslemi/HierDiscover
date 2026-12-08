@@ -33,6 +33,8 @@ def check_evaluation_environment(problem, python):
     python = resolve_evaluation_python(python)
     if problem == "denoising":
         imports = """import numpy, scipy, sklearn, graphtools, scprep, anndata, scanpy
+import openproblems.data
+openproblems.data.no_cleanup()
 from molecular_cross_validation.mcv_sweep import poisson_nll_loss
 from openproblems.data.pancreas import load_pancreas
 from openproblems.tasks.denoising.datasets.utils import split_data
