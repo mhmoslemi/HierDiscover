@@ -79,8 +79,7 @@ class DenoisingReporter:
         self.run_dir, self.cfg, self.cpus = Path(run_dir), cfg, tuple(cpus)
         self.submitted = set()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="denoising-report")
-        # A data/seed change must not reuse another benchmark's cached numbers.
-        self.context = repr((getattr(cfg, "eval_seed", 42), getattr(cfg, "eval_cpus", 2),
+        self.context = repr(("ttt-notebook-v1", getattr(cfg, "eval_cpus", 2),
                              getattr(cfg, "sandbox_timeout_s", 530)))
         for name in DATASETS:
             path = REPORT_DATA_DIR / name / "baseline.json"
@@ -105,7 +104,7 @@ class DenoisingReporter:
                     return
             metadata = {"step": step, "state_id": snapshot["state_id"],
                         "found_step": snapshot["found_step"], "code_hash": key,
-                        "split_seed": 0, "eval_seed": int(getattr(self.cfg, "eval_seed", 42)),
+                        "split_seed": 0, "candidate_kwargs": {"verbose": True},
                         "cpus": list(self.cpus), "status": "pending"}
             _write_json(output, metadata)
             self.pool.submit(self._report, code, metadata, output)

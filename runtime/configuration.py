@@ -831,7 +831,7 @@ def _isolated_evaluation_cpu_ids(cfg=None):
 
 
 def _isolated_ac1_cpu_pairs(cfg):
-    """Group allowed logical CPUs like upstream TTT, with an optional worker limit."""
+    """Assign CPU groups to workers, sharing groups when workers outnumber them."""
     cpu_ids = _isolated_evaluation_cpu_ids(cfg)
     cpus_per_eval = max(1, int(getattr(cfg, "eval_cpus", 2)))
     pairs = [tuple(cpu_ids[index:index + cpus_per_eval])
@@ -839,10 +839,6 @@ def _isolated_ac1_cpu_pairs(cfg):
     if not pairs and getattr(cfg, "evaluation_backend", "local") != "mixed":
         raise RuntimeError(f"isolated evaluation requires {cpus_per_eval} available logical CPUs")
     worker_limit = getattr(cfg, "local_eval_workers", None)
-    if worker_limit is not None:
-        if len(pairs) < worker_limit:
-            raise ValueError(
-                f"local_eval_workers={worker_limit} needs {worker_limit * cpus_per_eval} evaluation CPUs; "
-                f"only {len(cpu_ids)} remain after inference reservations")
-        pairs = pairs[:worker_limit]
+    if pairs and worker_limit is not None:
+        pairs = [pairs[index % len(pairs)] for index in range(worker_limit)]
     return pairs

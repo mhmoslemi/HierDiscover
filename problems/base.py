@@ -148,9 +148,9 @@ class Problem(ABC):
                        on_sandbox_deadline=None,
                        ) -> RewardResult:
         res = RewardResult(reward=self.fail_score)
-        ac1_ttt_rollouts = (getattr(self, "problem_type", None) == "ac1"
-                            and self.cfg.get("ac1_ttt_rollouts", False))
-        if ac1_ttt_rollouts:
+        ttt_rollouts = (self.name == "denoising" or (
+            getattr(self, "problem_type", None) == "ac1" and self.cfg.get("ac1_ttt_rollouts", False)))
+        if ttt_rollouts:
             from generation.output_validation import ttt_ac1_program, ttt_ac1_python_block
 
             stored_code = (ttt_ac1_python_block(response_text) if final_answer_text is None

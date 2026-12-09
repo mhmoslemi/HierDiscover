@@ -512,7 +512,7 @@ def _restore_legacy_archive(sampler, exp_dir, before_step, *, tokenizer=None):
             continue
         text_path = meta_path.with_name(meta_path.name.removesuffix(".meta.json") + ".txt")
         try:
-            if sampler.ac1_ttt_rollouts:
+            if sampler.ac1_ttt_rollouts or sampler.problem_name == "denoising":
                 token_path = text_path.with_suffix(".tokens.zlib")
                 if tokenizer is not None and token_path.is_file():
                     code = ttt_ac1_response_code(tokenizer, load_rollout_token_ids(token_path))
@@ -709,7 +709,7 @@ def _sample_step_parents(sampler, cfg, exp_dir, step_idx, *, reuse_saved=False):
 
 
 def _rollout_code_input(cfg, tokenizer, token_ids, response_text, prompt_text):
-    if getattr(cfg, "ac1_ttt_rollouts", False):
+    if getattr(cfg, "ac1_ttt_rollouts", False) or cfg.problem == "denoising":
         block = ttt_ac1_response_code(tokenizer, token_ids)
         return block, None if block else "missing Python block"
     from generation.gen_workers import native_final_answer_scope
@@ -798,7 +798,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         return None, None, {"evaluation_isolated": True, "evaluation_workers": 0,
                             "evaluation_cpu_count": 0, "evaluation_processes_per_cpu": 0}
     cpus_per_slot = len(allocations[0]) if paired else 1
-    isolated_cpu_count = len(allocations) * cpus_per_slot
+    isolated_cpu_count = len(set(allocations)) * cpus_per_slot
     isolated_processes_per_cpu = 1 if paired else int(cfg.reward_workers)
     isolated_cpu_slots = Queue()
     # Give each CPU a slot before allowing any to host a second sandbox.
@@ -812,9 +812,12 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     # FEM needs a larger admission reservation; neither path imposes RLIMIT_AS.
     isolated_memory_reservation_bytes = (8 if cfg.problem == "optical_fiber" else 1) * 1024**3
     unit = "CPU" if cpus_per_slot == 1 else "CPU pair"
-    placement = (f"one sandbox per exclusive {unit}; " if paired else
-                 f"up to {isolated_processes_per_cpu}/CPU from reward_workers; each "
-                 "process tree is pinned to one CPU and ")
+    if paired:
+        placement = (f"workers share {unit}s; " if len(set(allocations)) < len(allocations)
+                     else f"one sandbox per exclusive {unit}; ")
+    else:
+        placement = (f"up to {isolated_processes_per_cpu}/CPU from reward_workers; each "
+                     "process tree is pinned to one CPU and ")
     capture = ("stdout streamed for prompt feedback, stderr capture is bounded"
                if paired and getattr(cfg, "ac1_ttt_rollouts", False)
                else "stdout+stderr capture is bounded")
@@ -2913,7 +2916,7 @@ def _main(trainer_startup, run_resources):
         print(f"Best reward (higher=better): {best.value:.9f}{raw}")
         print(f"Found at step:     {best.timestep}")
         best_code = best.code
-        if ac1_ttt_rollouts:
+        if ac1_ttt_rollouts or cfg.problem == "denoising":
             best_code = ttt_ac1_program(best_code) or best_code
         print(f"\n--- best code ---\n{best_code}\n--- end ---")
         save_final_summary(exp_dir, best.value, best_code, best.timestep,

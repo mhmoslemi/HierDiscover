@@ -118,20 +118,25 @@ def prepare_data(directory=REPORT_DATA_DIR):
 
 
 def reporting_program(code, cfg, dataset):
+    from generation.output_validation import ttt_ac1_program
     from problems.base import ParentContext
     from problems.denoising import Denoising
 
     dataset = Path(dataset)
+    if code.lstrip().startswith("```python"):
+        code = ttt_ac1_program(code) or code
     driver = f'''
 def run_denoising_eval(magic_denoise_fn, seed=42):
+    from openproblems.tasks.denoising.metrics.mse import mse
+    from openproblems.tasks.denoising.metrics.poisson import poisson
     X_train = np.load({str(dataset / 'train.npy')!r}, allow_pickle=False)
     X_test = np.load({str(dataset / 'test.npy')!r}, allow_pickle=False)
-    Y_denoised = np.asarray(magic_denoise_fn(X_train, random_state=seed))
-    if Y_denoised.shape != X_train.shape or not np.isfinite(Y_denoised).all():
-        raise ValueError("Invalid held-out prediction shape or nonfinite counts")
-    if np.any(Y_denoised < 0) or Y_denoised.max() > X_train.sum():
-        raise ValueError("Invalid held-out predicted counts")
-    return float(evaluate_mse(X_test, Y_denoised)), float(evaluate_poisson(X_train, X_test, Y_denoised))
+    adata = anndata.AnnData(shape=X_train.shape)
+    adata.obsm["train"] = scipy.sparse.csr_matrix(X_train)
+    adata.obsm["test"] = scipy.sparse.csr_matrix(X_test)
+    del X_train, X_test
+    adata.obsm["denoised"] = magic_denoise_fn(scprep.utils.toarray(adata.obsm["train"]), verbose=True)
+    return float(mse(adata)), float(poisson(adata))
 '''
     problem = Denoising(vars(cfg))
     return problem.preprocess(code, ParentContext(), evaluation_driver=driver)
