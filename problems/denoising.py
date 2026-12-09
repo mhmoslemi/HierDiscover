@@ -12,6 +12,7 @@ Single-Cell Analysis (scRNA-seq denoising).
  """
 
 from __future__ import annotations
+from functools import cached_property
 from typing import Any, List
 import numpy as np
 from problems.base import Problem, ParentContext, RewardResult, SeedState
@@ -28,13 +29,14 @@ BASELINES = {
 }
 
 
-def verify_denoising(result) -> bool:
+def verify_denoising(result, baseline=None) -> bool:
     if not isinstance(result, (list, tuple)) or len(result) < 2:
         return False
     mse, poisson = result[0], result[1]
     if not np.isfinite(mse) or not np.isfinite(poisson):
         return False
-    baseline = BASELINES["pancreas"]
+    if baseline is None:
+        baseline = BASELINES["pancreas"]
     if poisson < baseline["perfect_poisson"]:
         return False
     poisson_range = baseline["baseline_poisson"] - baseline["perfect_poisson"]
@@ -52,9 +54,26 @@ class Denoising(Problem):
 
     def __init__(self, cfg: dict):
         super().__init__(cfg)
-        if self.target is None:
+        self.dataset = cfg.get("dataset", "ttt")
+        if self.dataset not in ("ttt", "pbmc", "tabula"):
+            raise ValueError("dataset must be ttt, pbmc, or tabula")
+        if self.target is None and self.dataset == "ttt":
             self.target = 0.2316  # Pancreas MAGIC baseline MSE.
         self.eval_seed = int(cfg.get("eval_seed", 42))
+
+    @cached_property
+    def baseline(self):
+        if self.dataset == "ttt":
+            return BASELINES["pancreas"]
+        from evaluation.denoising_reporting import prepared_datasets
+
+        baseline = prepared_datasets()[self.dataset]["baseline"]
+        return {
+            "baseline_mse": baseline["mse_none"],
+            "baseline_poisson": baseline["poisson_none"],
+            "perfect_mse": baseline["mse_perfect"],
+            "perfect_poisson": baseline["poisson_perfect"],
+        }
 
     # ------------------------------------------------------------------
     def build_prompt(self, parent: ParentContext) -> List[dict]:
@@ -81,7 +100,12 @@ class Denoising(Problem):
         else:
             code_section = denoising.WRITE_PROGRAM.format(value_ctx=value_ctx)
 
+        dataset_name = {"ttt": "", "pbmc": "PBMC", "tabula": "Tabula Muris Senis Lung"}[self.dataset]
         user = denoising.TASK_PROMPT.format(
+            dataset_description=(f"Optimization dataset: **{dataset_name}**.\n\n" if dataset_name else ""),
+            baseline_poisson=self.baseline["baseline_poisson"],
+            perfect_poisson=self.baseline["perfect_poisson"],
+            magic_baseline_note=("- MAGIC baseline achieves ≈0.97" if self.dataset == "ttt" else ""),
             evaluate_mse=EVALUATE_MSE_FUNC,
             evaluate_poisson=EVALUATE_POISSON_FUNC,
             code_section=code_section,
@@ -93,6 +117,15 @@ class Denoising(Problem):
         from examples.denoising.source import (
             EVALUATE_MSE_FUNC, EVALUATE_POISSON_FUNC, RUN_DENOISING_EVAL_FUNC,
         )
+        if evaluation_driver is None and self.dataset != "ttt":
+            from evaluation.denoising_reporting import REPORT_DATA_DIR
+            from examples.denoising.source import RUN_DATASET_DENOISING_EVAL_FUNC
+
+            evaluation_driver = RUN_DATASET_DENOISING_EVAL_FUNC + f'''
+
+def run_denoising_eval(magic_denoise_fn, seed=42):
+    return run_dataset_denoising_eval(magic_denoise_fn, {str(REPORT_DATA_DIR / self.dataset)!r}, seed=seed)
+'''
 
         imports = f"""import numpy as np
 import scipy
@@ -142,7 +175,7 @@ def run_denoising():
             res.msg = "bad_return_values"
             res.failure_kind = "code"
             return res
-        if not verify_denoising(output):
+        if not verify_denoising(output, self.baseline):
             res.msg = "Invalid solution."
             return res
         mse, poisson = output[0], output[1]
@@ -158,7 +191,7 @@ def run_denoising():
         res.raw_score = float(current_mse)
         res.poisson = float(poisson)
         res.reward = reward
-        baseline = BASELINES["pancreas"]
+        baseline = self.baseline
         res.metrics = {
             "mse": res.raw_score,
             "poisson": res.poisson,
@@ -178,7 +211,28 @@ def run_denoising():
 
         code = MAGIC_FUNC
         baseline_mse = 0.2316  # value used in create_initial_state
+        baseline_poisson = 0.0370
+        if self.dataset != "ttt":
+            baseline_mse, baseline_poisson = self.starting_metrics
+            if self.target is None:
+                self.target = baseline_mse
         value = 0.24
         return [SeedState(code=code, value=value, raw_score=baseline_mse,
-                          construction=[], poisson=0.0370)
+                          construction=[], poisson=baseline_poisson)
                 for _ in range(self.num_seed_states)]
+
+    @cached_property
+    def starting_metrics(self):
+        from evaluation.sandbox import run_code
+        from examples.denoising.source import MAGIC_FUNC
+
+        outcome = run_code(
+            self.preprocess(MAGIC_FUNC, ParentContext()), self.entrypoint,
+            self.cfg.get("sandbox_timeout_s", 530), max_cpus=self.sandbox_max_cpus,
+            python_executable=self.cfg.get("eval_python"))
+        if not outcome["ok"]:
+            raise RuntimeError(f"Could not evaluate {self.dataset} MAGIC seed: {outcome.get('error')}")
+        mse, poisson = map(float, outcome["value"])
+        if not np.isfinite(mse) or not np.isfinite(poisson):
+            raise ValueError(f"Nonfinite {self.dataset} MAGIC seed metrics")
+        return mse, poisson

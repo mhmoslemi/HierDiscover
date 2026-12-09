@@ -16,7 +16,7 @@ Your prediction is evaluated against held-out molecules using two metrics:
 
 You need to implement a novel denoising algorithm that outperforms the current state-of-the-art without overfitting.
 
-## Data Format
+{dataset_description}## Data Format
 
 - Input `X`: numpy array of shape (n_cells, n_genes) - **raw count data**
 - Output: numpy array of same shape - your denoised counts
@@ -36,8 +36,8 @@ Your output is evaluated using these exact functions:
 ## Scoring
 
 **Poisson is a HARD CONSTRAINT.** Your solution is REJECTED if `poisson_norm < 0.97`.
-- `poisson_norm = (0.257575 - poisson) / (0.257575 - 0.031739)`
-- MAGIC baseline achieves ≈0.97
+- `poisson_norm = ({baseline_poisson} - poisson) / ({baseline_poisson} - {perfect_poisson})`
+{magic_baseline_note}
 
 **Reward = MSE score only** (after passing Poisson constraint).
 

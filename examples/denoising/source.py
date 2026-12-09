@@ -14,4 +14,5 @@ _functions = {
 EVALUATE_MSE_FUNC = _functions["evaluate_mse"]
 EVALUATE_POISSON_FUNC = _functions["evaluate_poisson"]
 RUN_DENOISING_EVAL_FUNC = _functions["run_denoising_eval"]
+RUN_DATASET_DENOISING_EVAL_FUNC = _functions["run_dataset_denoising_eval"]
 MAGIC_FUNC = _functions["magic_denoise"]

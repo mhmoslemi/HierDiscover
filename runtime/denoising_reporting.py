@@ -104,6 +104,7 @@ class DenoisingReporter:
                     return
             metadata = {"step": step, "state_id": snapshot["state_id"],
                         "found_step": snapshot["found_step"], "code_hash": key,
+                        "optimization_dataset": getattr(self.cfg, "dataset", "ttt"),
                         "split_seed": 0, "candidate_kwargs": {"verbose": True},
                         "cpus": list(self.cpus), "status": "pending"}
             _write_json(output, metadata)

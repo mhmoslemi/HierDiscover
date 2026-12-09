@@ -175,6 +175,25 @@ def run_denoising_eval(magic_denoise_fn, seed=42):
     return (mse, poisson)
 
 
+def run_dataset_denoising_eval(magic_denoise_fn, dataset_dir, seed=42):
+    from pathlib import Path
+
+    X_train = np.load(Path(dataset_dir) / "train.npy", allow_pickle=False)
+    X_test = np.load(Path(dataset_dir) / "test.npy", allow_pickle=False)
+    Y_denoised = magic_denoise_fn(X_train, random_state=seed)
+
+    if not np.isfinite(Y_denoised).all():
+        return (np.inf, np.inf)
+    if np.any(Y_denoised < 0):
+        return (np.inf, np.inf)
+    if Y_denoised.max() > X_train.sum():
+        return (np.inf, np.inf)
+
+    mse = evaluate_mse(X_test, Y_denoised)
+    poisson = evaluate_poisson(X_train, X_test, Y_denoised)
+    return (mse, poisson)
+
+
 EVALUATE_MSE_FUNC = inspect.getsource(evaluate_mse)
 EVALUATE_POISSON_FUNC = inspect.getsource(evaluate_poisson)
 MAGIC_FUNC = inspect.getsource(magic_denoise)

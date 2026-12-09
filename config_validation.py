@@ -83,7 +83,7 @@ PROBLEM_OPTIONAL_KEYS = {
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
     "ac1": frozenset({"target_print"}),
     "ac2": frozenset({"target_print"}),
-    "denoising": frozenset({"eval_python"}),
+    "denoising": frozenset({"eval_python", "dataset"}),
     "gpu_mode": frozenset({
         "kernel_lib_dir", "kernel_python", "mla_seed_runtime_us", "score_scale",
     }),
@@ -93,6 +93,7 @@ PROBLEM_OPTIONAL_KEYS = {
 # partial external config. This catches exactly the copy/paste failure that put
 # num_circles in every preset.
 EXCLUSIVE_KEY_OWNERS = {
+    "dataset": frozenset({"denoising"}),
     "num_circles": frozenset({"circle_packing"}),
     "degenerate_threshold": frozenset({"circle_packing"}),
     "eval_seed": frozenset({"denoising"}),
@@ -247,6 +248,8 @@ def validate_problem_config(
         not isinstance(data["eval_python"], str) or not data["eval_python"].strip()
     ):
         raise ValueError(f"{_label(source)}: eval_python must be a non-empty Python executable path")
+    if "dataset" in data and data["dataset"] not in ("ttt", "pbmc", "tabula"):
+        raise ValueError(f"{_label(source)}: dataset must be ttt, pbmc, or tabula")
     if "local_eval_workers" in data:
         _positive_int(data, "local_eval_workers", source)
     if "evaluation" in data:

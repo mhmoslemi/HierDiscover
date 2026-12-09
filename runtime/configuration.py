@@ -400,6 +400,13 @@ def load_config():
     # (this lets e.g. configs/gpu_mode_trimul.yaml declare `problem: gpu_mode`
     # while --problem just selects the file). With no YAML, --problem is the key.
     merged["problem"] = ydict.get("problem", problem_name)
+    if merged["problem"] == "denoising":
+        dataset = ydict.get("dataset", saved.get("dataset", "ttt"))
+        if saved and dataset != saved.get("dataset", "ttt"):
+            raise ValueError(
+                "Cannot change the denoising dataset on resume: saved rewards and "
+                "search statistics belong to a different dataset. Start a new run.")
+        merged["dataset"] = dataset
 
     # 2) Overlay recognized settings from the saved run.
     if saved:

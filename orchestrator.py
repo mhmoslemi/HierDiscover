@@ -2215,12 +2215,16 @@ def _main(trainer_startup, run_resources):
                 problem.kernel_python, problem.gpu_type, problem.triton_version,
                 gpu_id=gpu_id)
 
+    # Dataset-specific seed metrics also resolve the automatic baseline target.
+    seeds = problem.seed_states() if cfg.problem == "denoising" else None
     startup_log.begin_summary()
     print("=" * 70)
     print("Single-Model Discovery")
     print("=" * 70)
     problem_type = getattr(cfg, "problem_type", "")
     print(f"Problem:            {cfg.problem}" + (f" ({problem_type})" if problem_type else ""))
+    if cfg.problem == "denoising":
+        print(f"Dataset:            {problem.dataset}")
     print(f"Entrypoint:         {getattr(problem, 'entrypoint', '?')}")
     print(f"Metric:             {getattr(problem, 'metric_name', '?')} "
           f"({'maximize' if getattr(problem, 'maximize', True) else 'minimize'})")
@@ -2256,7 +2260,7 @@ def _main(trainer_startup, run_resources):
               f"PP={cfg.vllm_pipeline_parallel_size}")
     print(f"Configured target:  {cfg.target}")
     target_label = "Print/baseline target" if cfg.problem == "denoising" else "Print/SOTA target"
-    print(f"{target_label}:  {getattr(cfg, 'target_print', cfg.target)}")
+    print(f"{target_label}:  {getattr(cfg, 'target_print', problem.target)}")
     print(f"Steps:              {cfg.num_steps}")
     selection = cfg.parent_selection
     selection_detail = f"c={cfg.puct_c}"
@@ -2300,7 +2304,8 @@ def _main(trainer_startup, run_resources):
     print(f"[init] {action}: {exp_dir}")
 
     # ---- seed states (problem-defined) ----
-    seeds = problem.seed_states()
+    if seeds is None:
+        seeds = problem.seed_states()
     print(f"[init] problem produced {len(seeds)} seed state(s)")
     setting_log_only("Settings: setting.log   |   Terminal: temirnal.log   |   Results: result.txt")
     print = console_print
