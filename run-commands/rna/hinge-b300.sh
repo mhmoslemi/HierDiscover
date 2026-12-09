@@ -8,6 +8,7 @@ export AVAILABLE_GPUS="${AVAILABLE_GPUS:-0,1,2,3}"
 export TTT_LAUNCH_ADVANTAGE_DEFAULT=hinge
 export TRIOUT=100  # Directory label only.
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export OPENPROBLEMS_CACHE_DIR="${OPENPROBLEMS_CACHE_DIR:-/home/mhm/software/optical-denoising/data/openproblems_cache}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 # Keep persistent caches in the checkout and use shared memory for temporary work.
