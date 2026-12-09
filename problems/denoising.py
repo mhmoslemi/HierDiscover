@@ -53,9 +53,8 @@ class Denoising(Problem):
     def __init__(self, cfg: dict):
         super().__init__(cfg)
         if self.target is None:
-            self.target = 0.97  # poisson_norm constraint threshold (informational)
+            self.target = 0.2316  # Pancreas MAGIC baseline MSE.
         self.eval_seed = int(cfg.get("eval_seed", 42))
-        self.budget_s = float(cfg.get("budget_s", 400))
 
     # ------------------------------------------------------------------
     def build_prompt(self, parent: ParentContext) -> List[dict]:
@@ -86,8 +85,6 @@ class Denoising(Problem):
             evaluate_mse=EVALUATE_MSE_FUNC,
             evaluate_poisson=EVALUATE_POISSON_FUNC,
             code_section=code_section,
-            budget_s=f"{self.budget_s:g}",
-            eval_cpus=self.eval_cpus,
         )
         return [{"role": "user", "content": user}]
 

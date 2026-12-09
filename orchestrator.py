@@ -1032,7 +1032,7 @@ def _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value):
             target = float(target) if target is not None else None
         except (TypeError, ValueError):
             target = None
-        beats_sota = bool(
+        beats_target = bool(
             improved and target is not None and math.isfinite(target)
             and (best_value > target if problem.maximize else best_value < target)
         )
@@ -1041,9 +1041,11 @@ def _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value):
             f"{best_value:.9f} ({direction}; "
             f"reward={float(best_raw.value):.9f}, found step={best_raw.timestep})"
         )
-        if beats_sota:
+        if beats_target:
             margin = (best_value - target if problem.maximize else target - best_value)
-            message += (f'  🏆 CONGRATULATIONS — NEW SOTA! target={target:.12f}, beaten by {margin:.12f} 🏆')
+            achievement = ("MAGIC BASELINE BEATEN" if cfg.problem == "denoising"
+                           else "CONGRATULATIONS — NEW SOTA")
+            message += (f'  🏆 {achievement}! target={target:.12f}, beaten by {margin:.12f} 🏆')
             color = "\033[32m"       # dark green
         elif improved:
             message += "  ★ NEW RUN BEST"
@@ -2214,7 +2216,8 @@ def _main(trainer_startup, run_resources):
         print(f"vLLM parallelism:   TP={cfg.vllm_tensor_parallel_size or 'auto'} "
               f"PP={cfg.vllm_pipeline_parallel_size}")
     print(f"Configured target:  {cfg.target}")
-    print(f"Print/SOTA target:  {getattr(cfg, 'target_print', cfg.target)}")
+    target_label = "Print/baseline target" if cfg.problem == "denoising" else "Print/SOTA target"
+    print(f"{target_label}:  {getattr(cfg, 'target_print', cfg.target)}")
     print(f"Steps:              {cfg.num_steps}")
     selection = cfg.parent_selection
     selection_detail = f"c={cfg.puct_c}"
