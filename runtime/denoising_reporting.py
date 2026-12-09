@@ -17,16 +17,7 @@ def reporting_cpu_ids(cfg):
 
     available = _isolated_evaluation_cpu_ids(cfg)
     used = {cpu for pair in _isolated_ac1_cpu_pairs(cfg) for cpu in pair}
-    # Avoid sharing a physical core's SMT siblings with regular evaluation.
-    def core(cpu):
-        path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        try:
-            return (int((path / "physical_package_id").read_text()),
-                    int((path / "core_id").read_text()))
-        except (OSError, ValueError):
-            return (cpu, cpu)
-    used_cores = {core(cpu) for cpu in used}
-    spare = [cpu for cpu in available if cpu not in used and core(cpu) not in used_cores]
+    spare = [cpu for cpu in available if cpu not in used]
     count = max(1, int(cfg.eval_cpus))
     if len(spare) < count:
         raise ValueError(f"Denoising reporting needs {count} spare CPUs outside the rollout workers; "
