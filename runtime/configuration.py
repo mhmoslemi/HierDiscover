@@ -113,6 +113,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="GPT-OSS checkpoint name or local path for generation and LoRA training.")
     p.add_argument("--load-in-4bit", action="store_const", const=True, default=None)
     p.add_argument("--max-seq-length", type=int, default=None)
+    p.add_argument("--context-short", action=argparse.BooleanOptionalAction, default=None,
+                   help="Use TTT's 32k two-phase completion and forced final answer.")
     p.add_argument("--lora-rank", type=int, default=None)
     p.add_argument("--lora-alpha", type=int, default=None)
     p.add_argument("--lora-dropout", type=float, default=None)
@@ -385,6 +387,7 @@ def load_config():
         from experiment_io import _atomic_write_bytes
         _atomic_write_bytes(snapshot, yaml_source)
     merged = dict(ydict)
+    merged.setdefault("context_short", False)
     # Automatic model profiles provide defaults only. Track every value that
     # came from an operator-controlled source so a profile cannot silently
     # replace it later. Explicit CLI values remain stronger than YAML, and a
@@ -419,6 +422,7 @@ def load_config():
         saved_options = {key: value for key, value in saved.items() if key in resume_keys}
         profile_explicit_keys.update(saved_options)
         merged.update(saved_options)
+        merged["context_short"] = saved.get("context_short", False)
         # Older checkpoints must not inherit a new preset's seed resolutions.
         if merged.get("problem") == "erdos":
             merged["seed_min_points"] = saved.get("seed_min_points", 40)
@@ -519,6 +523,12 @@ def load_config():
                 and saved_basename != coder_basename):
             raise ValueError("--resume requires the same GPT-OSS model size as the saved run")
     merged["coder_model_name"] = coder_name
+    # Effective short limits in a saved run are not long-context overrides.
+    if saved.get("context_short") and not merged["context_short"]:
+        for key in ("max_seq_length", "max_new_tokens"):
+            if key not in ydict and getattr(args, key, None) is None:
+                merged.pop(key, None)
+                profile_explicit_keys.discard(key)
     _apply_coder_model_profile(merged, profile_explicit_keys)
     packed_gpt_oss = merged.get("coder_model_profile") in PACKED_GPT_OSS_PROFILES
     if packed_gpt_oss:

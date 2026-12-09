@@ -30,6 +30,7 @@ def score_remote_execution(problem, execution, output):
     scored.parsed = True
     scored.ran = True
     scored.code = execution.code
+    scored.metrics.update(execution.metrics)
     if not scored.stdout:
         scored.stdout = execution.stdout
     if not scored.valid and not scored.msg:

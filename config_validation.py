@@ -52,6 +52,7 @@ COMMON_OPTIONAL_KEYS = frozenset({
     "local_eval_workers",
     "fused_long_attention",
     "min_p", "uct", "parent_selection",
+    "context_short",
 })
 
 CPU_PROBLEMS = frozenset({
@@ -286,6 +287,8 @@ def validate_problem_config(
         raise ValueError(f"{_label(source)}: weight_decay must be >= 0")
     if "uct" in data and not isinstance(data["uct"], bool):
         raise ValueError(f"{_label(source)}: uct must be true or false")
+    if "context_short" in data and not isinstance(data["context_short"], bool):
+        raise ValueError(f"{_label(source)}: context_short must be true or false")
     if "reward_workers" in data and int(data["reward_workers"]) < 0:
         raise ValueError(f"{_label(source)}: reward_workers must be >= 0")
     if (problem == "gpu_mode" and data.get("problem_type") != "trimul"

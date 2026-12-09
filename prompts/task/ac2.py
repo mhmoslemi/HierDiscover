@@ -101,42 +101,42 @@ def evaluate_sequence(sequence: list[float]) -> float:
 '''
 
 
-# LITERATURE = r"""A previous state of the art used the following approach. You can use it as inspiration, but you are not required to use it, and you are encoraged to explore.
-# ```latex
-# Their procedure is a coarse-to-fine optimization of the score. It starts with a stochastic global search that repeatedly perturbs the current best candidate and keeps the perturbation whenever it improves (Q), with the perturbation scale gradually reduced over time. Once a good basin is found, they switch to a deterministic local improvement step, performing projected gradient ascent (move in the gradient direction and project back to the feasible region). To reach higher resolution, they lift a good low-resolution solution to a higher-dimensional one by simply repeating its entries and then rerun the local refinement. Iterating this explore–refine–upscale cycle yields their final high-resolution maximizer and the improved lower bound.
-# ```"""
+LITERATURE = r"""A previous state of the art used the following approach. You can use it as inspiration, but you are not required to use it, and you are encoraged to explore.
+```latex
+Their procedure is a coarse-to-fine optimization of the score. It starts with a stochastic global search that repeatedly perturbs the current best candidate and keeps the perturbation whenever it improves (Q), with the perturbation scale gradually reduced over time. Once a good basin is found, they switch to a deterministic local improvement step, performing projected gradient ascent (move in the gradient direction and project back to the feasible region). To reach higher resolution, they lift a good low-resolution solution to a higher-dimensional one by simply repeating its entries and then rerun the local refinement. Iterating this explore–refine–upscale cycle yields their final high-resolution maximizer and the improved lower bound.
+```"""
 
 
-LITERATURE = r"""
-One promising approach is to build the height sequence from short blocks
-whose self-convolution has flat regions. This is inspired by Crmaric,
-Kovac, and Rupcic, who proved that scores arbitrarily
-close to 1 are possible. Their construction suggests the following
-starting point for an iterative search.
+# LITERATURE = r"""
+# One promising approach is to build the height sequence from short blocks
+# whose self-convolution has flat regions. This is inspired by Crmaric,
+# Kovac, and Rupcic, who proved that scores arbitrarily
+# close to 1 are possible. Their construction suggests the following
+# starting point for an iterative search.
 
-Define u[0] = 1 and u[j+1] = u[j] * (2*j+1)/(2*j+2). Make block i
-a list of i+1 heights, with block_i[h] = u[h] * u[i-h] for h=0,...,i.
-Choose a small K, set B = 2*K+2, and place blocks 0 through K at offsets
-0, B, 2*B, ..., K*B in an otherwise zero sequence. This layout gives you
-a useful check: for every s <= K, the self-convolution has s+1 consecutive
-values equal to 1 starting at index s*B. Beyond that point the plateaus
-are incomplete. Improving that part of the convolution while preserving
-the good plateaus is one concrete direction to explore.
+# Define u[0] = 1 and u[j+1] = u[j] * (2*j+1)/(2*j+2). Make block i
+# a list of i+1 heights, with block_i[h] = u[h] * u[i-h] for h=0,...,i.
+# Choose a small K, set B = 2*K+2, and place blocks 0 through K at offsets
+# 0, B, 2*B, ..., K*B in an otherwise zero sequence. This layout gives you
+# a useful check: for every s <= K, the self-convolution has s+1 consecutive
+# values equal to 1 starting at index s*B. Beyond that point the plateaus
+# are incomplete. Improving that part of the convolution while preserving
+# the good plateaus is one concrete direction to explore.
 
-Start by scoring both this construction and height_sequence_1. Use the
-better sequence as the incumbent and keep the other as an alternative
-starting point. In each round, try a change to the structure, then refine
-the heights and compare against the incumbent using the exact score. For
-example, vary the block weights to reduce the mass on incomplete plateaus,
-shift groups of blocks together, or add a block where it could extend a
-plateau. Changing one feature at a time makes it easier to see which idea
-helped. If height refinement stalls, try a different layout or starting
-point.
+# Start by scoring both this construction and height_sequence_1. Use the
+# better sequence as the incumbent and keep the other as an alternative
+# starting point. In each round, try a change to the structure, then refine
+# the heights and compare against the incumbent using the exact score. For
+# example, vary the block weights to reduce the mass on incomplete plateaus,
+# shift groups of blocks together, or add a block where it could extend a
+# plateau. Changing one feature at a time makes it easier to see which idea
+# helped. If height refinement stalls, try a different layout or starting
+# point.
 
-Use previous runs to decide what to try next. Print the baseline score,
-the best score, and the specific change that produced the gain. If a
-promising change failed, record what happened to the convolution: did
-it create a higher peak, break an existing plateau, or leave too much
-mass at intermediate heights? Use that observation to propose the next
-experiment. You are encouraged to improve or replace this strategy.
-"""
+# Use previous runs to decide what to try next. Print the baseline score,
+# the best score, and the specific change that produced the gain. If a
+# promising change failed, record what happened to the convolution: did
+# it create a higher peak, break an existing plateau, or leave too much
+# mass at intermediate heights? Use that observation to propose the next
+# experiment. You are encouraged to improve or replace this strategy.
+# """

@@ -35,7 +35,7 @@ _ROLLOUT_IO_RETRY_TIMEOUT_SECONDS = 2 * 60 * 60
 ROLLOUT_BUDGET_KEYS = (
     "groups_per_step", "group_size",
 )
-ROLLOUT_CONFIG_KEYS = ROLLOUT_BUDGET_KEYS
+ROLLOUT_CONFIG_KEYS = ROLLOUT_BUDGET_KEYS + ("context_short",)
 _ADVANTAGE_PLOT_FIELDS = (
     "group", "rollout", "valid", "reward", "raw_score", "advantage_mode",
     "advantage", "ttt_advantage",
@@ -442,7 +442,7 @@ def save_parent_selections(exp_dir: Path, step: int, sampler_type: str,
     }
     if rollout_config is not None:
         payload["rollout_config"] = {
-            key: int(getattr(rollout_config, key)) for key in ROLLOUT_CONFIG_KEYS
+            key: getattr(rollout_config, key) for key in ROLLOUT_CONFIG_KEYS
             if hasattr(rollout_config, key)
         }
         payload["rollout_config"]["rollout_prompt_revision"] = getattr(

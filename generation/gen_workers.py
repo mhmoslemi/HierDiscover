@@ -536,6 +536,32 @@ def native_final_answer_scope(tokenizer, token_ids, *, prompt_text="", require_f
     return _canonical_generated_text(tokenizer, final_ids, decode(final_ids))
 
 
+def _hf_short_result(model, tokenizer, prompt_ids, device, options):
+    """Run the same two-phase token protocol on the HF fallback."""
+    import asyncio
+    import torch
+    from generation.short_context import complete_short_context
+
+    stop_ids = tokenizer.encode("<|return|>", add_special_tokens=False)
+
+    async def sample(ids, budget):
+        inputs = torch.tensor([ids], dtype=torch.long, device=device)
+        with torch.inference_mode():
+            output = model.generate(
+                input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                max_new_tokens=budget, do_sample=True,
+                temperature=float(options["temperature"]), top_p=float(options["top_p"]),
+                top_k=int(options.get("top_k") or 0),
+                min_p=float(options.get("min_p") or 0), repetition_penalty=1.0,
+                eos_token_id=stop_ids, pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
+        tokens = output[0, len(ids):].tolist()
+        return tokens, None
+
+    tokens, logprobs, span = asyncio.run(complete_short_context(tokenizer, prompt_ids, sample))
+    text = _canonical_generated_text(tokenizer, tokens, tokenizer.decode(tokens, skip_special_tokens=True))
+    return text, tokens, logprobs, span
+
+
 def _iter_hf_job_batches(gen_model, tokenizer, jobs, device,
                          max_seq_length, gen_kwargs, cap_state=None,
                          log_prefix="hf"):
@@ -546,6 +572,13 @@ def _iter_hf_job_batches(gen_model, tokenizer, jobs, device,
     mutable cap_state makes an OOM-reduced batch ceiling sticky across steps.
     """
     import torch
+
+    if gen_kwargs.get("context_short", False):
+        for group_idx, prompt, count in jobs:
+            prompt_ids = tokenizer.encode(prompt)
+            for _ in range(int(count)):
+                yield group_idx, [_hf_short_result(gen_model, tokenizer, prompt_ids, device, gen_kwargs)]
+        return
 
     if cap_state is None:
         cap_state = {"value": 0}
@@ -1348,11 +1381,63 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                 f"vLLM request {request_id} completed without an output")
         return final_output
 
+    async def _short_rollout(prompt, options, adapter_path, step, group, ordinal=0):
+        from generation.short_context import complete_short_context
+
+        tokenizer = llm.get_tokenizer()
+        return_logprobs = bool(options.get("return_logprobs", False))
+        sampling = dict(
+            n=1, temperature=float(options["temperature"]), top_p=float(options["top_p"]),
+            skip_special_tokens=True,
+            stop_token_ids=tokenizer.encode("<|return|>", add_special_tokens=False),
+            seed=_vllm_rollout_seed(seed, step, int(options.get("seed_rank", rank)),
+                                    group, ordinal, options.get("seed_epoch", 0)))
+        if async_engine:
+            sampling["output_kind"] = RequestOutputKind.FINAL_ONLY
+        if options.get("top_k") is not None:
+            sampling["top_k"] = -1 if int(options["top_k"]) == 0 else int(options["top_k"])
+        if options.get("min_p") is not None:
+            sampling["min_p"] = float(options["min_p"])
+        if options.get("full_policy_sampling", False):
+            sampling.update(top_k=-1, repetition_penalty=1.0)
+        if return_logprobs:
+            sampling["logprobs"] = 0
+
+        phase = 0
+
+        async def sample(ids, budget):
+            nonlocal phase
+            phase_sampling = dict(sampling)
+            if phase_sampling["seed"] is not None:
+                phase_sampling["seed"] = (phase_sampling["seed"] + phase * 1_000_003) % (2**31 - 1)
+            phase += 1
+            params = SamplingParams(**phase_sampling, max_tokens=budget)
+            token_prompt = {"prompt_token_ids": ids}
+            if async_engine:
+                output = await _async_final_output(
+                    token_prompt, params, _lora_request(adapter_path), _next_request_id("rollout"))
+            else:
+                output = llm.generate([token_prompt], sampling_params=[params],
+                                      lora_request=_lora_request(adapter_path), use_tqdm=False)[0]
+            candidate = output.outputs[0]
+            tokens = list(candidate.token_ids)
+            values = (_chosen_token_logprobs(tokens, getattr(candidate, "logprobs", None))
+                      if return_logprobs else None)
+            return tokens, values
+
+        tokens, values, span = await complete_short_context(tokenizer, tokenizer.encode(prompt), sample)
+        text = _canonical_generated_text(tokenizer, tokens, tokenizer.decode(tokens, skip_special_tokens=True))
+        return text, tokens, array("f", values) if values is not None else None, span
+
     async def _generate_single_request(task):
         step, adapter_path, jobs, options = task
         if len(jobs) != 1 or int(jobs[0][2]) != 1:
             raise RuntimeError("continuous generation requests must contain exactly one sample")
         chain, prompt, _count = jobs[0]
+        if options.get("context_short", False):
+            result = await _short_rollout(prompt, options, adapter_path, step, chain)
+            result_queue.put((rank, chain, [result]))
+            return
         tokenizer = llm.get_tokenizer()
         prompt_ids = tokenizer.encode(prompt)
         max_tokens = min(int(options["max_new_tokens"]),
@@ -1621,6 +1706,14 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
         try:
             lora_request = _lora_request(adapter_path)
 
+            if gen_kwargs.get("context_short", False) and not async_engine:
+                for group_idx, prompt, count in jobs:
+                    for ordinal in range(int(count)):
+                        result = asyncio.run(_short_rollout(
+                            prompt, gen_kwargs, adapter_path, step, group_idx, ordinal))
+                        result_queue.put((rank, group_idx, [result]))
+                continue
+
             # One call gives vLLM the whole worker workload so its scheduler can
             # batch different prompts and all n samples under the memory limit.
             tokenizer = llm.get_tokenizer()
@@ -1628,6 +1721,9 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
             max_tokens_by_job = []
             for group_idx, prompt, count in jobs:
                 prompt_len = len(tokenizer.encode(prompt))
+                if gen_kwargs.get("context_short", False):
+                    from generation.short_context import phase1_budget
+                    phase1_budget(prompt_len)
                 max_tokens = min(
                     int(gen_kwargs["max_new_tokens"]),
                     int(max_seq_length) - int(prompt_len),
@@ -1669,6 +1765,9 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                 async def _generate_all_rollouts():
                     async def _generate_one(group_idx, prompt, max_tokens,
                                             rollout_idx):
+                        if gen_kwargs.get("context_short", False):
+                            return group_idx, await _short_rollout(
+                                prompt, gen_kwargs, adapter_path, step, group_idx, rollout_idx)
                         sampling_kwargs = dict(
                             n=1,
                             max_tokens=int(max_tokens),
@@ -2497,7 +2596,8 @@ class GenerationPool:
                         max_new_tokens, temperature, top_p, step_idx=0,
                         show_progress=True, counts_by_group=None,
                         return_logprobs=False, progress_desc="rollouts",
-                        full_policy_sampling=False, top_k=None, min_p=None, seed_epoch=0):
+                        full_policy_sampling=False, top_k=None, min_p=None, seed_epoch=0,
+                        context_short=False):
         """
         Stream generation results as each worker result arrives.
 
@@ -2531,7 +2631,7 @@ class GenerationPool:
                 max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p,
                 return_logprobs=return_logprobs, full_policy_sampling=full_policy_sampling,
                 top_k=top_k, min_p=min_p, progress_desc=progress_desc, show_progress=show_progress,
-                seed_epoch=seed_epoch)
+                seed_epoch=seed_epoch, context_short=context_short)
             return
         gen_kwargs = {
             "max_new_tokens": max_new_tokens,
@@ -2541,6 +2641,7 @@ class GenerationPool:
             "return_logprobs": bool(return_logprobs),
             "full_policy_sampling": bool(full_policy_sampling),
             "seed_epoch": int(seed_epoch),
+            "context_short": bool(context_short),
         }
         if top_k is not None:
             gen_kwargs["top_k"] = int(top_k)
@@ -2586,7 +2687,7 @@ class GenerationPool:
     def _iter_coder_jobs(self, jobs, *, step_idx, total_expected, adapter_path,
                          max_new_tokens, temperature, top_p, return_logprobs,
                          full_policy_sampling, top_k, min_p, progress_desc,
-                         show_progress, seed_epoch=0):
+                         show_progress, seed_epoch=0, context_short=False):
         """Dispatch fixed coder jobs while the caller scores and saves results."""
         # Bound completed long-response buffering when the consumer is slow.
         outputs = queue.Queue(maxsize=max(2, 2 * self.num_workers))
@@ -2601,7 +2702,8 @@ class GenerationPool:
                         temperature=temperature, top_p=top_p,
                         return_logprobs=return_logprobs,
                         full_policy_sampling=full_policy_sampling,
-                        top_k=top_k, min_p=min_p, seed_epoch=seed_epoch)) as stream:
+                        top_k=top_k, min_p=min_p, seed_epoch=seed_epoch,
+                        context_short=context_short)) as stream:
                     for item in stream:
                         while not stopped.is_set():
                             try:
@@ -2641,7 +2743,8 @@ class GenerationPool:
 
     def _dispatch_coder_jobs(self, jobs, stopped, *, step_idx, total_expected,
                              adapter_path, max_new_tokens, temperature, top_p,
-                             return_logprobs, full_policy_sampling, top_k, min_p, seed_epoch=0):
+                             return_logprobs, full_policy_sampling, top_k, min_p, seed_epoch=0,
+                             context_short=False):
         """Feed the planned samples into available vLLM decoding slots."""
         pending = deque()
         inflight = {rank: set() for rank in range(self.num_workers)}
@@ -2656,7 +2759,8 @@ class GenerationPool:
         options = dict(
             max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p,
             micro_batch=self.gen_micro_batch, return_logprobs=bool(return_logprobs),
-            full_policy_sampling=bool(full_policy_sampling), seed_rank=0, seed_epoch=int(seed_epoch))
+            full_policy_sampling=bool(full_policy_sampling), seed_rank=0, seed_epoch=int(seed_epoch),
+            context_short=bool(context_short))
         if top_k is not None:
             options["top_k"] = int(top_k)
         if min_p is not None:
@@ -2906,11 +3010,12 @@ class GenerationPool:
     def generate_groups(self, prompts_by_group, group_size, adapter_path,
                         max_new_tokens, temperature, top_p, step_idx=0,
                         counts_by_group=None, return_logprobs=False,
-                        full_policy_sampling=False, top_k=None, min_p=None):
+                        full_policy_sampling=False, top_k=None, min_p=None, context_short=False):
         """
         Backward-compatible blocking variant. Returns:
           dict group_idx -> list of (text, token_ids, behavior_logprobs)
-        The last item is None unless return_logprobs=True on a vLLM pool.
+        Logprobs are None unless return_logprobs=True on a vLLM pool.
+        Short-context results also carry an optional injected-token span.
         Prefer iter_group_jobs() when you want to overlap reward evaluation
         with generation.
         """
@@ -2922,12 +3027,13 @@ class GenerationPool:
                 counts_by_group=counts_by_group,
                 return_logprobs=return_logprobs,
                 full_policy_sampling=full_policy_sampling,
-                top_k=top_k, min_p=min_p):
+                top_k=top_k, min_p=min_p, context_short=context_short):
             for item in job_results:
                 text, token_ids = item[:2]
                 behavior_logprobs = item[2] if len(item) > 2 else None
                 by_group[group_idx].append(
-                    (text, token_ids, behavior_logprobs))
+                    (text, token_ids, behavior_logprobs, item[3]) if len(item) > 3
+                    else (text, token_ids, behavior_logprobs))
         return by_group
 
     def shutdown(self):
@@ -2963,7 +3069,8 @@ class HybridHFGenerationPool:
                         max_new_tokens, temperature, top_p, step_idx=0,
                         show_progress=True, counts_by_group=None,
                         progress_desc="rollouts",
-                        full_policy_sampling=False, top_k=None, min_p=None, seed_epoch=0):
+                        full_policy_sampling=False, top_k=None, min_p=None, seed_epoch=0,
+                        context_short=False):
         counts = ([int(group_size)] * len(prompts_by_group)
                   if counts_by_group is None
                   else [int(value) for value in counts_by_group])
@@ -2990,7 +3097,8 @@ class HybridHFGenerationPool:
                         step_idx=step_idx, show_progress=False,
                         counts_by_group=remote_counts,
                         full_policy_sampling=full_policy_sampling,
-                        top_k=top_k, min_p=min_p, seed_epoch=seed_epoch):
+                        top_k=top_k, min_p=min_p, seed_epoch=seed_epoch,
+                        context_short=context_short):
                     events.put(("result", item))
             except BaseException as exc:
                 events.put(("error", exc))
@@ -3038,6 +3146,7 @@ class HybridHFGenerationPool:
                 "seed_epoch": seed_epoch,
                 "top_k": top_k,
                 "min_p": min_p,
+                "context_short": context_short,
             }
             for group_idx, results in self._local_iter(**local_kwargs):
                 yield from drain_remote(block=False)
@@ -3054,16 +3163,16 @@ class HybridHFGenerationPool:
     def generate_groups(self, prompts_by_group, group_size, adapter_path,
                         max_new_tokens, temperature, top_p, step_idx=0,
                         counts_by_group=None, full_policy_sampling=False,
-                        top_k=None, min_p=None):
+                        top_k=None, min_p=None, context_short=False):
         by_group = {idx: [] for idx in range(len(prompts_by_group))}
         for group_idx, results in self.iter_group_jobs(
                 prompts_by_group, group_size, adapter_path,
                 max_new_tokens, temperature, top_p, step_idx=step_idx,
                 counts_by_group=counts_by_group,
                 full_policy_sampling=full_policy_sampling,
-                top_k=top_k, min_p=min_p):
+                top_k=top_k, min_p=min_p, context_short=context_short):
             by_group[group_idx].extend(
-                (text, token_ids, None) for text, token_ids in results)
+                tuple(result) if len(result) > 2 else (*result, None) for result in results)
         return by_group
 
     def shutdown(self):

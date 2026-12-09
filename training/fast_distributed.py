@@ -528,9 +528,7 @@ def local_policy_update(backend, model, tokenizer, examples, cfg, logical_id,
                                 current_lp, example, cfg.kl_penalty_coef,
                                 return_tensor_metrics=True)
                             attempt_ratio_means.append(metrics["ratio"])
-                            attempt_ratio_maxima.append(
-                                (current_lp.detach().float()
-                                 - example["old_policy_logprobs"]).exp().max())
+                            attempt_ratio_maxima.append(metrics["ratio_max"])
                             attempt_ratio_count += 1
                             batch_losses.append(loss)
                             attempt_losses.append(loss.detach())

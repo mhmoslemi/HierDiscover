@@ -37,6 +37,7 @@ class SavedStepPool:
                 raise InfrastructureError("--finish-pending-step requires every rollout to be saved and evaluated")
             path = self.run / f"step{self.step:02d}" / f"step{self.step:02d}.parents.json"
             saved = read(path).get("rollout_config", {})
+            saved.setdefault("context_short", False)
             for key in (*ROLLOUT_CONFIG_KEYS, "rollout_prompt_revision"):
                 if key not in saved or saved[key] != getattr(self.cfg, key):
                     raise InfrastructureError(f"Saved pending-step setting changed: {key}; restore the original launch config")
@@ -70,7 +71,8 @@ class SavedStepPool:
             directory = self.run / f"{backend}_eval"
             contract = read(directory / "identity.json")["contract"]
             for key in CONFIG_KEYS:
-                if canonical(contract["config"].get(key)) != canonical(getattr(self.cfg, key, None)):
+                default = False if key == "context_short" else None
+                if canonical(contract["config"].get(key, default)) != canonical(getattr(self.cfg, key, default)):
                     raise InfrastructureError(f"Saved evaluation setting changed: {key}")
             payload = {"response": text, "parent": asdict(parent), "final_answer": final_answer_text,
                        "config": contract["config"], "deployment": contract["deployment"]}

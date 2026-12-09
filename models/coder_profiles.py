@@ -47,12 +47,18 @@ def _coder_vllm_persistent_workers(cfg):
 
 
 def _resolve_coder_token_limits(merged):
-    """Fill missing coder limits without changing explicit limits or model behavior.
+    """Resolve coder limits, enforcing TTT's limits when short context is enabled.
 
     Known coder profiles run first. Other checkpoints supply their context
     through config.json; reading that small file does not load any weights or
     initialize CUDA. No RoPE scaling or context extension is enabled here.
     """
+    if merged.get("context_short", False):
+        from generation.short_context import CONTEXT_WINDOW
+        merged["max_seq_length"] = merged["max_new_tokens"] = CONTEXT_WINDOW
+        print("[config] context_short: 32768 context; 26000 prompt + thinking; "
+              "forced final continuation with a 50-token reserve")
+        return
     keys = ("max_seq_length", "max_new_tokens")
     if all(key in merged for key in keys):
         return

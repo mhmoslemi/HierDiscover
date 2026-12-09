@@ -148,7 +148,8 @@ class Problem(ABC):
                        on_sandbox_deadline=None,
                        ) -> RewardResult:
         res = RewardResult(reward=self.fail_score)
-        ttt_rollouts = (self.name == "denoising" or (
+        context_short = self.cfg.get("context_short", False)
+        ttt_rollouts = (context_short or self.name == "denoising" or (
             getattr(self, "problem_type", None) == "ac1" and self.cfg.get("ac1_ttt_rollouts", False)))
         if ttt_rollouts:
             from generation.output_validation import ttt_ac1_program, ttt_ac1_python_block
@@ -167,6 +168,8 @@ class Problem(ABC):
 
         full_code = self.preprocess(code, parent)
         sandbox_options = {}
+        if context_short:
+            sandbox_options["include_stderr"] = True
         if self.name in {"denoising", "optical_fiber"} and self.cfg.get("eval_python"):
             sandbox_options["python_executable"] = self.cfg["eval_python"]
         out = run_code(
@@ -181,9 +184,14 @@ class Problem(ABC):
             stdout_feedback=True,
             **sandbox_options,
         )
-        diagnostics = [out.get("stdout", ""), out.get("traceback", ""),
-                       out.get("stderr", "")]
-        res.stdout = "\n".join(str(x).strip() for x in diagnostics if x).strip()
+        if context_short:
+            res.stdout = out.get("stdout", "")
+            res.metrics.update({f"sandbox_{key}": out[key] for key in ("stderr", "traceback")
+                                if out.get(key)})
+        else:
+            diagnostics = [out.get("stdout", ""), out.get("traceback", ""),
+                           out.get("stderr", "")]
+            res.stdout = "\n".join(str(x).strip() for x in diagnostics if x).strip()
         if not out.get("ok"):
             error = str(out.get("error", "unknown"))
             res.msg = f"run_failed: {error}"
@@ -197,6 +205,7 @@ class Problem(ABC):
         scored.parsed = True
         scored.ran = True
         scored.code = stored_code
+        scored.metrics.update(res.metrics)
         if not scored.stdout:
             scored.stdout = res.stdout
         if not scored.valid and not scored.msg:

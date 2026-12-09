@@ -22,7 +22,7 @@ from evaluation.nibi_exchange import BATCH_BYTES, BATCH_COUNT
 
 DEFAULT_JOBS = "29403095,29403362,29404936,29407145,29409056,29409057,29409241"
 CONFIG_KEYS = ("problem", "problem_type", "num_circles", "advantage_mode", "fail_score", "eval_cpus", "budget_s",
-               "sandbox_timeout_s", "ac1_ttt_rollouts", "erdos_reward_anchors", "seed")
+               "sandbox_timeout_s", "ac1_ttt_rollouts", "context_short", "erdos_reward_anchors", "seed")
 
 
 def source_bundle(backend="nibi"):

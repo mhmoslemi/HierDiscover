@@ -30,21 +30,26 @@ def compute_group_advantages(rewards_np):
 
 
 def reference_logprob_mean(scored_responses):
-    """Center the reference correction over all response tokens in batch order."""
+    """Center the reference correction over sampled response tokens in batch order."""
     import torch
 
     # Each scorer returns only response positions, so the prompt mask is implicit.
     total = torch.zeros((), dtype=torch.float32)
     num_tokens = 0
-    for response_length, behavior, reference in scored_responses:
+    for response_length, behavior, reference, *spans in scored_responses:
         if behavior is None or reference is None:
             raise ValueError("TTT reference KL requires saved sampler and base logprobs")
         old = torch.as_tensor(behavior, dtype=torch.float32, device="cpu")
         base = torch.as_tensor(reference, dtype=torch.float32, device="cpu")
         if old.shape != (response_length,) or base.shape != old.shape:
             raise ValueError("TTT reference KL logprobs must align to the response tokens")
+        span = spans[0] if spans else None
+        if span is not None:
+            start, end = span
+            old = torch.cat((old[:start], old[end:]))
+            base = torch.cat((base[:start], base[end:]))
         total += (old - base).sum()
-        num_tokens += response_length
+        num_tokens += old.numel()
     if not torch.isfinite(total):
         raise FloatingPointError("nonfinite TTT batch reference KL")
     return float(total / num_tokens) if num_tokens else 0.0
@@ -59,17 +64,28 @@ def importance_sampling_loss(current, example, kl_coef, *, return_tensor_metrics
     if old is None or old.shape != current.shape:
         raise ValueError("TTT loss requires aligned logprobs from the rollout sampler")
     old = old.detach().to(current)
+    base = example.get("reference_logprobs")
+    if kl_coef and (base is None or base.shape != current.shape or example.get("reference_logprob_mean") is None):
+        raise ValueError("TTT loss requires base logprobs and their batch center")
+    span = example.get("injected_token_span")
+    if span is not None:
+        start, end = span
+        # TTT keeps the trajectory advantage on forced tokens, with logprob 0.
+        # HF rescoring includes these positions, so restore that denominator.
+        old = old.clone()
+        old[start:end] = 0.0
     advantage = torch.as_tensor(example["advantage"], device=current.device, dtype=current.dtype).detach()
     with torch.no_grad():
         effective_advantage = advantage
         mean_delta = current.new_zeros(())
         if kl_coef:
-            base = example.get("reference_logprobs")
-            if base is None or base.shape != current.shape or example.get("reference_logprob_mean") is None:
-                raise ValueError("TTT loss requires base logprobs and their batch center")
             delta = old - base.to(current)
-            mean_delta = delta.mean()
-            effective_advantage = advantage + kl_coef * (example["reference_logprob_mean"] - delta)
+            mean_delta = (torch.cat((delta[:start], delta[end:])).mean()
+                          if span is not None else delta.mean())
+            kl_advantage = kl_coef * (example["reference_logprob_mean"] - delta)
+            if span is not None:
+                kl_advantage[start:end] = 0.0
+            effective_advantage = advantage + kl_advantage
 
     ratio = (current - old).exp()
     loss = -(ratio * effective_advantage).sum()
@@ -80,6 +96,7 @@ def importance_sampling_loss(current, example, kl_coef, *, return_tensor_metrics
             "policy_loss": -(ratio * advantage).sum(),
             "kl_estimate": mean_delta,
             "ratio": ratio.mean(),
+            "ratio_max": ratio.max(),
         }
     if return_tensor_metrics:
         return loss, metrics
@@ -962,6 +979,7 @@ def _prepare_entropic_overlap_group(
             "response_ids": torch.tensor([token_ids], dtype=torch.long, device="cpu"),
             "advantage": float(advantage),
             "behavior_logprobs": behavior_logprobs,
+            "injected_token_span": record.get("injected_token_span"),
             "reference_logprobs": reference_logprobs,
             "reference_logprob_mean": reference_logprob_mean,
             "reward_constant": constant,
@@ -1540,7 +1558,8 @@ class ProcessDistributedTrainer:
         if cfg.kl_penalty_coef:
             reference_mean = reference_logprob_mean(
                 (int(example["response_ids"].shape[1]),
-                 example["behavior_logprobs"], example["reference_logprobs"])
+                 example["behavior_logprobs"], example["reference_logprobs"],
+                 example.get("injected_token_span"))
                 for example in examples)
             for example in examples:
                 example["reference_logprob_mean"] = reference_mean

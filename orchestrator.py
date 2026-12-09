@@ -163,10 +163,18 @@ def generate_responses(model, tokenizer, prompt_text: str, group_size: int, cfg)
     samples from the same policy) while using the GPU in parallel.
 
     Returns (list of (text, gen_token_ids), prompt_len_in_tokens).
+    Short-context results also include logprobs and the injected-token span.
     """
     import torch
     inputs = tokenizer(prompt_text, return_tensors="pt").to(model.device)
     input_len = inputs.input_ids.shape[1]
+    if getattr(cfg, "context_short", False):
+        from generation.gen_workers import _hf_short_result
+        options = dict(temperature=cfg.temperature, top_p=cfg.top_p,
+                       top_k=getattr(cfg, "sampling_top_k", 0),
+                       min_p=getattr(cfg, "sampling_min_p", 0))
+        return ([_hf_short_result(model, tokenizer, inputs.input_ids[0].tolist(),
+                                  model.device, options) for _ in range(group_size)], input_len)
 
     responses = []
     remaining = group_size
@@ -195,7 +203,8 @@ def generate_responses(model, tokenizer, prompt_text: str, group_size: int, cfg)
 
 def generate_prompt_jobs(model, tokenizer, prompts_by_group, counts_by_group,
                          cfg, *, max_new_tokens=None, temperature=None,
-                         top_p=None, top_k=None, min_p=None, cap_state=None):
+                         top_p=None, top_k=None, min_p=None, cap_state=None,
+                         context_short=None):
     """Stream locally generated rollouts from cross-prompt HF batches."""
     if len(prompts_by_group) != len(counts_by_group):
         raise ValueError("counts_by_group must align with prompts_by_group")
@@ -209,6 +218,8 @@ def generate_prompt_jobs(model, tokenizer, prompts_by_group, counts_by_group,
     policy_cfg.sampling_min_p = 0.0
     if max_new_tokens is not None:
         policy_cfg.max_new_tokens = int(max_new_tokens)
+    if context_short is not None:
+        policy_cfg.context_short = context_short
     for group_idx, (prompt, count) in enumerate(zip(prompts_by_group, counts_by_group)):
         if int(count) > 0:
             responses, _ = generate_responses(model, tokenizer, prompt, int(count), policy_cfg)
@@ -709,7 +720,8 @@ def _sample_step_parents(sampler, cfg, exp_dir, step_idx, *, reuse_saved=False):
 
 
 def _rollout_code_input(cfg, tokenizer, token_ids, response_text, prompt_text):
-    if getattr(cfg, "ac1_ttt_rollouts", False) or cfg.problem == "denoising":
+    if (getattr(cfg, "context_short", False)
+            or getattr(cfg, "ac1_ttt_rollouts", False) or cfg.problem == "denoising"):
         block = ttt_ac1_response_code(tokenizer, token_ids)
         return block, None if block else "missing Python block"
     from generation.gen_workers import native_final_answer_scope
@@ -1318,9 +1330,12 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             _record_evaluation_completion(completed, rollout if result is None else None))
         return fut
 
-    def _queue_rollout(job_idx, text, token_ids, behavior_logprobs=None, *, restored=False):
+    def _queue_rollout(job_idx, text, token_ids, behavior_logprobs=None,
+                       injected_token_span=None, *, restored=False):
         # Record malformed responses with the failure reward.
         token_ids = list(token_ids)
+        from generation.short_context import validate_injected_span
+        injected_token_span = validate_injected_span(injected_token_span, len(token_ids))
         if behavior_logprobs is not None:
             behavior_values = list(behavior_logprobs)
             behavior_logprobs = (
@@ -1342,6 +1357,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             "_final_answer_text": final_text,
             "token_ids": token_ids,
             "behavior_logprobs": behavior_logprobs,
+            "injected_token_span": injected_token_span,
             "reference_logprobs": None,
             "output_format_issue": issue,
         }
@@ -1359,6 +1375,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         }
         if hinge_mode:
             pending_meta["advantage_mode"] = active_advantage_mode
+        if getattr(cfg, "context_short", False):
+            pending_meta.update(
+                context_short=True,
+                injected_token_start=injected_token_span[0] if injected_token_span else None,
+                injected_token_end=injected_token_span[1] if injected_token_span else None)
         record["_pending_meta"] = pending_meta
         if isolated_batch is None and not (nibi_eval and restored):
             rollout_io_futures.append(rollout_io_pool.submit(
@@ -1399,9 +1420,14 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     elif prompt != prompt_jobs[group]["prompt_text"]:
                         raise RuntimeError(f"Inconsistent saved TriMul prompt: {path}")
                     behavior_path = path.with_suffix(".behavior_logprobs.zlib")
+                    if bool(row.get("context_short", False)) != bool(getattr(cfg, "context_short", False)):
+                        raise RuntimeError(f"Saved rollout context_short differs from this launch: {path}")
+                    span = ((row["injected_token_start"], row["injected_token_end"])
+                            if row.get("injected_token_start") is not None else None)
                     record = _queue_rollout(
                         group, text, load_rollout_token_ids(path.with_suffix(".tokens.zlib")),
                         load_rollout_logprobs(behavior_path) if behavior_path.is_file() else None,
+                        span,
                         restored=True)
                     if isolated_batch is not None:
                         if (record["_final_answer_text"] != row["final_answer"]
@@ -1428,6 +1454,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     "min_p": getattr(cfg, "sampling_min_p", None),
                     "step_idx": step_idx,
                     "full_policy_sampling": True,
+                    "context_short": getattr(cfg, "context_short", False),
                 }
                 if cfg.generation_backend == "vllm":
                     generation_options["return_logprobs"] = training_enabled
@@ -1439,7 +1466,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     for result in job_results:
                         text, token_ids = result[:2]
                         behavior_logprobs = (result[2] if len(result) > 2 else None)
-                        _queue_rollout(job_idx, text, token_ids, behavior_logprobs)
+                        span = result[3] if len(result) > 3 else None
+                        _queue_rollout(job_idx, text, token_ids, behavior_logprobs, span)
             elif generate_remaining and any(remaining_counts):
                 # In-process generation uses cross-prompt micro-batches rather
                 # than draining one parent at a time. Ordinary CPU verification
@@ -1460,8 +1488,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                             [job["prompt_text"] for job in prompt_jobs],
                             remaining_counts, cfg,
                             cap_state=cap_state):
-                        for (text, token_ids) in responses:
-                            _queue_rollout(job_idx, text, token_ids)
+                        for result in responses:
+                            _queue_rollout(job_idx, *result)
                         gen_bar.update(len(responses))
                     cfg._local_generation_cap = int(cap_state["value"])
                 finally:
@@ -1529,6 +1557,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     "format_issue": record["output_format_issue"],
                     "has_reference_logprobs": reference is not None,
                 }
+                if getattr(cfg, "context_short", False):
+                    row.update({key: record["_pending_meta"][key] for key in
+                                ("context_short", "injected_token_start", "injected_token_end")})
                 if reference is not None:
                     path = trimul_evaluation.rollout_path(exp_dir, step_idx, row)
                     save_rollout_logprobs(path.with_suffix(".reference_logprobs.zlib"), reference)
@@ -1564,7 +1595,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     raise RuntimeError(f"{active_advantage_mode} training requires the original sampler logprobs for every response")
                 if cfg.kl_penalty_coef:
                     batch_reference_mean = reference_logprob_mean(
-                        (len(record["token_ids"]), record["behavior_logprobs"], record["reference_logprobs"])
+                        (len(record["token_ids"]), record["behavior_logprobs"], record["reference_logprobs"],
+                         record.get("injected_token_span"))
                         for record in scored_records)
 
             # Group filtering and the KL center require all rewards first.
@@ -1780,6 +1812,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 meta["geometry"] = json.dumps(res.geometry, allow_nan=False)
             meta.update(res.metrics)
             meta["included_in_policy_batch"] = bool(training_enabled and g in training_groups and token_ids)
+            if getattr(cfg, "context_short", False):
+                meta.update({key: record["_pending_meta"][key] for key in
+                             ("context_short", "injected_token_start", "injected_token_end")})
             if sampler.construction_limits is not None:
                 meta.update(_archive_construction_metadata(res, sampler.construction_limits))
             save_rollout(exp_dir, step_idx, g, artifact_rollout_index,
@@ -1832,6 +1867,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 "response_ids": response_ids,
                 "advantage": float(adv),
                 "behavior_logprobs": behavior_logprobs,
+                "injected_token_span": record.get("injected_token_span"),
                 "reference_logprobs": reference_logprobs,
                 "reward_constant": constant,
                 "group_id": g,
@@ -2697,7 +2733,8 @@ def _main(trainer_startup, run_resources):
             def _local_hf_rollouts(prompts_by_group, counts_by_group,
                                    adapter_path,
                                    max_new_tokens, temperature, top_p,
-                                   step_idx, top_k=None, min_p=None, seed_epoch=0):
+                                   step_idx, top_k=None, min_p=None, seed_epoch=0,
+                                   context_short=False):
                 backend.set_inference_mode()
                 if run_seed is not None:
                     local_seed = (worker_seed(run_seed, step_idx, 0) + seed_epoch * 32_452_843) % (2**31 - 1)
@@ -2712,7 +2749,7 @@ def _main(trainer_startup, run_resources):
                             max_new_tokens=max_new_tokens,
                             temperature=temperature, top_p=top_p,
                             top_k=top_k, min_p=min_p,
-                            cap_state=local_cap)
+                            cap_state=local_cap, context_short=context_short)
                 finally:
                     backend.set_training_mode()
 

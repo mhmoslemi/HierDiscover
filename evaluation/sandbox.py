@@ -275,7 +275,8 @@ class _StdoutFeedback:
 
 def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int | None = 1,
              *, cpu_id=None, memory_limit_bytes=None, on_sandbox_deadline=None,
-             stdout_feedback=False, hard_timeout=False, python_executable=None):
+             stdout_feedback=False, hard_timeout=False, python_executable=None,
+             include_stderr=False):
     """
     Execute `code` (Python source) in a subprocess. Calls `entrypoint()`
     and returns whatever it returns.
@@ -284,6 +285,7 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
     optional callback reports a configured deadline on launch and None on exit.
     A None CPU limit preserves the inherited thread environment when unpinned.
     A hard timeout sends SIGKILL at the deadline.
+    include_stderr retains the bounded stderr capture separately in every result.
 
     Returns a dict:
       {"ok": True,  "value": <return value>, "stdout": "..."}
@@ -436,12 +438,15 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
         stderr_bytes = _read_capture(stderr_path)
         stderr_text = (
             stderr_bytes.decode(errors="ignore") if stderr_bytes else "")
+        captured = {"stdout": stdout_text}
+        if include_stderr:
+            captured["stderr"] = stderr_text
 
         if timed_out:
             return {
                 "ok": False,
                 "error": f"Timeout after {timeout_s}s",
-                "stdout": stdout_text,
+                **captured,
             }
         if proc.returncode != 0:
             # The runner normally pickles its exception even though it exits
@@ -450,36 +455,36 @@ def run_code(code: str, entrypoint: str, timeout_s: float | None, max_cpus: int 
                 try:
                     with open(results_path, "rb") as f:
                         payload = pickle.load(f)
-                    payload["stdout"] = stdout_text
+                    payload.update(captured)
                     return payload
                 except Exception as error:
                     return {
                         "ok": False,
                         "error": f"Failed to read results: {error}",
-                        "stdout": stdout_text,
+                        **captured,
                     }
             return {
                 "ok": False,
                 "error": f"Process exited with code {proc.returncode}",
-                "stdout": stdout_text,
+                **captured,
                 "stderr": stderr_text,
             }
         if not os.path.exists(results_path):
             return {
                 "ok": False,
                 "error": "No results file written",
-                "stdout": stdout_text,
+                **captured,
             }
         try:
             with open(results_path, "rb") as f:
                 payload = pickle.load(f)
-            payload["stdout"] = stdout_text
+            payload.update(captured)
             return payload
         except Exception as error:
             return {
                 "ok": False,
                 "error": f"Failed to read results: {error}",
-                "stdout": stdout_text,
+                **captured,
             }
     finally:
         if proc is not None and proc.poll() is None:
