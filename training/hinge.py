@@ -24,6 +24,9 @@ def hinge_advantages(
     frontier_reward: float | None,
     *,
     kappa: float = 0.7,
+    mode: str = "hinge",
+    kappa_above: float = 0.25,
+    kappa_below: float = 1.0,
 ) -> np.ndarray:
     """Apply the frontier hinge to one step of rollouts in batch order.
 
@@ -31,6 +34,7 @@ def hinge_advantages(
     rewards across all groups determine one shared percentile spread.
     The frontier is the best valid reward from earlier steps. Pass None
     before a frontier exists to use the original sibling advantages.
+    Hinge2 scales only positive advantages and preserves nonpositive ones.
     """
     rewards = np.asarray(rewards, dtype=np.float64)
     valid = np.asarray(valid, dtype=bool)
@@ -39,8 +43,15 @@ def hinge_advantages(
         raise ValueError("rewards, validity mask, and group advantages must be aligned vectors")
     if not np.isfinite(advantages).all() or np.any(advantages < -1.0):
         raise ValueError("group advantages must be finite and at least -1")
-    if not math.isfinite(kappa) or kappa <= 0.0:
-        raise ValueError("kappa must be finite and positive")
+    if mode not in ("hinge", "hinge2"):
+        raise ValueError("mode must be hinge or hinge2")
+    if mode == "hinge":
+        if not math.isfinite(kappa) or kappa <= 0.0:
+            raise ValueError("kappa must be finite and positive")
+    else:
+        for name, value in (("kappa_above", kappa_above), ("kappa_below", kappa_below)):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and nonnegative")
 
     valid_rewards = rewards[valid]
     if not np.isfinite(valid_rewards).all():
@@ -68,6 +79,12 @@ def hinge_advantages(
 
     adjusted = advantages.copy()
     affected = lever != 0.0
+    if mode == "hinge2":
+        affected &= advantages > 0.0
+        strength = np.where(lever[affected] >= 0.0, kappa_above, kappa_below)
+        with np.errstate(over="raise", under="raise"):
+            adjusted[affected] *= np.exp(strength * lever[affected])
+        return adjusted
     # Work in log space to keep the product stable and preserve the -1 floor.
     with np.errstate(divide="ignore", over="raise"):
         log_ratio = np.log1p(advantages[affected]) + kappa * lever[affected]

@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Create missing entropy.pdf files from saved rollout log-probabilities, on CPU.
+
+    python3 -m analysis.plot_entropy
+    python3 analysis/plot_entropy.py /path/to/runs [/another/root/or/run]
+
+Recursively discovers runs, including entropic-hinge-ablation. Existing PDFs
+are never overwritten. Only completed steps with all expected logprob files
+and valid masking metadata are included. No models or checkpoints are loaded.
+
+The plotted value is mean sampled-token surprisal, a Monte Carlo estimate of
+token entropy when sampling matches the policy whose log-probabilities were
+saved. It is not full-vocabulary entropy evaluated at every token position.
+"""
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+import textwrap
+import zlib
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from experiment_io import load_rollout_logprobs
+from generation.short_context import validate_injected_span
+
+
+@dataclass(frozen=True)
+class StepEntropy:
+    step: int
+    entropy: float
+    rollouts: int
+    tokens: int
+    forced_tokens: int
+
+
+def discover_runs(roots):
+    seen = set()
+    for root in roots:
+        for directory, subdirs, files in os.walk(root):
+            subdirs.sort()
+            if "config.json" not in files:
+                continue
+            subdirs.clear()
+            run = Path(directory).resolve()
+            if run not in seen:
+                seen.add(run)
+                yield run
+
+
+def read_json(path):
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError(f"expected a JSON object in {path.name}")
+    return value
+
+
+def read_step(directory, summary, config):
+    files = sorted(directory.glob(f"{directory.name}_group*_rollout*.behavior_logprobs.zlib"))
+    if not files:
+        raise ValueError("no saved behavior log-probabilities")
+    expected = summary.get("planned_rollouts")
+    if expected is None:
+        rows = summary.get("advantage_plot_rollouts")
+        expected = len(rows) if rows is not None else len(list(directory.glob("*.meta.json")))
+    if len(files) != expected:
+        raise ValueError(f"only {len(files)}/{expected} expected logprob files; partial step excluded")
+
+    surprisal_sum = 0.0
+    token_count = forced_count = 0
+    for path in files:
+        meta_path = path.with_name(path.name.removesuffix(".behavior_logprobs.zlib") + ".meta.json")
+        meta = read_json(meta_path)
+        values = np.asarray(load_rollout_logprobs(path), dtype=np.float64)
+        if meta.get("n_response_tokens", len(values)) != len(values):
+            raise ValueError(f"token count mismatch in {path.name}")
+        if np.any(values > 1e-5):
+            raise ValueError(f"positive log-probability in {path.name}")
+        if meta.get("context_short", config.get("context_short", False)):
+            if not {"injected_token_start", "injected_token_end"} <= meta.keys():
+                raise ValueError(f"missing forced-token boundaries in {meta_path.name}")
+        start, end = meta.get("injected_token_start"), meta.get("injected_token_end")
+        span = validate_injected_span(
+            None if start is None and end is None else (start, end), len(values))
+        if span is not None:
+            start, end = span
+            surprisal_sum -= float(values[:start].sum() + values[end:].sum())
+            token_count += len(values) - (end - start)
+            forced_count += end - start
+        else:
+            surprisal_sum -= float(values.sum())
+            token_count += len(values)
+    if not token_count:
+        raise ValueError("no sampled tokens")
+    return StepEntropy(int(directory.name[4:]), surprisal_sum / token_count,
+                       len(files), token_count, forced_count)
+
+
+def load_run(run, config):
+    steps, skipped = [], []
+    directories = sorted(
+        (p for p in run.iterdir() if p.is_dir() and re.fullmatch(r"step\d+", p.name)),
+        key=lambda p: int(p.name[4:]))
+    for directory in directories:
+        path = directory / f"{directory.name}.summary.json"
+        if not path.is_file():
+            continue
+        try:
+            summary = read_json(path)
+            if summary.get("completed") is not True:
+                continue
+            steps.append(read_step(directory, summary, config))
+        except (OSError, ValueError, zlib.error) as error:
+            skipped.append(f"{directory.name}: {error}")
+    return steps, skipped
+
+
+def full_policy_sampling(config):
+    return (config.get("temperature", 1) == 1
+            and config.get("top_p", 1) == 1
+            and config.get("sampling_top_k", config.get("top_k", 0)) in (None, 0, -1)
+            and config.get("sampling_min_p", config.get("min_p", 0)) in (None, 0)
+            and config.get("repetition_penalty", 1) == 1)
+
+
+def save_plot(run, config, steps, skipped):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
+
+    output = run / "entropy.pdf"
+    if output.exists():
+        return False
+    estimate = full_policy_sampling(config)
+    title = "Estimated token entropy" if estimate else "Mean sampled-token surprisal"
+    fig, ax = plt.subplots(figsize=(9, 5.2))
+    try:
+        fig.subplots_adjust(left=.11, right=.97, bottom=.24, top=.77)
+        fig.suptitle(title, fontsize=17, fontweight="bold", y=.97)
+        fig.text(.5, .90, textwrap.fill(run.name, 85), ha="center", va="top", fontsize=10)
+        ax.plot([s.step for s in steps], [s.entropy for s in steps],
+                color="#236b9b", linewidth=2, marker="o", markersize=4)
+        ax.set_xlabel("Saved step index (starts at 0)")
+        ax.set_ylabel("Estimated entropy (nats/token)" if estimate else "Surprisal (nats/token)")
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.grid(alpha=.2)
+        ax.spines[["top", "right"]].set_visible(False)
+        if len(steps) == 1:
+            ax.set_xlim(steps[0].step - .5, steps[0].step + .5)
+        totals = (f"{len(steps)} completed steps | {sum(s.rollouts for s in steps):,} rollouts | "
+                  f"{sum(s.tokens for s in steps):,} sampled tokens")
+        note = ("Monte Carlo estimate from saved chosen-token log-probabilities."
+                if estimate else "Sampling settings differ from the full policy; this is a surprisal curve.")
+        fig.text(.11, .12, totals, fontsize=9)
+        fig.text(.11, .075, note, fontsize=9, color="#555555")
+        fig.text(.11, .035, f"Forced tokens excluded: {sum(s.forced_tokens for s in steps):,}. "
+                 f"Completed steps excluded for missing/invalid data: {len(skipped)}.",
+                 fontsize=8, color="#555555")
+        with TemporaryDirectory(prefix=".entropy-", dir=run) as temp:
+            temporary_pdf = Path(temp) / "entropy.pdf"
+            fig.savefig(temporary_pdf, format="pdf")
+            try:
+                # Publish a complete PDF without replacing one from another invocation.
+                os.link(temporary_pdf, output)
+            except FileExistsError:
+                return False
+        return True
+    finally:
+        plt.close(fig)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("roots", nargs="*", type=Path,
+                        help="Run directories or roots to scan (default: this checkout's runs/)")
+    args = parser.parse_args(argv)
+    roots = args.roots or [ROOT / "runs"]
+    for root in roots:
+        if not root.is_dir():
+            parser.error(f"directory does not exist: {root}")
+    counts = Counter()
+    for run in discover_runs(roots):
+        if (run / "entropy.pdf").exists():
+            counts["existing"] += 1
+            print(f"SKIP {run}: entropy.pdf already exists", flush=True)
+            continue
+        try:
+            config = read_json(run / "config.json")
+            steps, skipped = load_run(run, config)
+            if not steps:
+                counts["no_data"] += 1
+                print(f"SKIP {run}: no complete usable logprob steps", flush=True)
+                if skipped:
+                    print(f"  {skipped[0]}" + (f" (+{len(skipped)-1} other excluded steps)" if len(skipped)>1 else ""))
+                continue
+            for reason in skipped:
+                print(f"  SKIP {run.name}/{reason}", flush=True)
+            created = save_plot(run, config, steps, skipped)
+            counts["created" if created else "existing"] += 1
+            print(f"{'CREATED' if created else 'SKIP existing'} {run / 'entropy.pdf'} "
+                  f"({len(steps)} steps)", flush=True)
+        except (OSError, ValueError) as error:
+            counts["errors"] += 1
+            print(f"ERROR {run}: {error}", file=sys.stderr, flush=True)
+    print(f"Done: {counts['created']} created, {counts['existing']} already exist, "
+          f"{counts['no_data']} without usable data, {counts['errors']} errors.")
+    return 1 if counts["errors"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

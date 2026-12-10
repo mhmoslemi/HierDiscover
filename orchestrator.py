@@ -27,7 +27,7 @@ from types import SimpleNamespace
 import numpy as np
 from config_validation import (
     DEFAULT_EVAL_PROGRESS_INTERVAL_S,
-    HINGE_MODE,
+    HINGE_MODES,
     PARENT_SELECTION_MODES,
     UPSTREAM_ARCHIVE_PROBLEMS,
 )
@@ -1083,7 +1083,7 @@ def _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value):
     return best_seen_result
 
 
-def _prepare_hinge_batch(group_results, frontier):
+def _prepare_hinge_batch(group_results, frontier, cfg):
     """Compute one step's advantages using the frontier entering that step."""
     rewards, valid = [], []
     groups = {}
@@ -1098,7 +1098,9 @@ def _prepare_hinge_batch(group_results, frontier):
     rewards = np.asarray(rewards, dtype=np.float64)
     valid = np.asarray(valid, dtype=bool)
     step_siblings = np.concatenate([group[0] for group in groups.values()]) if groups else np.empty(0)
-    applied = hinge_advantages(rewards, valid, step_siblings, frontier)
+    applied = hinge_advantages(
+        rewards, valid, step_siblings, frontier, mode=cfg.advantage_mode,
+        kappa_above=cfg.hinge2_kappa_above, kappa_below=cfg.hinge2_kappa_below)
     next_frontier = frontier
     if valid.any():
         step_best = float(rewards[valid].max())
@@ -1131,7 +1133,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         raise ValueError("training requires the process-distributed trainer")
     step_t0 = time.time()
     active_advantage_mode = str(getattr(cfg, "advantage_mode", "entropic")).lower()
-    hinge_mode = active_advantage_mode == HINGE_MODE
+    hinge_mode = active_advantage_mode in HINGE_MODES
     adapter_path = None
     if (sampling_adapter_path is not None and getattr(cfg, "hardware_profile", None) == "H100"
           and os.environ.get("TTT_NIBI_VLLM_CACHE")):
@@ -1705,7 +1707,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             group_id: [future.result() for _, future in zip(responses, reward_futures[group_id], strict=True)]
             for group_id, responses in group_responses.items()
         }
-        hinge_labels, hinge_frontier_after = _prepare_hinge_batch(hinge_results, hinge_frontier)
+        hinge_labels, hinge_frontier_after = _prepare_hinge_batch(hinge_results, hinge_frontier, cfg)
 
     for group_spec in group_specs:
         g = int(group_spec["group_id"])
@@ -1987,6 +1989,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     if hinge_mode:
         step_stats["hinge_frontier_before"] = hinge_frontier
         step_stats["hinge_frontier_after"] = hinge_frontier_after
+    if active_advantage_mode == "hinge2":
+        step_stats["hinge2_kappa_above"] = cfg.hinge2_kappa_above
+        step_stats["hinge2_kappa_below"] = cfg.hinge2_kappa_below
     step_stats["reference_kl_mean"] = batch_reference_mean
 
 
@@ -2266,7 +2271,7 @@ def _main(trainer_startup, run_resources):
     selection_detail = f"c={cfg.puct_c}"
     print(f"Search selection:   {selection.upper()} ({selection_detail})")
     configured_advantage_mode = getattr(cfg, "advantage_mode", "entropic")
-    hinge_mode = configured_advantage_mode == HINGE_MODE
+    hinge_mode = configured_advantage_mode in HINGE_MODES
     print(f"Groups per step:    {cfg.groups_per_step}")
     print(f"Group size:         {cfg.group_size}")
     print(f"Total rollouts/step: {cfg.groups_per_step * cfg.group_size}")

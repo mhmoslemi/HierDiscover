@@ -9,7 +9,8 @@ curve through each linked group's points, continued past the frontier.
 Usage
     python3.11 -m analysis.plot_hinge runs/gpu_mode_gpt-oss-120b_1120-1258
     python3.11 -m analysis.plot_hinge RUN --step 5 --link 0 3     # blue + yellow
-Writes <run>/adv_plots/hinge.png
+Uses the run's hinge mode and saved per-step kappas.
+Writes <run>/adv_plots/hinge.png or hinge2.png.
 """
 
 import argparse
@@ -29,6 +30,7 @@ from scipy.interpolate import PchipInterpolator  # noqa: E402
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from analysis.plot_advantages import GROUP_COLORS, INK2, load_run, save, style_axis  # noqa: E402
+from config_validation import HINGE_MODES  # noqa: E402
 from training.hinge import hinge_advantages  # noqa: E402
 
 ZOOM_BG = "#fff3d6"
@@ -93,23 +95,28 @@ def endpoint_hinge_arrow(fig, ax, pivot, endpoint, color, *, length, head_length
     "ytick.color": "black",
     "grid.color": "#e2e2e2",
 })
-def fig_hinge(steps, step, kappa, link, out):
+def fig_hinge(steps, step, kappa, link, out, *, kappa_above=None, kappa_below=None):
     d = steps[step]
     r, v, g = d["reward"], d["valid"], d["group"]
     frontier = d["hinge_frontier"]
     if frontier is None:
-        frontier = max(s["reward"][s["valid"]].max() for k, s in steps.items() if k < step)
+        frontier = max((s["reward"][s["valid"]].max() for k, s in steps.items()
+                        if k < step and s["valid"].any()), default=None)
     col = np.array([GROUP_COLORS[x % len(GROUP_COLORS)] for x in g])
-    hinge = hinge_advantages(r, v, d["ttt"], frontier, kappa=kappa)
+    mode = d["advantage_mode"] if d["advantage_mode"] in HINGE_MODES else "hinge"
+    hinge = hinge_advantages(
+        r, v, d["ttt"], frontier, kappa=kappa, mode=mode,
+        kappa_above=d["hinge2_kappa_above"] if kappa_above is None else kappa_above,
+        kappa_below=d["hinge2_kappa_below"] if kappa_below is None else kappa_below)
 
     fig, axs = plt.subplots(2, 2, figsize=(10.4, 7.4), dpi=200)
     fig.subplots_adjust(top=0.9, hspace=0.38, wspace=0.22)
     n = ceil(0.15 * len(r))
     lo = np.sort(r)[-n]
-    hi = max(frontier, r.max())
+    hi = r.max() if frontier is None else max(frontier, r.max())
     pad = 0.08 * (hi - lo)
     m = v & (r >= lo)
-    for (top, zoom), (name, adv) in zip(axs.T, (("Entropic", d["ttt"]), ("Frontier hinge", hinge))):
+    for (top, zoom), (name, adv) in zip(axs.T, (("Entropic", d["ttt"]), (f"Frontier {mode}", hinge))):
         top.scatter(r[v], adv[v], c=col[v], s=DOT, alpha=0.85, lw=0)
         top.scatter(r[~v], adv[~v], c=col[~v], s=22, marker="x", lw=1)
         style_axis(top, "Reward", "Advantage", name, zero=True)
@@ -125,7 +132,7 @@ def fig_hinge(steps, step, kappa, link, out):
                 zoom.plot(*curves[-1][:2], color=c, ls=":", lw=1.0, zorder=2)
         zoom.set_xlim(lo - pad, hi + pad)
         style_axis(zoom, "Reward", "Advantage", zero=True)
-        if name == "Entropic":                       # hinge pivots each curve at the frontier
+        if name == "Entropic" and frontier is not None:
             zoom.set_ylim(zoom.get_ylim())
             for xs, ys, c, grp in curves:
                 y0 = np.interp(frontier, xs, ys)
@@ -134,7 +141,8 @@ def fig_hinge(steps, step, kappa, link, out):
                     endpoint_hinge_arrow(fig, zoom, (frontier, y0), (xs[0], ys[0]), c,
                                          **ENDPOINT_ARROW_STYLE[grp])
         for ax in (top, zoom):
-            ax.axvline(frontier, color=INK2, lw=1, ls="--", zorder=1)
+            if frontier is not None:
+                ax.axvline(frontier, color=INK2, lw=1, ls="--", zorder=1)
 
     handles = [plt.Line2D([], [], marker="o", ls="", color=GROUP_COLORS[x % len(GROUP_COLORS)],
                           label=f"g{x}") for x in np.unique(g)]
@@ -143,7 +151,7 @@ def fig_hinge(steps, step, kappa, link, out):
                 Patch(fc=ZOOM_BG, ec="#d9c38f", label="Top 15% zoom")]
     fig.legend(handles=handles, ncol=len(handles), fontsize=7.5, loc="upper center",
                bbox_to_anchor=(0.5, 0.99), columnspacing=1.2, handletextpad=0.3)
-    save(fig, out / "hinge.png")
+    save(fig, out / f"{mode}.png")
 
 
 if __name__ == "__main__":
@@ -152,8 +160,11 @@ if __name__ == "__main__":
     ap.add_argument("run_dir")
     ap.add_argument("--step", type=int, default=5)
     ap.add_argument("--kappa", type=float, default=0.7)
+    ap.add_argument("--hinge2-kappa-above", type=float)
+    ap.add_argument("--hinge2-kappa-below", type=float)
     ap.add_argument("--link", type=int, nargs="*", default=[0, 3],
                     help="groups joined by a dotted curve in the zoom (default: 0 blue, 3 yellow)")
     a = ap.parse_args()
     _, steps, _ = load_run(a.run_dir)
-    fig_hinge(steps, a.step, a.kappa, a.link, Path(a.run_dir) / "adv_plots")
+    fig_hinge(steps, a.step, a.kappa, a.link, Path(a.run_dir) / "adv_plots",
+              kappa_above=a.hinge2_kappa_above, kappa_below=a.hinge2_kappa_below)

@@ -9,7 +9,8 @@ from pathlib import Path
 
 
 HINGE_MODE = "hinge"
-ADVANTAGE_MODES = ("entropic", HINGE_MODE)
+HINGE_MODES = (HINGE_MODE, "hinge2")
+ADVANTAGE_MODES = ("entropic", *HINGE_MODES)
 PARENT_SELECTION_MODES = ("puct", "uct")
 UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising"})
 ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber"})
@@ -49,6 +50,7 @@ COMMON_OPTIONAL_KEYS = frozenset({
     "coder_reasoning_effort",
     "max_seq_length", "max_new_tokens",  # Otherwise derived from the coder.
     "advantage_mode", "eval_progress_interval_s",
+    "hinge2_kappa_above", "hinge2_kappa_below",
     "local_eval_workers",
     "fused_long_attention",
     "min_p", "uct", "parent_selection",
@@ -133,6 +135,15 @@ def _positive_int(data: Mapping, key: str, source) -> None:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{_label(source)}: {key} must be a positive integer")
+
+
+def validate_hinge2_kappas(data: Mapping, *, source=None) -> None:
+    for key in ("hinge2_kappa_above", "hinge2_kappa_below"):
+        if key in data:
+            value = data[key]
+            if (isinstance(value, bool) or not isinstance(value, Real)
+                    or not isfinite(value) or value < 0):
+                raise ValueError(f"{_label(source)}: {key} must be finite and nonnegative")
 
 
 def normalize_evaluation(value):
@@ -242,6 +253,7 @@ def validate_problem_config(
             and data["advantage_mode"] not in ADVANTAGE_MODES):
         raise ValueError(
             f"{_label(source)}: advantage_mode must be one of {ADVANTAGE_MODES}")
+    validate_hinge2_kappas(data, source=source)
     if "eval_cpus" in data:
         _positive_int(data, "eval_cpus", source)
     if "eval_python" in data and (

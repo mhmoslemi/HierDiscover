@@ -14,6 +14,7 @@ from config_validation import (
     PARENT_SELECTION_MODES,
     ROUTED_PROBLEMS,
     UPSTREAM_ARCHIVE_PROBLEMS,
+    validate_hinge2_kappas,
     validate_problem_config,
 )
 from runtime.hardware_profiles import (
@@ -150,8 +151,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-penalty-coef", type=float, default=None)
     p.add_argument("--advantage-mode", type=str.lower,
                    choices=list(ADVANTAGE_MODES), default=None,
-                   help="Rollout advantage and policy loss. Hinge adjusts sibling "
+                   help="Rollout advantage and policy loss. Hinge modes adjust sibling "
                         "advantages against the best reward from completed steps.")
+    p.add_argument("--hinge2-kappa-above", type=float, default=None,
+                   help="Hinge2 strength above the frontier (default 0.25).")
+    p.add_argument("--hinge2-kappa-below", type=float, default=None,
+                   help="Hinge2 damping strength below the frontier (default 1.0).")
     p.add_argument("--logprob-chunk", type=int, default=None,
                    help="Slice compute_token_logprobs over response positions "
                         "into chunks of at most this many tokens, bounding the "
@@ -573,6 +578,9 @@ def load_config():
     saved_mode = str(saved.get("advantage_mode") or "entropic").lower()
     if saved and advantage_mode != saved_mode:
         raise ValueError(f"Resume this run with its saved advantage mode ({saved_mode}) and reward scale")
+    merged.setdefault("hinge2_kappa_above", 0.25)
+    merged.setdefault("hinge2_kappa_below", 1.0)
+    validate_hinge2_kappas(merged)
     # Use zero in config to disable top-k filtering in both backends.
     merged["sampling_top_k"] = 0
     if "min_p" in merged:

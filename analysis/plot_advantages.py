@@ -23,7 +23,7 @@ from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 # Running as a script puts analysis/ first on the path.
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from config_validation import ADVANTAGE_MODES, HINGE_MODE  # noqa: E402
+from config_validation import ADVANTAGE_MODES  # noqa: E402
 
 # ---- palette (dataviz reference instance, light surface) --------------------
 SURFACE, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
@@ -97,6 +97,8 @@ def load_run(run, *, max_step=None):
             best_seen=summary.get("best_seen_raw_score"), maximize=summary.get("result_maximize"),
             advantage_mode=mode,
             hinge_frontier=summary.get("hinge_frontier_before"),
+            hinge2_kappa_above=summary.get("hinge2_kappa_above", cfg.get("hinge2_kappa_above", 0.25)),
+            hinge2_kappa_below=summary.get("hinge2_kappa_below", cfg.get("hinge2_kappa_below", 1.0)),
         )
     return cfg, steps, skipped
 
@@ -129,8 +131,9 @@ def statistic(values, fn):
 
 def available_series(step_data):
     step_data = tuple(step_data)
-    hinge = all(step["advantage_mode"] == HINGE_MODE for step in step_data)
-    return [(key, color, "Hinge" if hinge and key == "adv" else label)
+    modes = {step["advantage_mode"] for step in step_data}
+    applied_label = {"hinge": "Hinge", "hinge2": "Hinge2"}.get(next(iter(modes))) if len(modes) == 1 else None
+    return [(key, color, applied_label if applied_label and key == "adv" else label)
             for key, color, label in ADVANTAGE_SERIES
             if any(np.isfinite(step[key]).any() for step in step_data)]
 
