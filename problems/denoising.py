@@ -106,6 +106,9 @@ class Denoising(Problem):
             baseline_poisson=self.baseline["baseline_poisson"],
             perfect_poisson=self.baseline["perfect_poisson"],
             magic_baseline_note=("- MAGIC baseline achieves ≈0.97" if self.dataset == "ttt" else ""),
+            previous_sota=(denoising.PREVIOUS_SOTA.format(
+                mse=denoising.TARGET, poisson=denoising.TTT_POISSON)
+                if self.dataset == "ttt" else ""),
             evaluate_mse=EVALUATE_MSE_FUNC,
             evaluate_poisson=EVALUATE_POISSON_FUNC,
             code_section=code_section,

@@ -109,6 +109,10 @@ def _display_target(config, run_dir=None):
     used it. In that case, recover the run-specific value recorded in
     ``setting.log`` before falling back to the prompt target.
     """
+    if (config.get("problem") in {"denoising", "single_cell", "single_cell_analysis", "scrna"}
+            and config.get("dataset", "ttt") == "ttt"):
+        from prompts.task.denoising import TARGET
+        return TARGET
     target = _finite_float(config.get("target_print"))
     if target is None and run_dir is not None:
         setting_log = Path(run_dir) / "setting.log"

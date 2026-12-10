@@ -1,6 +1,10 @@
 """Upstream TTT-Discover task for single-cell RNA-seq denoising."""
 
 
+TARGET = 0.1655214774462557
+TTT_POISSON = 0.03274075467378151
+
+
 TASK_PROMPT = '''You are an expert in computational biology and single-cell RNA-seq analysis.
 Your task is to develop a denoising algorithm for scRNA-seq count data. You are experienced in
 compuational biology libraries and tools and are familiar with problems in denoising in the single-cell field.
@@ -41,7 +45,7 @@ Your output is evaluated using these exact functions:
 
 **Reward = MSE score only** (after passing Poisson constraint).
 
-## Budget & Resources
+{previous_sota}## Budget & Resources
 
 - **Time budget**: 400s for your code to run. You should time your code and make sure it runs within the time budget.
 - **CPUs**: 2 available
@@ -72,6 +76,14 @@ def magic_denoise(X, **kwargs):
 
 {code_section}
 Write your improved `magic_denoise` function.'''
+
+
+PREVIOUS_SOTA = """Previous SOTA (TTT-Discover on Pancreas):
+- MSE: {mse}
+- Poisson: {poisson}
+Improve on this MSE while satisfying the Poisson constraint.
+
+"""
 
 
 PARENT_METRICS = "\nCurrent metrics (lower is better): {metrics}"
