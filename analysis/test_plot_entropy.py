@@ -41,23 +41,39 @@ def test_token_weighted_mean_excludes_forced_tokens_but_keeps_natural_zeros(tmp_
     assert (result.tokens, result.rollouts, result.forced_tokens) == (5, 2, 2)
 
 
-def test_only_completed_steps_are_used_in_numeric_order(tmp_path):
+def test_partial_steps_are_included_in_numeric_order(tmp_path):
     run = make_run(tmp_path / "run")
     make_step(run, 100, [([-3], {})])
     make_step(run, 99, [([-2], {})])
     make_step(run, 101, [([-100], {})], completed=False)
     (run / "step102").mkdir()
     steps, skipped = load_run(run, {})
-    assert [s.step for s in steps] == [99, 100]
-    assert [s.entropy for s in steps] == [2, 3]
+    assert [s.step for s in steps] == [99, 100, 101]
+    assert [s.entropy for s in steps] == [2, 3, 100]
+    assert [s.partial for s in steps] == [False, False, True]
+    assert len(skipped) == 1 and skipped[0].startswith("step102:")
+
+
+@pytest.mark.parametrize("summary_state", ["missing", "being_written"])
+def test_rollouts_are_used_before_summary_is_ready(tmp_path, summary_state):
+    run = make_run(tmp_path / "run")
+    directory, _ = make_step(run, 0, [([-2, -4], {"status": "evaluation_pending"})])
+    summary = directory / f"{directory.name}.summary.json"
+    if summary_state == "missing":
+        summary.unlink()
+    else:
+        summary.write_text('{"completed":')
+    steps, skipped = load_run(run, {})
+    assert len(steps) == 1 and steps[0].entropy == 3
+    assert steps[0].partial and steps[0].rollouts == 1
     assert not skipped
 
 
 @pytest.mark.parametrize("damage", ["missing_file", "corrupt_zlib", "missing_meta", "bad_count", "bad_span", "missing_span", "nan", "positive"])
-def test_unusable_step_is_excluded_instead_of_plotting_partial_data(tmp_path, damage):
+def test_unusable_rollout_does_not_exclude_rest_of_step(tmp_path, damage):
     run = make_run(tmp_path / "run")
     directory, _ = make_step(run, 0, [([-1], {}), ([-2], {})])
-    path = next(directory.glob("*.behavior_logprobs.zlib"))
+    path = sorted(directory.glob("*.behavior_logprobs.zlib"))[0]
     meta_path = path.with_name(path.name.replace(".behavior_logprobs.zlib", ".meta.json"))
     if damage == "missing_file":
         path.unlink()
@@ -80,8 +96,12 @@ def test_unusable_step_is_excluded_instead_of_plotting_partial_data(tmp_path, da
         meta_path.write_text(json.dumps(change))
     make_step(run, 1, [([-3], {})])
     steps, skipped = load_run(run, {})
-    assert [s.step for s in steps] == [1]
-    assert len(skipped) == 1
+    assert [s.step for s in steps] == [0, 1]
+    assert [s.entropy for s in steps] == [2, 3]
+    assert [s.partial for s in steps] == [True, False]
+    assert steps[0].rollouts == 1 and steps[0].tokens == 1
+    assert len(steps[0].excluded_rollouts) == (0 if damage == "missing_file" else 1)
+    assert not skipped
 
 
 def test_zero_length_rollouts_do_not_bias_mean(tmp_path):
@@ -118,20 +138,23 @@ def test_cli_creates_nested_pdf_skips_missing_data_and_preserves_existing(tmp_pa
     root = tmp_path / "runs"
     ready = make_run(root / "entropic-hinge-ablation" / "ready")
     make_step(ready, 0, [([-2], {})])
-    make_step(ready, 1, [([-1], {})])
+    make_step(ready, 1, [([-1], {})], completed=False)
+    (ready / "entropy.pdf").write_bytes(b"old lowercase plot must not block regeneration")
     empty = make_run(root / "without_sidecars")
     make_step(empty, 0, [])
     existing = make_run(root / "existing")
-    (existing / "entropy.pdf").write_bytes(b"keep this exact file")
+    (existing / "Entropy.pdf").write_bytes(b"keep this exact file")
     (existing / "config.json").write_text("not valid JSON; must not be read")
     script = Path(__file__).with_name("plot_entropy.py")
     first = subprocess.run([sys.executable, str(script), str(root)],
                            capture_output=True, text=True, check=True)
-    pdf = ready / "entropy.pdf"
+    pdf = ready / "Entropy.pdf"
     assert pdf.read_bytes().startswith(b"%PDF-")
+    assert "Entropy.pdf" in {path.name for path in ready.iterdir()}
+    assert "PARTIAL ready/step1: using 1 saved rollouts, 1 sampled tokens" in first.stdout
     assert "1 created, 1 already exist, 1 without usable data, 0 errors" in first.stdout
-    assert not (empty / "entropy.pdf").exists()
-    assert (existing / "entropy.pdf").read_bytes() == b"keep this exact file"
+    assert not (empty / "Entropy.pdf").exists()
+    assert (existing / "Entropy.pdf").read_bytes() == b"keep this exact file"
     before = (pdf.read_bytes(), pdf.stat().st_mtime_ns)
     assert main([str(root), str(ready.parent)]) == 0
     assert (pdf.read_bytes(), pdf.stat().st_mtime_ns) == before
