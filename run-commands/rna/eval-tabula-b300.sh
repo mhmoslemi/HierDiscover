@@ -4,7 +4,7 @@ CDPATH= cd -- "$(dirname -- "$0")/../.."
 eval_python="${EVAL_PYTHON:-/home/mhm/unsloth_optical/bin/python}"
 export CUDA_VISIBLE_DEVICES=""
 export OPENPROBLEMS_CACHE_DIR="${OPENPROBLEMS_CACHE_DIR:-/home/mhm/software/optical-denoising/data/openproblems_cache}"
-# Prepare shared data once, before starting either evaluator.
+export PYTHONFAULTHANDLER=1
 "$eval_python" -m evaluation.denoising_reporting --prepare
 mkdir -p .runtime
 output=$(mktemp -d "$PWD/.runtime/tabula-baselines-XXXXXXXX")
@@ -18,11 +18,7 @@ status=0
 wait "$ttt_pid" || status=1
 wait "$simpletes_pid" || status=1
 for method in ttt simpletes; do
-    printf '\n%s results:\n' "$method"
-    if [ -f "$output/$method/metrics.json" ]; then
-        cat "$output/$method/metrics.json"
-    else
-        cat "$output/$method/evaluation.log"
-    fi
+    printf '\n%s output:\n' "$method"
+    tail -n 50 "$output/$method/evaluation.log"
 done
 exit "$status"

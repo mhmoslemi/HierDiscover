@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Evaluate an unchanged reference denoiser on the full prepared Tabula split."""
+"""Evaluate reference denoisers using the project's sandbox on full Tabula."""
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
 import time
@@ -15,6 +14,7 @@ from evaluation.denoising_reporting import REPORT_DATA_DIR, prepared_datasets, r
 from evaluation.sandbox import run_code
 
 BASELINES = Path(__file__).resolve().parent / 'baselines'
+TIMEOUT_S = 800
 
 
 def evaluate(method, output):
@@ -30,20 +30,20 @@ def evaluate(method, output):
     (output / 'program.py').write_text(program)
     report = dict(method=method, dataset='tabula', source=source, status='running',
                   split_seed=0, shape=dataset['shape'], baseline=dataset['baseline'],
-                  candidate_kwargs={'verbose': True}, cpus=None, timeout_s=None,
-                  cpu_ids=sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None)
+                  candidate_kwargs={'verbose': True}, cpus=2, timeout_s=TIMEOUT_S)
     path = output / 'metrics.json'
     path.write_text(json.dumps(report, indent=2) + '\n')
-    print(f'{method}: full Tabula {dataset["shape"]}, CPUs {report["cpu_ids"]}', flush=True)
+    print(f'{method}: full Tabula {dataset["shape"]}, sandbox timeout {TIMEOUT_S}s', flush=True)
     start = time.monotonic()
     try:
-        result = run_code(program, 'run_denoising', None, max_cpus=None,
-                          memory_limit_bytes=None,
-                          python_executable=sys.executable, stdout_feedback=True,
-                          include_stderr=True)
+        result = run_code(program, 'run_denoising', TIMEOUT_S, max_cpus=2,
+                          memory_limit_bytes=None, python_executable=sys.executable,
+                          stdout_feedback=True, include_stderr=True)
         (output / 'stdout.log').write_text(result.get('stdout', ''))
-        (output / 'stderr.log').write_text(result.get('stderr', '') + '\n' + result.get('traceback', ''))
+        stderr = result.get('stderr', '') + '\n' + result.get('traceback', '')
+        (output / 'stderr.log').write_text(stderr)
         if not result['ok']:
+            print(stderr, file=sys.stderr, flush=True)
             raise RuntimeError(result.get('error', 'Evaluation failed'))
         mse, poisson = result['value']
         report.update(status='complete', **table_metrics(mse, poisson, dataset['baseline']))
@@ -60,5 +60,4 @@ if __name__ == '__main__':
     parser.add_argument('method', choices=['ttt', 'simpletes'])
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
-    os.environ['CUDA_VISIBLE_DEVICES'] = ''
     sys.exit(0 if evaluate(args.method, args.output) else 1)
