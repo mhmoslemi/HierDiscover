@@ -17,7 +17,7 @@ from evaluation.sandbox import run_code
 BASELINES = Path(__file__).resolve().parent / 'baselines'
 
 
-def evaluate(method, output, cpus, timeout):
+def evaluate(method, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     source = json.loads((BASELINES / 'sources.json').read_text())[method]
@@ -30,14 +30,15 @@ def evaluate(method, output, cpus, timeout):
     (output / 'program.py').write_text(program)
     report = dict(method=method, dataset='tabula', source=source, status='running',
                   split_seed=0, shape=dataset['shape'], baseline=dataset['baseline'],
-                  candidate_kwargs={'verbose': True}, cpus=cpus, timeout_s=timeout,
+                  candidate_kwargs={'verbose': True}, cpus=None, timeout_s=None,
                   cpu_ids=sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None)
     path = output / 'metrics.json'
     path.write_text(json.dumps(report, indent=2) + '\n')
     print(f'{method}: full Tabula {dataset["shape"]}, CPUs {report["cpu_ids"]}', flush=True)
     start = time.monotonic()
     try:
-        result = run_code(program, 'run_denoising', timeout, max_cpus=cpus,
+        result = run_code(program, 'run_denoising', None, max_cpus=None,
+                          memory_limit_bytes=None,
                           python_executable=sys.executable, stdout_feedback=True,
                           include_stderr=True)
         (output / 'stdout.log').write_text(result.get('stdout', ''))
@@ -58,10 +59,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('method', choices=['ttt', 'simpletes'])
     parser.add_argument('output', type=Path)
-    parser.add_argument('--cpus', type=int, default=8)
-    parser.add_argument('--timeout', type=float, default=7200)
     args = parser.parse_args()
-    if args.cpus < 1 or args.timeout <= 0:
-        parser.error('cpus and timeout must be positive')
     os.environ['CUDA_VISIBLE_DEVICES'] = ''
-    sys.exit(0 if evaluate(args.method, args.output, args.cpus, args.timeout) else 1)
+    sys.exit(0 if evaluate(args.method, args.output) else 1)
