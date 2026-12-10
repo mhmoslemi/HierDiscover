@@ -58,7 +58,7 @@ class Denoising(Problem):
         if self.dataset not in ("ttt", "pbmc", "tabula"):
             raise ValueError("dataset must be ttt, pbmc, or tabula")
         if self.target is None and self.dataset == "ttt":
-            self.target = 0.2316  # Pancreas MAGIC baseline MSE.
+            self.target = 0.1655214774462557  # Measured TTT Pancreas MSE.
         self.eval_seed = int(cfg.get("eval_seed", 42))
 
     @cached_property
@@ -210,8 +210,8 @@ def run_denoising():
         from examples.denoising.source import MAGIC_FUNC
 
         code = MAGIC_FUNC
-        baseline_mse = 0.2316  # value used in create_initial_state
-        baseline_poisson = 0.0370
+        baseline_mse = 0.1655214774462557
+        baseline_poisson = 0.03274075467378151
         if self.dataset != "ttt":
             baseline_mse, baseline_poisson = self.starting_metrics
             if self.target is None:
