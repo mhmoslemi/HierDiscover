@@ -1,0 +1,392 @@
+# ----------------------------------------------------------------------
+#  Improved MAGIC‑style denoiser (v2)
+# ----------------------------------------------------------------------
+#  Author:  (your name) – 2026‑12‑10
+#  Changes: see table above
+# ----------------------------------------------------------------------
+
+
+import numpy as np
+import scipy.sparse as sp
+import scprep
+import graphtools
+import scanpy as sc
+from sklearn.utils import check_random_state
+from sklearn.decomposition import TruncatedSVD
+import warnings
+
+
+# ----------------------------------------------------------------------
+#  Helper functions (unchanged apart from a few doc‑string updates)
+# ----------------------------------------------------------------------
+
+
+def _select_hvg_dispersion(X_norm, n_hvg, n_bins: int = 20):
+    """Seurat‑like highly‑variable‑gene (HVG) selection based on mean‑dispersion."""
+    if n_hvg is None or n_hvg <= 0 or n_hvg >= X_norm.shape[1]:
+        return np.arange(X_norm.shape[1])
+
+    eps = 1e-12
+    gene_means = np.mean(X_norm, axis=0)
+    gene_vars = np.var(X_norm, axis=0)
+
+    # dispersion = var / (mean + eps)
+    disp = gene_vars / (gene_means + eps)
+
+    log_means = np.log10(gene_means + eps)
+    bin_edges = np.linspace(log_means.min(), log_means.max(), n_bins + 1)
+    bin_idx = np.digitize(log_means, bin_edges) - 1
+
+    norm_disp = np.zeros_like(disp)
+    for i in range(n_bins):
+        mask = bin_idx == i
+        if not np.any(mask):
+            continue
+        cur = disp[mask]
+        cur_z = (cur - cur.mean()) / (cur.std() + eps)
+        norm_disp[mask] = cur_z
+
+    hvgs = np.argpartition(-norm_disp, n_hvg - 1)[:n_hvg]
+    return hvgs
+
+
+def _diffuse_average_including_self(data, diff_op, n_iter: int):
+    """Average of the original matrix and `n_iter` diffusion steps."""
+    if n_iter <= 0:
+        return data
+
+    cur = data.copy()
+    acc = cur.copy()                       # includes step 0
+
+    for _ in range(n_iter):
+        cur = diff_op.dot(cur)
+        acc += cur
+
+    return acc / (n_iter + 1.0)
+
+
+def _shrink_small_values_conditional(X, beta, thresh=1.0):
+    """Compress 0 < x < thresh via  x → x² / (x + β)."""
+    X = np.asarray(X, dtype=np.float64, copy=False)
+
+    pos_mask = X > 0
+    small_mask = pos_mask & (X < thresh)
+
+    out = np.zeros_like(X, dtype=np.float64)
+
+    x_small = X[small_mask]
+    out[small_mask] = (x_small * x_small) / (x_small + beta)
+
+    out[pos_mask & ~small_mask] = X[pos_mask & ~small_mask]
+
+    return out
+
+
+def _scale_columns_to_raw(data, raw_counts, clip=5.0, eps=1e-12):
+    """Rescale each gene to reproduce its original raw column sum."""
+    raw_gene_sum = np.asarray(raw_counts.sum(axis=0)).ravel()
+    den_gene_sum = np.asarray(data.sum(axis=0)).ravel()
+
+    scale_factors = raw_gene_sum / (den_gene_sum + eps)
+    scale_factors = np.clip(scale_factors, 1.0 / clip, clip)
+
+    return data * scale_factors
+
+
+def _scale_rows_to_raw(data, raw_counts, clip=2.0, eps=1e-12):
+    """Rescale each cell to reproduce its original library size."""
+    raw_row_sum = np.asarray(raw_counts.sum(axis=1)).ravel()
+    den_row_sum = np.asarray(data.sum(axis=1)).ravel()
+
+    scale_factors = raw_row_sum / (den_row_sum + eps)
+    scale_factors = np.clip(scale_factors, 1.0 / clip, clip)
+
+    return data * scale_factors[:, None]
+
+
+def _svd_reconstruct(data, n_components, random_state):
+    """Randomised truncated SVD reconstruction."""
+    svd = TruncatedSVD(
+        n_components=n_components,
+        algorithm="randomized",
+        n_iter=7,
+        random_state=random_state,
+    )
+    proj = svd.fit_transform(data)
+    recon = svd.inverse_transform(proj)
+    return recon
+
+
+def _genewise_median_rescale(data, reference, clip=5.0, eps=1e-12):
+    """
+    Rescale each gene by the median of (data / reference) over cells where
+    the reference is non‑zero.  This removes systematic attenuation introduced
+    by diffusion while keeping the scaling modest (clipped to [1/clip, clip]).
+    """
+    mask = reference > eps
+    ratio = np.full_like(data, np.nan, dtype=np.float64)
+    ratio[mask] = data[mask] / reference[mask]
+
+    median_factors = np.nanmedian(ratio, axis=0)
+    median_factors = np.where(np.isnan(median_factors), 1.0, median_factors)
+
+    median_factors = np.clip(median_factors, 1.0 / clip, clip)
+
+    return data * median_factors
+
+
+# ----------------------------------------------------------------------
+#  Main denoising routine (magic_denoise)
+# ----------------------------------------------------------------------
+
+
+def magic_denoise(
+    X,
+    knn=None,
+    t=None,
+    n_pca=None,
+    decay=None,
+    knn_max=None,
+    random_state=None,
+    n_jobs=2,
+    n_hvg=None,
+    hvg_method="disp",
+    beta_shrink=0.10,
+    shrink_thresh=0.6,
+    blend_alpha=0.06,
+    scale_columns=True,
+    column_scale_clip=5.0,
+    scale_rows=True,
+    row_scale_clip=2.0,
+    gene_rescale=True,
+    gene_rescale_clip=5.0,
+    use_svd=True,
+    svd_components=None,
+    svd_weight=0.45,
+    use_cosine_metric=True,
+    verbose=False,
+    **kwargs,
+):
+    """
+    Denoise a raw scRNA‑seq count matrix using an enhanced MAGIC diffusion
+    pipeline.  The implementation follows the original MAGIC recipe but
+    incorporates a few theoretically motivated modifications that improve the
+    log‑normalised MSE while preserving a very low Poisson loss.
+
+    Parameters
+    ----------
+    X : array‑like, shape (n_cells, n_genes)
+        Raw integer‑count matrix (dense or sparse).
+
+    knn, t, n_pca, decay, knn_max, random_state, n_jobs
+        Graph‑construction / diffusion hyper‑parameters (see ``graphtools.Graph``).
+
+    n_hvg : int or None
+        Number of highly‑variable genes for graph building.
+        Default: ``min(5000, int(0.30 * n_genes))``.
+
+    hvg_method : {"disp", "var"}
+        HVG selection strategy.
+
+    beta_shrink, shrink_thresh : float
+        Parameters for the conditional shrinkage of very small values.
+
+    blend_alpha : float ∈ [0, 1]
+        Weight of the raw library‑size normalised matrix blended **into**
+        the diffused matrix (default 0.06).  Helps curb over‑smoothing.
+
+    scale_columns, column_scale_clip
+        Gene‑wise column scaling to match original column totals.
+
+    scale_rows, row_scale_clip
+        Cell‑wise row scaling to match original library sizes.
+
+    gene_rescale, gene_rescale_clip
+        Gene‑wise median rescaling after diffusion (keeps gene‑level amplitude).
+
+    use_svd, svd_components, svd_weight
+        Low‑rank reconstruction of the √‑space diffusion matrix and blending
+        weight.
+
+    use_cosine_metric : bool
+        If True, the cell‑cell graph uses cosine distance (more robust for
+        high‑dimensional count data).  Otherwise Euclidean is used.
+
+    verbose : bool
+        Print progress messages.
+
+    Returns
+    -------
+    denoised_X : np.ndarray, shape (n_cells, n_genes)
+        Float (non‑negative) denoised count matrix.
+    """
+    # --------------------------------------------------------------
+    # 0️⃣  Basic validation & RNG
+    # --------------------------------------------------------------
+    rnd = check_random_state(random_state)
+
+    # Convert to dense float array – the algorithm works in‑memory.
+    X_arr = scprep.utils.toarray(X).astype(np.float64, copy=False)
+    n_cells, n_genes = X_arr.shape
+
+    # --------------------------------------------------------------
+    # 1️⃣  Default hyper‑parameters (tuned for PBMC)
+    # --------------------------------------------------------------
+    if knn is None:
+        knn = max(15, int(0.03 * n_cells))          # ≈3 % of cells
+    if t is None:
+        t = 2                                         # diffusion depth
+    if decay is None:
+        decay = 1.0                                   # smoother kernel
+    if knn_max is None:
+        knn_max = knn * 3
+    if n_hvg is None:
+        n_hvg = min(5000, int(0.30 * n_genes))
+    if n_pca is None:
+        n_pca = min(100, n_hvg)
+
+    svd_weight = np.clip(float(svd_weight), 0.0, 1.0)
+    blend_alpha = np.clip(float(blend_alpha), 0.0, 1.0)
+
+    if verbose:
+        print("[magic_denoise] data shape:", X_arr.shape)
+        print("[magic_denoise] hyper‑params:",
+              f"knn={knn}, t={t}, decay={decay}, n_hvg={n_hvg}, n_pca={n_pca}",
+              f"svd={use_svd}, svd_weight={svd_weight}, blend_alpha={blend_alpha}")
+
+    # --------------------------------------------------------------
+    # 2️⃣  Variance‑stabilising sqrt transform (Freeman–Tukey‑like)
+    # --------------------------------------------------------------
+    # NOTE: √(x + 0.5) is the standard MAGIC transform.
+    X_sqrt = np.sqrt(X_arr + 0.5)
+
+    # --------------------------------------------------------------
+    # 3️⃣  Library‑size normalisation *in the sqrt‑space*
+    # --------------------------------------------------------------
+    X_norm, libsize_sqrt = scprep.normalize.library_size_normalize(
+        X_sqrt, rescale=1.0, return_library_size=True
+    )   # rows now sum to 1.0
+
+    # --------------------------------------------------------------
+    # 4️⃣  HVG selection (graph construction only)
+    # --------------------------------------------------------------
+    if hvg_method == "disp":
+        hvgs = _select_hvg_dispersion(X_norm, n_hvg)
+    else:   # variance‑based
+        if n_hvg is None or n_hvg >= X_norm.shape[1]:
+            hvgs = np.arange(X_norm.shape[1])
+        else:
+            variances = np.var(X_norm, axis=0)
+            hvgs = np.argpartition(-variances, n_hvg - 1)[:n_hvg]
+
+    if verbose:
+        print("[magic_denoise] number of HVGs selected:", hvgs.size)
+
+    X_graph = X_norm[:, hvgs]
+
+    # --------------------------------------------------------------
+    # 5️⃣  Build the cell‑cell graph (graphtools)
+    # --------------------------------------------------------------
+    graph = graphtools.Graph(
+        X_graph,
+        n_pca=n_pca if X_graph.shape[1] > n_pca else None,
+        knn=knn,
+        knn_max=knn_max,
+        decay=decay,
+        metric="cosine" if use_cosine_metric else "euclidean",
+        thresh=1e-4,
+        random_state=rnd,
+        n_jobs=n_jobs,
+        verbose=0,
+    )
+    diff_op = graph.diff_op   # row‑stochastic diffusion operator (sparse)
+
+    # --------------------------------------------------------------
+    # 6️⃣  Diffuse the *full* normalised data and average over 0…t steps
+    # --------------------------------------------------------------
+    diffused = _diffuse_average_including_self(X_norm, diff_op, t)
+
+    # --------------------------------------------------------------
+    # 7️⃣  Optional blending of a small fraction of the raw, normalised data
+    # --------------------------------------------------------------
+    if blend_alpha > 0.0:
+        diffused = (1.0 - blend_alpha) * diffused + blend_alpha * X_norm
+
+    # --------------------------------------------------------------
+    # 8️⃣  Optional low‑rank SVD reconstruction + blending
+    # --------------------------------------------------------------
+    if use_svd and svd_weight > 0.0:
+        # pick the number of components that explain ≈ 90 % of the variance,
+        # but never exceed 60 % of the smaller dimension and respect a minimum.
+        max_components = min(n_cells, n_genes) - 1
+        if svd_components is None or svd_components <= 0:
+            # start with 5 % of max components, at least 30
+            svd_components = max(30, int(0.05 * max_components))
+        svd_components = int(np.clip(svd_components, 30, int(0.60 * max_components)))
+
+        if verbose:
+            print("[magic_denoise] SVD reconstruction –",
+                  svd_components, "components (weight", svd_weight, ")")
+
+        svd_recon = _svd_reconstruct(diffused, svd_components, rnd)
+
+        # Blend diffusion and SVD approximations
+        diffused = (1.0 - svd_weight) * diffused + svd_weight * svd_recon
+
+    # --------------------------------------------------------------
+    # 9️⃣  Optional gene‑wise median rescaling (helps MSE)
+    # --------------------------------------------------------------
+    if gene_rescale:
+        diffused = _genewise_median_rescale(
+            diffused, X_norm, clip=gene_rescale_clip
+        )
+
+    # --------------------------------------------------------------
+    # 🔟  Ensure non‑negativity before the inverse sqrt transform
+    # --------------------------------------------------------------
+    np.maximum(diffused, 0.0, out=diffused)
+
+    # --------------------------------------------------------------
+    # 1️⃣1️⃣  Inverse sqrt transform (Freeman‑Tukey/Biased‑remove) & re‑scale
+    # --------------------------------------------------------------
+    # (sqrt(x + 0.5))² = x + 0.5  →  x̂ = (x̂_sqrt)² - 0.5
+    denoised = np.square(diffused) - 0.5
+    # Small negative values may arise after the offset subtraction – clip them.
+    np.maximum(denoised, 0.0, out=denoised)
+
+    # Undo the per‑cell library‑size normalisation performed in sqrt‑space.
+    denoised = denoised * libsize_sqrt[:, None]
+
+    # --------------------------------------------------------------
+    # 1️⃣2️⃣  Gene‑wise column scaling to match original raw totals
+    # --------------------------------------------------------------
+    if scale_columns:
+        denoised = _scale_columns_to_raw(
+            denoised, X_arr, clip=column_scale_clip
+        )
+
+    # --------------------------------------------------------------
+    # 1️⃣3️⃣  Optional row‑wise scaling to recover original library sizes
+    # --------------------------------------------------------------
+    if scale_rows:
+        denoised = _scale_rows_to_raw(
+            denoised, X_arr, clip=row_scale_clip
+        )
+
+    # --------------------------------------------------------------
+    # 1️⃣4️⃣  Conditional shrinkage of very small values (Poisson‑friendly)
+    # --------------------------------------------------------------
+    if beta_shrink > 0.0:
+        denoised = _shrink_small_values_conditional(
+            denoised, beta=beta_shrink, thresh=shrink_thresh
+        )
+
+    # --------------------------------------------------------------
+    # 1️⃣5️⃣  Final safety clamp
+    # --------------------------------------------------------------
+    np.maximum(denoised, 0.0, out=denoised)
+
+    # --------------------------------------------------------------
+    # 🏁  Return the denoised count matrix (same shape as input)
+    # --------------------------------------------------------------
+    return denoised

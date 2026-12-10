@@ -1,0 +1,337 @@
+# --------------------------------------------------------------
+#  Imports – all libraries are allowed by the competition rules
+# --------------------------------------------------------------
+import numpy as np
+import graphtools
+import scprep
+import scprep.utils
+import scprep.normalize
+from sklearn.decomposition import PCA
+from sklearn.utils import check_random_state
+import warnings
+
+# --------------------------------------------------------------
+#  Helper – robust clipping of gene weights
+# --------------------------------------------------------------
+def _clip_gene_weights(weights, lower_quantile=0.05, upper_quantile=0.95):
+    """
+    Clip extreme gene weights to the given quantiles and renormalise to mean 1.
+    """
+    lo = np.quantile(weights, lower_quantile)
+    hi = np.quantile(weights, upper_quantile)
+    weights = np.clip(weights, lo, hi)
+    # renormalise so that the average weight stays 1
+    mean = np.mean(weights)
+    if mean > 0:
+        weights = weights / mean
+    return weights
+
+
+def _compute_gene_weights(X_norm, clip=True):
+    """
+    Compute dispersion‑based gene weights on a library‑size‑normalised matrix.
+    If ``clip`` is True, extreme weights are trimmed as described above.
+    """
+    eps = np.finfo(np.float64).eps
+    gene_means = np.mean(X_norm, axis=0)
+    gene_vars = np.var(X_norm, axis=0)
+    dispersion = gene_vars / (gene_means + eps)
+
+    # Scale to mean 1 (the original MAGIC weighting)
+    weights = dispersion / np.mean(dispersion)
+
+    if clip:
+        weights = _clip_gene_weights(weights)
+
+    return weights
+
+
+# --------------------------------------------------------------
+#  Helper – low‑rank PCA smoothing (unchanged apart from defaults)
+# --------------------------------------------------------------
+def _pca_smoothing(
+    counts,
+    pca_components=30,
+    pca_variance=None,
+    weight=0.5,
+    random_state=None,
+):
+    """
+    Low‑rank PCA smoothing on ``log1p`` transformed counts.
+    """
+    if weight <= 0.0:
+        return counts
+
+    rs = check_random_state(random_state)
+
+    # variance stabilisation
+    log_counts = np.log1p(counts)
+
+    # centre genes (required for PCA)
+    gene_means = np.mean(log_counts, axis=0, keepdims=True)
+    log_centered = log_counts - gene_means
+
+    # number of components
+    max_pc = (
+        min(pca_components, log_centered.shape[1])
+        if pca_components is not None
+        else log_centered.shape[1]
+    )
+    pca = PCA(
+        n_components=max_pc,
+        svd_solver="randomized",
+        random_state=rs,
+    )
+    low_dim = pca.fit_transform(log_centered)
+
+    # optional variance‑explained cut‑off
+    if pca_variance is not None:
+        cumvar = np.cumsum(pca.explained_variance_ratio_)
+        n_keep = np.searchsorted(cumvar, pca_variance) + 1
+        low_dim = low_dim[:, :n_keep]
+        pad_width = ((0, 0), (0, max_pc - n_keep))
+        low_dim = np.pad(low_dim, pad_width, constant_values=0.0)
+
+    recon_centered = pca.inverse_transform(low_dim)
+
+    # back‑transform
+    recon_log = recon_centered + gene_means
+    recon_counts = np.expm1(recon_log)
+    recon_counts[recon_counts < 0] = 0.0
+
+    # blend
+    smoothed = (1.0 - weight) * counts + weight * recon_counts
+    return smoothed
+
+
+# --------------------------------------------------------------
+#  Core MAGIC – advanced version with the new knobs
+# --------------------------------------------------------------
+def _run_magic_advanced(
+    X,
+    knn=10,
+    t=3,
+    t_multi=None,
+    n_pca=50,
+    decay=0.5,
+    knn_max=None,
+    random_state=None,
+    n_jobs=1,
+    solver="approximate",
+    gene_weighting=True,
+    weight_clip=True,
+    verbose=False,
+):
+    """
+    Advanced MAGIC diffusion with:
+      * √‑transform + library‑size normalisation (reversed order)
+      * optional robust gene‑wise dispersion weighting
+      * multi‑scale diffusion (averaging over several diffusion times)
+      * back‑transform to raw‑count space
+    """
+    if knn_max is None:
+        knn_max = knn * 3
+
+    # ------------------------------------------------------------------
+    # 1) √‑transform & library‑size normalisation (reverse order!)
+    # ------------------------------------------------------------------
+    X = scprep.utils.toarray(X).astype(np.float64)
+    X_sqrt = np.sqrt(X)
+
+    # Normalise each cell to sum = 1, keep sqrt‑library sizes
+    X_norm, libsize_sqrt = scprep.normalize.library_size_normalize(
+        X_sqrt, rescale=1, return_library_size=True
+    )  # libsize_sqrt = Σ_i √count_i per cell
+
+    # ------------------------------------------------------------------
+    # 2) Optional robust gene‑wise weighting (dispersion based)
+    # ------------------------------------------------------------------
+    if gene_weighting:
+        weights = _compute_gene_weights(X_norm, clip=weight_clip)
+        X_norm = X_norm * weights
+    else:
+        weights = None
+
+    # ------------------------------------------------------------------
+    # 3) Build the affinity graph (graphtools does an internal PCA)
+    # ------------------------------------------------------------------
+    graph = graphtools.Graph(
+        X_norm,
+        n_pca=n_pca if X_norm.shape[1] > n_pca else None,
+        knn=knn,
+        knn_max=knn_max,
+        decay=decay,
+        random_state=random_state,
+        n_jobs=n_jobs,
+        verbose=0,
+    )
+
+    # Data on which diffusion is performed
+    data = graph.data_nu if solver == "approximate" else scprep.utils.to_array_or_spmatrix(graph.data)
+
+    diff_op = graph.diff_op  # row‑stochastic diffusion operator
+
+    # ------------------------------------------------------------------
+    # 4) Multi‑scale diffusion
+    # ------------------------------------------------------------------
+    if t_multi is None:
+        t_list = [int(t)]
+    elif np.isscalar(t_multi):
+        t_list = [int(t_multi)]
+    else:
+        t_list = sorted(set(int(tt) for tt in t_multi if tt > 0))
+
+    max_t = max(t_list)
+    selected = {ti: None for ti in t_list}
+
+    data_t = data
+    for step in range(1, max_t + 1):
+        data_t = diff_op.dot(data_t)
+        if step in selected:
+            selected[step] = data_t.copy()
+
+    # Average the selected diffusion results (equal weighting)
+    imputed_weighted = np.mean(
+        [selected[ti] for ti in t_list if selected[ti] is not None], axis=0
+    )
+
+    # ------------------------------------------------------------------
+    # 5) Inverse Nyström transform (if using the approximate solver)
+    # ------------------------------------------------------------------
+    if solver == "approximate":
+        imputed_weighted = graph.inverse_transform(imputed_weighted, columns=None)
+
+    # ------------------------------------------------------------------
+    # 6) Undo gene weighting (if applied)
+    # ------------------------------------------------------------------
+    if gene_weighting and weights is not None:
+        imputed_unweighted = imputed_weighted / weights
+    else:
+        imputed_unweighted = imputed_weighted
+
+    # ------------------------------------------------------------------
+    # 7) Back‑transform to raw count space
+    # ------------------------------------------------------------------
+    # undo the √‑transform
+    imputed_counts = np.square(imputed_unweighted)
+
+    # restore original (sqrt) library sizes – the same trick as the reference impl.
+    imputed_counts = scprep.utils.matrix_vector_elementwise_multiply(
+        imputed_counts, libsize_sqrt, axis=0
+    )
+
+    # guarantee dense, non‑negative output
+    denoised_counts = np.asarray(imputed_counts, dtype=np.float64)
+    denoised_counts[denoised_counts < 0] = 0.0
+    return denoised_counts
+
+
+# --------------------------------------------------------------
+#  Public API – the function required by the evaluation harness
+# --------------------------------------------------------------
+def magic_denoise(
+    X,
+    knn=10,
+    t=3,
+    n_pca=50,
+    decay=0.5,
+    knn_max=None,
+    random_state=None,
+    n_jobs=1,
+    solver="approximate",
+    # ---------- new knobs ----------------------------------------------------
+    t_multi=None,
+    gene_weighting=True,
+    weight_clip=True,
+    raw_blend=0.01,
+    # ---------- PCA post‑processing knobs (same as original) -----------------
+    pca_components=30,
+    pca_variance=None,
+    pca_weight=0.5,
+    verbose=False,
+):
+    """
+    Denoise a raw scRNA‑seq count matrix with an enhanced MAGIC pipeline.
+
+    The algorithm follows the “reverse‑normalisation” MAGIC recipe and adds:
+      * Robust gene‑wise dispersion weighting with optional clipping;
+      * Multi‑scale diffusion (averaging over two time‑scales by default);
+      * A modest blend of the original raw counts (helps the Poisson NLL);
+      * Stronger low‑rank PCA post‑processing (helps MSE).
+
+    Parameters
+    ----------
+    X : array‑like, shape (n_cells, n_genes)
+        Raw integer count matrix.
+    knn, t, n_pca, decay, knn_max, random_state, n_jobs, solver, verbose
+        Same meaning as in the reference MAGIC implementation.
+    t_multi : int, list‑of‑int or None, optional (default: None)
+        Diffusion times to average over.  If ``None`` the method uses
+        ``[t, max(t*2, t+2)]``.
+    gene_weighting : bool, optional (default: True)
+        Whether to weight genes by their dispersion before graph construction.
+    weight_clip : bool, optional (default: True)
+        Clip extreme gene weights (5 %–95 % quantiles) and renormalise to mean 1.
+    raw_blend : float in [0, 1), optional (default: 0.01)
+        Fraction of the original raw counts to blend back into the denoised matrix.
+        Small values improve the Poisson NLL without hurting MSE.
+    pca_components, pca_variance, pca_weight
+        Controls for the optional low‑rank PCA smoothing step (identical to the
+        reference implementation, but with a larger default weight).
+
+    Returns
+    -------
+    denoised_X : np.ndarray, shape (n_cells, n_genes)
+        Denoised count matrix ready for the evaluation functions.
+    """
+    # ------------------------------------------------------------------
+    #  Choose sensible default for multi‑scale diffusion
+    # ------------------------------------------------------------------
+    if t_multi is None:
+        # average over the requested scale and a slightly larger one
+        t_multi = [t, max(t * 2, t + 2)]
+
+    # ------------------------------------------------------------------
+    # Stage 1 – advanced MAGIC diffusion (reversed normalisation)
+    # ------------------------------------------------------------------
+    denoised = _run_magic_advanced(
+        X,
+        knn=knn,
+        t=t,
+        t_multi=t_multi,
+        n_pca=n_pca,
+        decay=decay,
+        knn_max=knn_max,
+        random_state=random_state,
+        n_jobs=n_jobs,
+        solver=solver,
+        gene_weighting=gene_weighting,
+        weight_clip=weight_clip,
+        verbose=verbose,
+    )
+
+    # ------------------------------------------------------------------
+    # Stage 2 – raw‑count blending (helps the Poisson metric)
+    # ------------------------------------------------------------------
+    if raw_blend > 0.0:
+        raw_counts = scprep.utils.toarray(X).astype(np.float64)
+        denoised = (1.0 - raw_blend) * denoised + raw_blend * raw_counts
+
+    # ------------------------------------------------------------------
+    # Stage 3 – optional low‑rank PCA smoothing (helps MSE)
+    # ------------------------------------------------------------------
+    if pca_weight > 0.0:
+        denoised = _pca_smoothing(
+            denoised,
+            pca_components=pca_components,
+            pca_variance=pca_variance,
+            weight=pca_weight,
+            random_state=random_state,
+        )
+
+    # ------------------------------------------------------------------
+    # Final safety – non‑negative dense matrix
+    # ------------------------------------------------------------------
+    denoised = np.asarray(denoised, dtype=np.float64)
+    denoised[denoised < 0] = 0.0
+    return denoised
