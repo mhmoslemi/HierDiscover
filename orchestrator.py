@@ -1058,8 +1058,11 @@ def _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value):
         )
         if beats_target:
             margin = (best_value - target if problem.maximize else target - best_value)
-            achievement = ("MAGIC BASELINE BEATEN" if cfg.problem == "denoising"
-                           else "CONGRATULATIONS — NEW SOTA")
+            if cfg.problem == "denoising":
+                achievement = ("TTT BASELINE BEATEN" if problem.dataset == "ttt"
+                               else "MAGIC BASELINE BEATEN")
+            else:
+                achievement = "CONGRATULATIONS — NEW SOTA"
             message += (f'  🏆 {achievement}! target={target:.12f}, beaten by {margin:.12f} 🏆')
             color = "\033[32m"       # dark green
         elif improved:
