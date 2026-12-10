@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from analysis.plot_entropy import discover_runs, full_policy_sampling, load_run, main, read_step
+from analysis.plot_entropy import discover_runs, full_policy_sampling, load_run, main, read_step, save_plot
 from experiment_io import save_rollout_logprobs
 
 
@@ -158,6 +158,45 @@ def test_cli_creates_nested_pdf_skips_missing_data_and_preserves_existing(tmp_pa
     before = (pdf.read_bytes(), pdf.stat().st_mtime_ns)
     assert main([str(root), str(ready.parent)]) == 0
     assert (pdf.read_bytes(), pdf.stat().st_mtime_ns) == before
+    pdf.write_bytes(b"old layout")
+    assert main([str(ready), "--overwrite"]) == 0
+    assert pdf.read_bytes().startswith(b"%PDF-")
+
+
+@pytest.mark.parametrize("problem,seed,improved,invalid", [
+    ("ac1", 8, 6, -100),
+    ("ac2", 12, 14, 100),
+])
+def test_score_and_entropy_panels_share_steps_and_include_partial_scores(
+        tmp_path, monkeypatch, problem, seed, improved, invalid):
+    from matplotlib.figure import Figure
+
+    run = make_run(tmp_path / "run", problem=problem)
+    directory, summary = make_step(run, 0, [([-2], {"valid": True, "raw_score": 10})])
+    summary["best_seen_raw_score"] = seed
+    (directory / f"{directory.name}.summary.json").write_text(json.dumps(summary))
+    make_step(run, 1, [
+        ([-1], {"valid": True, "raw_score": improved}),
+        ([-3], {"valid": False, "raw_score": invalid}),
+    ], completed=False)
+    make_step(run, 2, [([-4], {"status": "evaluation_pending"})], completed=False)
+    steps, skipped = load_run(run, {"problem": problem})
+
+    original_savefig = Figure.savefig
+    def check_panels(figure, *args, **kwargs):
+        best, entropy = figure.axes
+        assert best.get_subplotspec().get_geometry() == (2, 1, 0, 0)
+        assert entropy.get_subplotspec().get_geometry() == (2, 1, 1, 1)
+        assert list(best.lines[0].get_xdata()) == [0, 1, 2]
+        assert list(best.lines[0].get_ydata()) == [seed, improved, improved]
+        assert list(entropy.lines[0].get_xdata()) == [0, 1, 2]
+        assert list(entropy.lines[0].get_ydata()) == [2, 2, 4]
+        assert best.get_xlim() == entropy.get_xlim() == (-.5, 2.5)
+        assert ("lower" if problem == "ac1" else "higher") in best.get_ylabel()
+        return original_savefig(figure, *args, **kwargs)
+    monkeypatch.setattr(Figure, "savefig", check_panels)
+    assert save_plot(run, {"problem": problem}, steps, skipped)
+    assert (run / "Entropy.pdf").read_bytes().startswith(b"%PDF-")
 
 
 def test_missing_root_returns_usage_error(tmp_path):

@@ -2,12 +2,15 @@
 """Create missing Entropy.pdf files from saved rollout log-probabilities, on CPU.
 
     python3 -m analysis.plot_entropy
+    python3 -m analysis.plot_entropy --overwrite
     python3 analysis/plot_entropy.py /path/to/runs [/another/root/or/run]
 
 Recursively discovers runs, including entropic-hinge-ablation. Existing
 Entropy.pdf files are skipped; old lowercase entropy.pdf files do not block
 generation. Partial steps use whatever valid rollout files are available,
 even before a step summary exists. No models or checkpoints are loaded.
+Use --overwrite to refresh existing PDFs. The top panel shows the best-so-far
+score; the bottom panel shows entropy, with a shared training-step axis.
 
 The plotted value is mean sampled-token surprisal, a Monte Carlo estimate of
 token entropy when sampling matches the policy whose log-probabilities were
@@ -34,6 +37,7 @@ if not __package__:
 
 from experiment_io import load_rollout_logprobs
 from generation.short_context import validate_injected_span
+from analysis.plot_erdos_best_curve import _run_info, load_best_curve
 
 
 @dataclass(frozen=True)
@@ -146,22 +150,35 @@ def has_entropy_pdf(run):
     return any(path.name == "Entropy.pdf" for path in run.iterdir())
 
 
-def save_plot(run, config, steps, skipped):
+def save_plot(run, config, steps, skipped, *, overwrite=False):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.ticker import MaxNLocator
 
     output = run / "Entropy.pdf"
-    if has_entropy_pdf(run):
+    if not overwrite and has_entropy_pdf(run):
         return False
     estimate = full_policy_sampling(config)
     title = "Estimated token entropy" if estimate else "Mean sampled-token surprisal"
-    fig, ax = plt.subplots(figsize=(9, 5.2))
+    fig, (best_ax, ax) = plt.subplots(2, 1, sharex=True, figsize=(9, 8.5))
     try:
-        fig.subplots_adjust(left=.11, right=.97, bottom=.24, top=.77)
-        fig.suptitle(title, fontsize=17, fontweight="bold", y=.97)
-        fig.text(.5, .90, textwrap.fill(run.name, 85), ha="center", va="top", fontsize=10)
+        fig.subplots_adjust(left=.14, right=.97, bottom=.18, top=.84, hspace=.32)
+        fig.suptitle("Best-so-far score and entropy", fontsize=17, fontweight="bold", y=.97)
+        fig.text(.5, .925, textwrap.fill(run.name, 85), ha="center", va="top", fontsize=10)
+        _, _, metric, maximize = _run_info(run)
+        best_ax.set_title("Best-so-far score", loc="left", fontsize=12, fontweight="bold")
+        best_ax.set_ylabel(f"Best {metric}\n({'higher' if maximize else 'lower'} is better)")
+        best_ax.ticklabel_format(axis="y", style="plain", useOffset=False)
+        try:
+            score_steps, best, _, _ = load_best_curve(run, max_step=steps[-1].step)
+        except ValueError:
+            best_ax.text(.5, .5, "No valid saved scores yet", transform=best_ax.transAxes,
+                         ha="center", va="center", color="#555555")
+        else:
+            best_ax.plot(score_steps, best, color="#347b52", linewidth=2,
+                         marker="o", markersize=4, drawstyle="steps-post")
+        ax.set_title(title, loc="left", fontsize=12, fontweight="bold")
         ax.plot([s.step for s in steps], [s.entropy for s in steps],
                 color="#236b9b", linewidth=2, marker="o", markersize=4)
         partial = [s for s in steps if s.partial]
@@ -173,23 +190,26 @@ def save_plot(run, config, steps, skipped):
         ax.set_xlabel("Saved step index (starts at 0)")
         ax.set_ylabel("Estimated entropy (nats/token)" if estimate else "Surprisal (nats/token)")
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-        ax.grid(alpha=.2)
-        ax.spines[["top", "right"]].set_visible(False)
-        if len(steps) == 1:
-            ax.set_xlim(steps[0].step - .5, steps[0].step + .5)
+        for panel in (best_ax, ax):
+            panel.grid(alpha=.2)
+            panel.spines[["top", "right"]].set_visible(False)
+        ax.set_xlim(-.5, steps[-1].step + .5)
         totals = (f"{len(steps)} steps ({len(partial)} partial) | {sum(s.rollouts for s in steps):,} rollouts | "
                   f"{sum(s.tokens for s in steps):,} sampled tokens")
         note = ("Monte Carlo estimate from saved chosen-token log-probabilities."
                 if estimate else "Sampling settings differ from the full policy; this is a surprisal curve.")
-        fig.text(.11, .12, totals, fontsize=9)
-        fig.text(.11, .075, note, fontsize=9, color="#555555")
-        fig.text(.11, .035, f"Forced tokens excluded: {sum(s.forced_tokens for s in steps):,}. "
+        fig.text(.14, .10, totals, fontsize=9)
+        fig.text(.14, .065, note, fontsize=9, color="#555555")
+        fig.text(.14, .035, f"Forced tokens excluded: {sum(s.forced_tokens for s in steps):,}. "
                  f"Unusable rollouts skipped: {sum(len(s.excluded_rollouts) for s in steps)}. "
                  f"Steps without usable data: {len(skipped)}.",
                  fontsize=8, color="#555555")
         with TemporaryDirectory(prefix=".entropy-", dir=run) as temp:
             temporary_pdf = Path(temp) / "Entropy.pdf"
             fig.savefig(temporary_pdf, format="pdf")
+            if overwrite and has_entropy_pdf(run):
+                os.replace(temporary_pdf, output)
+                return True
             try:
                 # Publish a complete PDF without replacing one from another invocation.
                 os.link(temporary_pdf, output)
@@ -211,6 +231,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("roots", nargs="*", type=Path,
                         help="Run directories or roots to scan (default: this checkout's runs/)")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Regenerate existing Entropy.pdf files using the current saved data")
     args = parser.parse_args(argv)
     roots = args.roots or [ROOT / "runs"]
     for root in roots:
@@ -218,7 +240,7 @@ def main(argv=None):
             parser.error(f"directory does not exist: {root}")
     counts = Counter()
     for run in discover_runs(roots):
-        if has_entropy_pdf(run):
+        if not args.overwrite and has_entropy_pdf(run):
             counts["existing"] += 1
             print(f"SKIP {run}: Entropy.pdf already exists", flush=True)
             continue
@@ -239,7 +261,7 @@ def main(argv=None):
                           f"{step.tokens:,} sampled tokens", flush=True)
                 for reason in step.excluded_rollouts:
                     print(f"  SKIP {run.name}/{reason}", flush=True)
-            created = save_plot(run, config, steps, skipped)
+            created = save_plot(run, config, steps, skipped, overwrite=args.overwrite)
             counts["created" if created else "existing"] += 1
             print(f"{'CREATED' if created else 'SKIP existing'} {run / 'Entropy.pdf'} "
                   f"({len(steps)} steps)", flush=True)
