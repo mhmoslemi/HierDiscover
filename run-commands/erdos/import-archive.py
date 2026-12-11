@@ -42,7 +42,7 @@ def import_candidates(run, bundle_path):
         raise ValueError("Unsupported import bundle")
     original = fingerprint(checkpoint)
     payload = torch.load(str(checkpoint), map_location="cpu", weights_only=False, mmap=True)
-    if payload.get("version") not in (2, 3) or not all(key in payload for key in (
+    if payload.get("version") not in (2, 3, 4) or not all(key in payload for key in (
             "sampler", "optimizer", "adapter_dir", "next_step", "hinge_frontier")):
         raise ValueError("Expected a complete hinge training checkpoint")
     adapter = run / payload["adapter_dir"]

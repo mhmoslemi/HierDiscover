@@ -70,7 +70,7 @@ from training.trainers import (
     reference_logprob_mean,
 )
 from training.hinge import hinge_advantages
-from training.rollout_policy import RolloutResetState
+from training.rollout_policy import ReferenceResetState
 from runtime.run_supervisor import restart_training
 
 
@@ -358,7 +358,7 @@ def _save_adapter(model, exp_dir, step_idx, *, directory_name=None, base_policy=
 def _prune_adapter_snapshots(exp_dir, keep_paths):
     """Delete completed adapter snapshots not required by the live state.
 
-    Retain the learner and any separate frozen rollout adapter.
+    Retain the learner and any separate frozen KL reference adapter.
     """
     root = Path(exp_dir)
     keep_names = {Path(path).name for path in keep_paths if path is not None}
@@ -383,11 +383,11 @@ def _prune_adapter_snapshots(exp_dir, keep_paths):
     return removed
 
 
-def _live_adapter_snapshots(exp_dir, current_adapter, rollout_reset=None):
+def _live_adapter_snapshots(exp_dir, current_adapter, reference_reset=None):
     """Return the minimal adapter set required to continue this run."""
     keep = [Path(current_adapter)] if current_adapter is not None else []
-    if rollout_reset is not None:
-        keep.append(Path(exp_dir) / rollout_reset.adapter_dir)
+    if reference_reset is not None and reference_reset.adapter_dir is not None:
+        keep.append(Path(exp_dir) / reference_reset.adapter_dir)
     return list(dict.fromkeys(keep))
 
 
@@ -430,7 +430,7 @@ def _load_adapter(model, adapter_dir, *, announce=True):
 
 
 def _save_training_checkpoint(exp_dir, next_step, adapter_path, sampler, optimizer, *,
-                              hinge_frontier=None, rollout_reset=None):
+                              hinge_frontier=None, reference_reset=None):
     """Atomically save the state required for an exact next-step resume."""
     import torch
 
@@ -444,8 +444,8 @@ def _save_training_checkpoint(exp_dir, next_step, adapter_path, sampler, optimiz
         "optimizer": optimizer.state_dict(),
         "hinge_frontier": hinge_frontier,
     }
-    if rollout_reset is not None:
-        payload.update(version=3, rollout_reset=asdict(rollout_reset))
+    if reference_reset is not None:
+        payload.update(version=4, reference_reset=asdict(reference_reset))
     torch.save(payload, tmp)
     tmp.replace(target)
     return target
@@ -461,20 +461,25 @@ def _load_training_checkpoint(exp_dir, *, mmap=False):
         payload = torch.load(str(path), map_location="cpu", weights_only=False, **({"mmap": True} if mmap else {}))
     except TypeError:
         payload = torch.load(path, map_location="cpu")
-    if not isinstance(payload, dict) or payload.get("version") not in (1, 2, 3):
+    if not isinstance(payload, dict) or payload.get("version") not in (1, 2, 3, 4):
         raise ValueError(f"unsupported training checkpoint: {path}")
+    if payload["version"] == 3:
+        raise ValueError(
+            f"{path} used frozen rollout generation. Start a new run for KL reference resets "
+            "or resume this experiment with the original code.")
     # Version 1's next-batch fields are no longer required or consumed.
     # Fixed batch sizes come from the resolved saved config / CLI overrides.
     required = ("next_step", "adapter_dir", "sampler", "optimizer")
     for key in required:
         if key not in payload:
             raise ValueError(f"training checkpoint is missing {key!r}: {path}")
-    if payload["version"] == 3:
-        if not isinstance(payload.get("rollout_reset"), dict):
-            raise ValueError(f"Missing rollout reset state in checkpoint: {path}")
-        reset = RolloutResetState(**payload["rollout_reset"])
-        if not (Path(exp_dir) / reset.adapter_dir).is_dir():
-            raise FileNotFoundError(f"Frozen rollout adapter not found: {Path(exp_dir) / reset.adapter_dir}")
+    if payload["version"] == 4:
+        state = payload.get("reference_reset")
+        if not isinstance(state, dict) or not {"adapter_dir", "scores"} <= state.keys():
+            raise ValueError(f"Missing KL reference reset state in checkpoint: {path}")
+        reset = ReferenceResetState(**state)
+        if reset.adapter_dir is not None and not (Path(exp_dir) / reset.adapter_dir).is_dir():
+            raise FileNotFoundError(f"KL reference adapter not found: {Path(exp_dir) / reset.adapter_dir}")
     saved_sampler = payload["sampler"]
     if not isinstance(saved_sampler, dict):
         raise ValueError(f"invalid sampler checkpoint: {path}")
@@ -1123,8 +1128,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                cfg, exp_dir, problem, gen_pool=None, parallel_trainer=None,
                sampling_adapter_path=None, evaluation_complete=None,
                pending_artifacts=None, *, hinge_frontier=None,
-               sample_base_policy=False):
-    import os
+               sample_base_policy=False, reference_reset=None):
     import torch
     from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
@@ -1145,17 +1149,24 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     active_advantage_mode = str(getattr(cfg, "advantage_mode", "entropic")).lower()
     hinge_mode = active_advantage_mode in HINGE_MODES
     adapter_path = None
+    reference_adapter_path = None
     rollout_policy_meta = {}
     if training_enabled and getattr(cfg, "reset", False):
-        if cfg.generation_backend != "vllm" or gen_pool is None or sampling_adapter_path is None:
-            raise ValueError("Rollout reset training requires vLLM and a frozen sampling adapter")
-        adapter_path = str(sampling_adapter_path)
-        rollout_policy_meta["rollout_adapter"] = Path(adapter_path).name
-    elif (sampling_adapter_path is not None and getattr(cfg, "hardware_profile", None) == "H100"
-          and os.environ.get("TTT_NIBI_VLLM_CACHE")):
-        adapter_path = str(sampling_adapter_path)
-    elif gen_pool is not None and not sample_base_policy:
-        adapter_path = _save_adapter(model, exp_dir, step_idx)
+        if cfg.generation_backend != "vllm" or gen_pool is None:
+            raise ValueError("KL reference resets require vLLM for adapter scoring")
+        if reference_reset is None or sampling_adapter_path is None:
+            raise ValueError("KL reference resets require the latest learner and reference state")
+        if reference_reset.adapter_dir is not None:
+            reference_adapter_path = str(Path(exp_dir) / reference_reset.adapter_dir)
+        rollout_policy_meta = {
+            "rollout_adapter": Path(sampling_adapter_path).name,
+            "reference_adapter": reference_reset.adapter_dir or "base",
+        }
+    if gen_pool is not None and not sample_base_policy:
+        if sampling_adapter_path is not None:
+            adapter_path = str(sampling_adapter_path)
+        else:
+            adapter_path = _save_adapter(model, exp_dir, step_idx)
 
     is_trimul = getattr(problem, "problem_type", "") == "trimul"
     isolated_batch = trimul_evaluation.completed_batch(exp_dir, step_idx) if is_trimul else None
@@ -1431,6 +1442,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 for row in saved_rows:
                     if row.get("rollout_adapter") != rollout_policy_meta.get("rollout_adapter"):
                         raise RuntimeError(f"Saved rollout belongs to a different sampling policy at step {step_idx}")
+                    if row.get("reference_adapter") != rollout_policy_meta.get("reference_adapter"):
+                        raise RuntimeError(f"Saved rollout has a different KL reference at step {step_idx}")
                     group = int(row["group"])
                     path, text, prompt = trimul_evaluation.read_rollout(exp_dir, step_idx, row)
                     index = queued_by_parent[group]
@@ -1526,23 +1539,28 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
 
             # CPU reward processes were submitted as each rollout arrived and
             # continue running here. Keep vLLM awake and use that same interval
-            # to score fixed base/reference token logprobs without the adapter.
+            # to score the same tokens under the frozen KL reference.
             if isolated_batch is None and cfg.generation_backend == "vllm" and vllm_logprob_records:
                 scoring_started = time.time()
                 eval_done_before = sum(future.done() for futures in reward_futures.values() for future in futures)
-                prompt_token_ids = {}
-                score_pairs = []
-                for record in vllm_logprob_records:
-                    job_idx = record["job_idx"]
-                    if job_idx not in prompt_token_ids:
-                        prompt_token_ids[job_idx] = tokenizer(prompt_jobs[job_idx]["prompt_text"]).input_ids
-                    score_pairs.append((
-                        prompt_token_ids[job_idx], record["token_ids"]))
-                reference_scores = (gen_pool.score_token_logprobs(
-                    score_pairs, show_progress=True, require_complete=True)
-                    if cfg.kl_penalty_coef else [None] * len(score_pairs))
-                for record, values in zip(vllm_logprob_records, reference_scores):
-                    record["reference_logprobs"] = values
+                same_snapshot = reference_adapter_path is not None and adapter_path == reference_adapter_path
+                if cfg.kl_penalty_coef and same_snapshot:
+                    # First rollout after promotion: identical policies. Reusing
+                    # the sampled scores avoids prefill/decode roundoff in KL.
+                    for record in vllm_logprob_records:
+                        record["reference_logprobs"] = record["behavior_logprobs"]
+                elif cfg.kl_penalty_coef:
+                    prompt_token_ids = {}
+                    score_pairs = []
+                    for record in vllm_logprob_records:
+                        job_idx = record["job_idx"]
+                        if job_idx not in prompt_token_ids:
+                            prompt_token_ids[job_idx] = tokenizer(prompt_jobs[job_idx]["prompt_text"]).input_ids
+                        score_pairs.append((prompt_token_ids[job_idx], record["token_ids"]))
+                    reference_scores = gen_pool.score_token_logprobs(
+                        score_pairs, adapter_path=reference_adapter_path, show_progress=True, require_complete=True)
+                    for record, values in zip(vllm_logprob_records, reference_scores):
+                        record["reference_logprobs"] = values
                 behavior_count = sum(record["behavior_logprobs"] is not None for record in vllm_logprob_records)
                 reference_count = sum(record["reference_logprobs"] is not None for record in vllm_logprob_records)
                 eval_done_after = sum(future.done() for futures in reward_futures.values() for future in futures)
@@ -1984,6 +2002,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
 
 
     step_stats = {
+        **rollout_policy_meta,
         "best_seen_snapshot": (str(Path(best_snapshot_path).relative_to(exp_dir))
                                if best_snapshot_path is not None else None),
         "planned_rollouts": total_rollouts,
@@ -2111,8 +2130,8 @@ def _main(trainer_startup, run_resources):
             # loading, so stale overflow recovery cannot consume a new batch.
             checkpoint = _load_training_checkpoint(resume_dir, mmap=True)
             if checkpoint is not None:
-                if cfg.reset != ("rollout_reset" in checkpoint):
-                    raise ValueError("Rollout reset mode differs between config.json and training_state.pt")
+                if cfg.reset != ("reference_reset" in checkpoint):
+                    raise ValueError("KL reference reset mode differs between config.json and training_state.pt")
                 restart_step = int(checkpoint["next_step"])
                 adapter = Path(resume_dir) / checkpoint["adapter_dir"]
                 if not adapter.is_dir():
@@ -2302,7 +2321,7 @@ def _main(trainer_startup, run_resources):
     print(f"KL coef:            {cfg.kl_penalty_coef}")
     print(f"Advantage mode:     {getattr(cfg, 'advantage_mode', 'entropic')}")
     if cfg.reset and not cfg.no_train:
-        print(f"Rollout policy:     frozen until four-step gain < {cfg.reset_threshold:g}")
+        print(f"Reference KL:       reset to learner when four-step gain < {cfg.reset_threshold:g}")
     print("Policy loss:        TTT token-summed importance sampling")
     print(f"Max new tokens:     {cfg.max_new_tokens}")
     if getattr(cfg, "coder_reasoning_effort", None) is not None:
@@ -2381,13 +2400,13 @@ def _main(trainer_startup, run_resources):
     start_step = 0
     hinge_frontier = None
     current_policy_adapter_path = None
-    rollout_reset = None
+    reference_reset = None
     if resume_dir:
         resume_payload = _load_training_checkpoint(exp_dir, mmap=True)
         if resume_payload is not None:
             start_step = int(resume_payload["next_step"])
             if cfg.reset:
-                rollout_reset = RolloutResetState(**resume_payload["rollout_reset"])
+                reference_reset = ReferenceResetState(**resume_payload["reference_reset"])
             if hinge_mode:
                 if "hinge_frontier" not in resume_payload:
                     raise ValueError("hinge checkpoint is missing its pre-step frontier")
@@ -2489,9 +2508,9 @@ def _main(trainer_startup, run_resources):
                 model, exp_dir, start_step, directory_name="adapter_initial",
                 base_policy=True))
         if cfg.reset:
-            rollout_reset = RolloutResetState(current_policy_adapter_path.name)
+            reference_reset = ReferenceResetState()
         _save_training_checkpoint(exp_dir, start_step, current_policy_adapter_path, sampler, optimizer,
-                                  hinge_frontier=hinge_frontier, rollout_reset=rollout_reset)
+                                  hinge_frontier=hinge_frontier, reference_reset=reference_reset)
 
     del resume_payload
     from runtime.host_memory import reclaim_unused_host_memory
@@ -2499,7 +2518,7 @@ def _main(trainer_startup, run_resources):
 
     removed_adapters = _prune_adapter_snapshots(
         exp_dir,
-        _live_adapter_snapshots(exp_dir, current_policy_adapter_path, rollout_reset),
+        _live_adapter_snapshots(exp_dir, current_policy_adapter_path, reference_reset),
     )
     if removed_adapters:
         setting_log_only(f"[checkpoint] removed {len(removed_adapters)} superseded "
@@ -2864,15 +2883,15 @@ def _main(trainer_startup, run_resources):
             # A newly initialized GPT-OSS LoRA has zero output. Resumed
             # and updated policies must use their actual saved adapter.
             sample_base_policy = nibi_ttt_rollouts and not resume_dir and step == 0
-            sampling_adapter = current_policy_adapter_path if nibi_ttt_rollouts and not sample_base_policy else None
-            if rollout_reset is not None and not cfg.no_train:
-                sampling_adapter = Path(exp_dir) / rollout_reset.adapter_dir
-                # The pool recognizes a zero-output initial adapter itself.
-                sample_base_policy = False
+            # Use immutable learner snapshots when an adapter can also be
+            # revisited for KL scoring. vLLM caches LoRA weights by path.
+            use_checkpoint = nibi_ttt_rollouts or (reference_reset is not None and not cfg.no_train)
+            sampling_adapter = current_policy_adapter_path if use_checkpoint else None
             stats = train_step(
                 backend, model, tokenizer, sampler, optimizer, step, step_cfg,
                 exp_dir, problem, gen_pool, parallel_trainer=parallel_trainer,
                 sampling_adapter_path=sampling_adapter,
+                reference_reset=reference_reset,
                 sample_base_policy=sample_base_policy,
                 evaluation_complete=evaluation_complete,
                 pending_artifacts=pending_artifacts, hinge_frontier=hinge_frontier)
@@ -2892,17 +2911,18 @@ def _main(trainer_startup, run_resources):
             # valid.
             adapter_path = _save_adapter(model, exp_dir, step)
             next_frontier = stats["hinge_frontier_after"] if hinge_mode else None
-            if rollout_reset is not None and not cfg.no_train:
-                previous_adapter = rollout_reset.adapter_dir
-                rollout_reset, gain = rollout_reset.after_update(stats, Path(adapter_path).name, cfg.reset_threshold)
-                promoted = rollout_reset.adapter_dir != previous_adapter
-                stats.update(rollout_adapter=previous_adapter, next_rollout_adapter=rollout_reset.adapter_dir,
+            if reference_reset is not None and not cfg.no_train:
+                previous_adapter = reference_reset.adapter_dir
+                reference_reset, gain = reference_reset.after_update(
+                    stats, Path(adapter_path).name, cfg.reset_threshold)
+                promoted = reference_reset.adapter_dir != previous_adapter
+                stats.update(next_reference_adapter=reference_reset.adapter_dir or "base",
                              reset_gain=gain, reset_triggered=promoted)
                 if promoted:
-                    print(f"[step {step}] rollout policy reset to {rollout_reset.adapter_dir} for step {step + 1} "
+                    print(f"[step {step}] KL reference reset to {reference_reset.adapter_dir} for step {step + 1} "
                           f"(four-step gain {gain:.6g} < {cfg.reset_threshold:g})", flush=True)
             checkpoint_path = _save_training_checkpoint(exp_dir, step + 1, adapter_path, sampler, optimizer,
-                                                        hinge_frontier=next_frontier, rollout_reset=rollout_reset)
+                                                        hinge_frontier=next_frontier, reference_reset=reference_reset)
             hinge_frontier = next_frontier
             step_summary = {
                 "step": step,
@@ -2936,7 +2956,7 @@ def _main(trainer_startup, run_resources):
                     sidecar.unlink(missing_ok=True)
             append_step_result(exp_dir, step, step_summary)
             current_policy_adapter_path = Path(adapter_path)
-            live_adapters = _live_adapter_snapshots(exp_dir, current_policy_adapter_path, rollout_reset)
+            live_adapters = _live_adapter_snapshots(exp_dir, current_policy_adapter_path, reference_reset)
             removed_adapters = _prune_adapter_snapshots(exp_dir, live_adapters)
             if removed_adapters:
                 retained = ", ".join(path.name for path in live_adapters)

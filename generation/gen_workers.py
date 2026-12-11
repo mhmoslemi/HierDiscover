@@ -18,8 +18,8 @@ fast inference engine, while HF+PEFT (or optionally Unsloth) performs backward.
 LOGPROBS. vLLM rollout calls can return the sampled token's logprob with each
 token. The trainer retains only those scalar values on the CPU, not full-vocab
 distributions. While CPU reward sandboxes continue running, the same awake vLLM
-engines score each completed prompt/response once without LoRA to obtain the
-fixed reference logprobs. HF training then performs only the differentiable
+engines score the observed tokens with the base model or a frozen reference
+LoRA. HF training then performs only the differentiable
 current-policy pass. Non-training generation calls keep the old compact
 (text, token_ids) result format.
 
@@ -43,6 +43,8 @@ compatibility path.
 Protocol (per step):
   main -> worker[w].task_queue:   (step, adapter_path, jobs, gen_kwargs)
        where jobs = [(group_idx, prompt_text, num_samples), ...]
+  main -> worker[w].task_queue:   ("__score__", reference_adapter_path, score_jobs)
+       where score_jobs = [(request_idx, prompt_ids, response_ids), ...]
   worker[w] -> result_queue:      (rank, group_idx, [result, ...])
        where result is (text, token_ids), optionally with sampled logprobs as
        a third item when the caller requests them.
@@ -1581,12 +1583,13 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                     control_queue.put(
                         ("error", rank, command, detail))
             continue
-        if (isinstance(task, tuple) and len(task) == 2
+        if (isinstance(task, tuple) and len(task) == 3
                 and task[0] == "__score__"):
-            score_jobs = task[1]
+            _, reference_adapter_path, score_jobs = task
             if not score_jobs:
                 continue
             try:
+                reference_lora = _lora_request(reference_adapter_path)
                 prompts = []
                 score_params = []
                 exact_limit = []
@@ -1596,7 +1599,7 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                     # Offline vLLM requires at least one generated token. For
                     # an exact-limit sequence, leave the observed final token
                     # out of the prompt and request that specific token's
-                    # unmodified base-model logprob at the generated position.
+                    # unmodified reference logprob at the generated position.
                     # Requesting the token explicitly is exact and avoids the
                     # full-vocabulary `logprobs=-1` payload, which vLLM rejects
                     # when its configured max_logprobs is smaller than the
@@ -1623,7 +1626,7 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                         async def _score_one(job_pos):
                             output = await _async_final_output(
                                 prompts[job_pos], score_params[job_pos],
-                                None,
+                                reference_lora,
                                 _next_request_id("score"))
                             return job_pos, output
 
@@ -1649,7 +1652,7 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                     outputs = llm.generate(
                         prompts,
                         sampling_params=score_params,
-                        lora_request=None,
+                        lora_request=reference_lora,
                         use_tqdm=False,
                     )
                 scored = []
@@ -2817,9 +2820,9 @@ class GenerationPool:
                 self.shutdown()
 
     def score_token_logprobs(self, prompt_response_pairs, show_progress=True,
-                             *, require_complete=False,
+                             *, adapter_path=None, require_complete=False,
                              max_retries=None):
-        """Score observed response tokens with the fixed base model.
+        """Score observed response tokens with a frozen LoRA or the base model.
 
         Calls are length-balanced over the already-awake engines. A failed engine is
         discarded, reloaded, and assigned only the still-missing trajectories.
@@ -2880,7 +2883,7 @@ class GenerationPool:
             failed_workers = set()
             for worker in waiting:
                 self.task_queues[worker].put(
-                    ("__score__", worker_jobs[worker]))
+                    ("__score__", adapter_path, worker_jobs[worker]))
 
             while waiting:
                 try:
@@ -3428,10 +3431,10 @@ class PhasedVLLMGenerationPool:
         return pool.generate_groups(prompts_by_group, group_size, adapter_path, *args, **kwargs)
 
     def score_token_logprobs(self, prompt_response_pairs, show_progress=True,
-                             **kwargs):
-        pool, _ = self._pool_for_adapter(None)
+                             *, adapter_path=None, **kwargs):
+        pool, adapter_path = self._pool_for_adapter(adapter_path)
         return pool.score_token_logprobs(prompt_response_pairs, show_progress,
-                                         **kwargs)
+                                         adapter_path=adapter_path, **kwargs)
 
     def release_for_training(self, trainer):
         """Restore each trainer group as its coder engines release the GPUs."""

@@ -38,7 +38,7 @@ def reference_logprob_mean(scored_responses):
     num_tokens = 0
     for response_length, behavior, reference, *spans in scored_responses:
         if behavior is None or reference is None:
-            raise ValueError("TTT reference KL requires saved sampler and base logprobs")
+            raise ValueError("TTT reference KL requires saved sampler and reference logprobs")
         old = torch.as_tensor(behavior, dtype=torch.float32, device="cpu")
         base = torch.as_tensor(reference, dtype=torch.float32, device="cpu")
         if old.shape != (response_length,) or base.shape != old.shape:
@@ -66,7 +66,7 @@ def importance_sampling_loss(current, example, kl_coef, *, return_tensor_metrics
     old = old.detach().to(current)
     base = example.get("reference_logprobs")
     if kl_coef and (base is None or base.shape != current.shape or example.get("reference_logprob_mean") is None):
-        raise ValueError("TTT loss requires base logprobs and their batch center")
+        raise ValueError("TTT loss requires reference logprobs and their batch center")
     span = example.get("injected_token_span")
     if span is not None:
         start, end = span
