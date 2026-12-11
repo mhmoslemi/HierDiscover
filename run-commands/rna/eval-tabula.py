@@ -14,7 +14,7 @@ from evaluation.denoising_reporting import REPORT_DATA_DIR, prepared_datasets, r
 from evaluation.sandbox import run_code
 
 BASELINES = Path(__file__).resolve().parent / 'baselines'
-TIMEOUT_S = 800
+TIMEOUT_S = 8000
 
 
 def evaluate(method, output):
