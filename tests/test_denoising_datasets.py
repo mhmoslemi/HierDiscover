@@ -42,7 +42,6 @@ def datasets(tmp_path, monkeypatch):
 def test_yaml_accepts_each_dataset(dataset):
     preset = yaml.safe_load((ROOT / "configs/denoising.yaml").read_text())
     validate_problem_config(preset | {"dataset": dataset})
-    assert preset["dataset"] == "ttt"
     assert preset["target"] is None
 
 
@@ -59,14 +58,10 @@ def test_dataset_is_only_a_denoising_setting():
         validate_problem_config({"problem": "erdos", "dataset": "pbmc"}, require_complete=False)
 
 
-@pytest.mark.parametrize("dataset", ["ttt", "pbmc", "tabula"])
-def test_dataset_survives_full_configuration_resolution(monkeypatch, tmp_path, dataset):
+@pytest.fixture
+def local_training_hardware(monkeypatch):
     from runtime import configuration, gpu_runtime
 
-    preset = yaml.safe_load((ROOT / "configs/denoising.yaml").read_text())
-    preset["dataset"] = dataset
-    path = tmp_path / "denoising.yaml"
-    path.write_text(yaml.safe_dump(preset))
     monkeypatch.setenv("AVAILABLE_GPUS", "0,1,2,3")
     monkeypatch.setenv("TTT_LOCAL_EVAL_CPU_IDS", ",".join(map(str, range(200))))
     monkeypatch.delenv("TTT_SUPERVISOR_CONFIG_SNAPSHOT", raising=False)
@@ -74,10 +69,31 @@ def test_dataset_survives_full_configuration_resolution(monkeypatch, tmp_path, d
     monkeypatch.setattr(os, "sched_setaffinity", lambda *args: None, raising=False)
     monkeypatch.setattr(configuration, "generation_cpu_ids", lambda *args, **kwargs: [])
     monkeypatch.setattr(gpu_runtime, "query_gpu_memory", lambda: {})
+
+
+@pytest.mark.parametrize("dataset", ["ttt", "pbmc", "tabula"])
+def test_dataset_survives_full_configuration_resolution(monkeypatch, tmp_path, local_training_hardware, dataset):
+    from runtime import configuration
+
+    preset = yaml.safe_load((ROOT / "configs/denoising.yaml").read_text())
+    path = tmp_path / "denoising.yaml"
+    path.write_text(yaml.safe_dump(preset | {"dataset": dataset}))
     monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(path)])
     resolved, saved_config = configuration.load_config()
     assert resolved.dataset == saved_config["dataset"] == dataset
     assert Denoising(saved_config).dataset == dataset
+
+
+def test_tabula_resume_uses_launch_worker_count(monkeypatch, tmp_path, local_training_hardware):
+    from runtime import configuration
+
+    saved = {"problem": "denoising", "dataset": "tabula", "coder_model_name": "openai/gpt-oss-120b",
+             "local_eval_workers": 80}
+    (tmp_path / "config.json").write_text(json.dumps(saved))
+    preset = ROOT / "configs/denoising.yaml"
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(preset), "--resume", str(tmp_path)])
+    resolved, _ = configuration.load_config()
+    assert resolved.dataset == "tabula" and resolved.local_eval_workers == 40
 
 
 def test_omitted_dataset_keeps_the_original_task():

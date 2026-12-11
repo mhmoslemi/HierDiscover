@@ -21,6 +21,7 @@ import threading
 import time
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
+from functools import partial
 from runtime import trimul_evaluation
 from runtime.host_memory import HostMemoryUnavailable, HostMemoryTimeout
 from pathlib import Path
@@ -795,14 +796,6 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
             "evaluation_processes_per_cpu": 0,
         }
 
-    from runtime.host_memory import HostMemoryAdmission
-    host_admission = getattr(parallel_trainer, "host_memory_admission", None)
-    if host_admission is None:
-        host_admission = getattr(gen_pool, "host_memory_admission", None)
-    if host_admission is None:
-        import multiprocessing
-        host_admission = HostMemoryAdmission(
-            multiprocessing.get_context("spawn"), hardware_profile=getattr(cfg, "hardware_profile", "RTX6000"))
     paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}
     allocations = (_isolated_ac1_cpu_pairs(cfg, max_workers=max(1, rollout_count)) if paired
                    else _isolated_evaluation_cpu_ids(cfg))
@@ -824,8 +817,22 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     n_reward_workers = max(1, min(rollout_count, isolated_capacity))
     if worker_limit is not None:
         n_reward_workers = min(n_reward_workers, worker_limit)
-    # FEM needs a larger admission reservation; neither path imposes RLIMIT_AS.
-    isolated_memory_reservation_bytes = (8 if cfg.problem == "optical_fiber" else 1) * 1024**3
+    if cfg.problem == "denoising" and getattr(cfg, "dataset", None) == "tabula":
+        reserve_evaluator_ram = nullcontext
+        ram_policy = "Tabula evaluator RAM reservation disabled"
+    else:
+        from runtime.host_memory import GIB, HostMemoryAdmission
+        host_admission = getattr(parallel_trainer, "host_memory_admission", None)
+        if host_admission is None:
+            host_admission = getattr(gen_pool, "host_memory_admission", None)
+        if host_admission is None:
+            import multiprocessing
+            host_admission = HostMemoryAdmission(
+                multiprocessing.get_context("spawn"), hardware_profile=getattr(cfg, "hardware_profile", "RTX6000"))
+        reservation_gib = 8 if cfg.problem == "optical_fiber" else 1
+        reserve_evaluator_ram = partial(host_admission.reservation, reservation_gib * GIB)
+        ram_policy = ("live RAM admission is shared with model transfers and activation offload; "
+                      f"RAM reservation={reservation_gib:.2f} GiB/process")
     unit = "CPU" if cpus_per_slot == 1 else "CPU pair"
     if paired:
         placement = (f"workers share {unit}s; " if len(set(allocations)) < len(allocations)
@@ -839,10 +846,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     setting_log_only(
         f"[step {step_idx}] isolated evaluation pool: "
         f"{n_reward_workers} sandbox process(es) across "
-        f"{isolated_cpu_count} CPU(s), {placement}excess candidates remain "
-        "queued; live RAM admission is shared with model transfers and "
-        f"activation offload; RAM reservation="
-        f"{isolated_memory_reservation_bytes / 1024**3:.2f} GiB/process; "
+        f"{isolated_cpu_count} CPU(s), {placement}excess candidates remain queued; {ram_policy}; "
         f"no application-imposed process memory cap, {capture}")
 
     def pin_worker_to_pair():
@@ -856,7 +860,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         max_workers=n_reward_workers, initializer=pin_worker_to_pair if paired else None)
 
     def evaluate(text, parent_ctx, **answer_options):
-        with host_admission.reservation(isolated_memory_reservation_bytes):
+        with reserve_evaluator_ram():
             cpu_id = None if paired else isolated_cpu_slots.get()
             try:
                 return problem.compute_reward(

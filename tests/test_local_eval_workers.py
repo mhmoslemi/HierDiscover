@@ -4,11 +4,13 @@ from contextlib import nullcontext
 import os
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from orchestrator import _evaluation_pool
 from runtime.denoising_reporting import reporting_cpu_ids
+from runtime.host_memory import GIB, HostMemoryUnavailable
 
 
 @pytest.mark.parametrize("backend", ["local", "mixed"])
@@ -31,6 +33,36 @@ def test_workers_can_share_one_cpu(monkeypatch, backend, problem_name, os_schedu
     with pool:
         work = [pool.submit(evaluate, "candidate", None) for _ in range(3)]
         assert sorted(f.result() for f in work) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("problem_name,dataset,reserved_gib", [
+    ("denoising", "tabula", None),
+    ("denoising", "pbmc", 1),
+    ("denoising", "ttt", 1),
+    ("ac2", None, 1),
+    ("optical_fiber", None, 8),
+])
+def test_evaluator_ram_admission(monkeypatch, problem_name, dataset, reserved_gib):
+    monkeypatch.setenv("TTT_LOCAL_EVAL_CPU_IDS", "8")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {8}, raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda *_: None, raising=False)
+    cfg = SimpleNamespace(problem=problem_name, dataset=dataset, eval_cpus=1, reward_workers=1,
+                          local_eval_workers=1, sandbox_timeout_s=10)
+    reserve = Mock(side_effect=HostMemoryUnavailable("no admissible RAM"))
+    trainer = SimpleNamespace(host_memory_admission=SimpleNamespace(reservation=reserve))
+    problem = SimpleNamespace(compute_reward=Mock(return_value=1))
+    pool, evaluate, _ = _evaluation_pool(cfg, problem, 1, 9, None, trainer)
+    with pool:
+        task = pool.submit(evaluate, "candidate", None)
+        if reserved_gib is None:
+            assert task.result() == 1
+            reserve.assert_not_called()
+            assert problem.compute_reward.call_args.kwargs["memory_limit_bytes"] is None
+        else:
+            with pytest.raises(HostMemoryUnavailable):
+                task.result()
+            reserve.assert_called_once_with(reserved_gib * GIB)
+            problem.compute_reward.assert_not_called()
 
 
 @pytest.mark.parametrize("workers,expected", [(1, (8, 9)), (2, (10, 11)), (100, (6, 7))])
