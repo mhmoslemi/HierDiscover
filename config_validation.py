@@ -15,6 +15,7 @@ PARENT_SELECTION_MODES = ("puct", "uct")
 UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising"})
 ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber"})
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
+DEFAULT_RESET_THRESHOLD = 4e-4
 
 
 # These settings are consumed by the shared training, generation, search,
@@ -55,6 +56,7 @@ COMMON_OPTIONAL_KEYS = frozenset({
     "fused_long_attention",
     "min_p", "uct", "parent_selection",
     "context_short",
+    "reset", "reset_threshold",
 })
 
 CPU_PROBLEMS = frozenset({
@@ -135,6 +137,15 @@ def _positive_int(data: Mapping, key: str, source) -> None:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{_label(source)}: {key} must be a positive integer")
+
+
+def validate_reset_settings(data: Mapping, *, source=None) -> None:
+    if "reset" in data and not isinstance(data["reset"], bool):
+        raise ValueError(f"{_label(source)}: reset must be true or false")
+    if "reset_threshold" in data:
+        value = data["reset_threshold"]
+        if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value <= 0:
+            raise ValueError(f"{_label(source)}: reset_threshold must be finite and positive")
 
 
 def validate_hinge2_kappas(data: Mapping, *, source=None) -> None:
@@ -254,6 +265,7 @@ def validate_problem_config(
         raise ValueError(
             f"{_label(source)}: advantage_mode must be one of {ADVANTAGE_MODES}")
     validate_hinge2_kappas(data, source=source)
+    validate_reset_settings(data, source=source)
     if "eval_cpus" in data:
         _positive_int(data, "eval_cpus", source)
     if "eval_python" in data and (

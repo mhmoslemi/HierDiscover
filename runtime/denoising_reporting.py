@@ -16,13 +16,11 @@ def reporting_cpu_ids(cfg):
     from runtime.configuration import _isolated_ac1_cpu_pairs, _isolated_evaluation_cpu_ids
 
     available = _isolated_evaluation_cpu_ids(cfg)
-    used = {cpu for pair in _isolated_ac1_cpu_pairs(cfg) for cpu in pair}
-    spare = [cpu for cpu in available if cpu not in used]
+    pairs = _isolated_ac1_cpu_pairs(cfg, max_workers=len(available))
+    used = {cpu for pair in pairs for cpu in pair}
     count = max(1, int(cfg.eval_cpus))
-    if len(spare) < count:
-        raise ValueError(f"Denoising reporting needs {count} spare CPUs outside the rollout workers; "
-                         "leave that capacity beyond local_eval_workers")
-    return tuple(spare[:count])
+    # Prefer spare CPUs, then share rollout CPUs if the machine is full.
+    return tuple(sorted(available, key=used.__contains__)[:count])
 
 
 def ensure_report_data(cfg):
@@ -118,7 +116,7 @@ class DenoisingReporter:
         try:
             os.sched_setaffinity(0, set(self.cpus))
             if set(os.sched_getaffinity(0)) != set(self.cpus):
-                raise RuntimeError("Could not assign the dedicated reporting CPUs")
+                raise RuntimeError("Could not assign the reporting CPUs")
             if cache.exists():
                 result = json.loads(cache.read_text())
             else:

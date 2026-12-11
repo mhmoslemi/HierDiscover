@@ -64,7 +64,7 @@ def add_candidate(run, rollout, timeout):
         raise ValueError("The saved parent construction contains nonfinite values")
 
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
-    if payload.get("version") not in (1, 2) or not all(
+    if payload.get("version") not in (1, 2, 3) or not all(
             key in payload for key in ("sampler", "optimizer", "next_step", "adapter_dir")):
         raise ValueError("Unsupported training checkpoint")
     if int(meta["step"]) >= int(payload["next_step"]):

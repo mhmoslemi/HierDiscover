@@ -11,11 +11,13 @@ import yaml
 from config_validation import (
     ADVANTAGE_MODES,
     DEFAULT_EVAL_PROGRESS_INTERVAL_S,
+    DEFAULT_RESET_THRESHOLD,
     PARENT_SELECTION_MODES,
     ROUTED_PROBLEMS,
     UPSTREAM_ARCHIVE_PROBLEMS,
     validate_hinge2_kappas,
     validate_problem_config,
+    validate_reset_settings,
 )
 from runtime.hardware_profiles import (
     HOPPER_GPU_MEMORY_GIB, generation_cpu_ids, hardware_profile, local_checkpoint,
@@ -393,6 +395,8 @@ def load_config():
         _atomic_write_bytes(snapshot, yaml_source)
     merged = dict(ydict)
     merged.setdefault("context_short", False)
+    merged.setdefault("reset", False)
+    merged.setdefault("reset_threshold", DEFAULT_RESET_THRESHOLD)
     # Automatic model profiles provide defaults only. Track every value that
     # came from an operator-controlled source so a profile cannot silently
     # replace it later. Explicit CLI values remain stronger than YAML, and a
@@ -435,6 +439,8 @@ def load_config():
         profile_explicit_keys.update(saved_options)
         merged.update(saved_options)
         merged["context_short"] = saved.get("context_short", False)
+        merged["reset"] = saved.get("reset", False)
+        merged["reset_threshold"] = saved.get("reset_threshold", DEFAULT_RESET_THRESHOLD)
         # Older checkpoints must not inherit a new preset's seed resolutions.
         if merged.get("problem") == "erdos":
             merged["seed_min_points"] = saved.get("seed_min_points", 40)
@@ -581,6 +587,7 @@ def load_config():
     merged.setdefault("hinge2_kappa_above", 0.25)
     merged.setdefault("hinge2_kappa_below", 1.0)
     validate_hinge2_kappas(merged)
+    validate_reset_settings(merged)
     # Use zero in config to disable top-k filtering in both backends.
     merged["sampling_top_k"] = 0
     if "min_p" in merged:
@@ -812,8 +819,8 @@ def load_config():
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
     if cfg.evaluation_backend != "local" and cfg.problem not in ROUTED_PROBLEMS:
         raise ValueError(f"Remote evaluation supports {sorted(ROUTED_PROBLEMS)}")
-    if (cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising"} and not os_scheduled_cpu_evaluation
-            and cfg.evaluation["local"]):
+    if (cfg.local_eval_workers is None and cfg.evaluation["local"] and not os_scheduled_cpu_evaluation
+            and cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}):
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:
         raise ValueError("vLLM generation requires num_gpus >= 1")
@@ -855,15 +862,19 @@ def _isolated_evaluation_cpu_ids(cfg=None):
     return cpu_ids
 
 
-def _isolated_ac1_cpu_pairs(cfg):
+def _isolated_ac1_cpu_pairs(cfg, *, max_workers=None):
     """Assign CPU groups to workers, sharing groups when workers outnumber them."""
     cpu_ids = _isolated_evaluation_cpu_ids(cfg)
     cpus_per_eval = max(1, int(getattr(cfg, "eval_cpus", 2)))
     pairs = [tuple(cpu_ids[index:index + cpus_per_eval])
              for index in range(0, len(cpu_ids) - cpus_per_eval + 1, cpus_per_eval)]
+    worker_limit = getattr(cfg, "local_eval_workers", None)
+    if not pairs and cpu_ids and worker_limit is not None:
+        pairs = [tuple(cpu_ids)]
     if not pairs and getattr(cfg, "evaluation_backend", "local") != "mixed":
         raise RuntimeError(f"isolated evaluation requires {cpus_per_eval} available logical CPUs")
-    worker_limit = getattr(cfg, "local_eval_workers", None)
     if pairs and worker_limit is not None:
+        if max_workers is not None:
+            worker_limit = min(worker_limit, max_workers)
         pairs = [pairs[index % len(pairs)] for index in range(worker_limit)]
     return pairs

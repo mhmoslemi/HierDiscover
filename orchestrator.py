@@ -20,6 +20,7 @@ import shutil
 import threading
 import time
 from contextlib import ExitStack, nullcontext
+from dataclasses import asdict
 from runtime import trimul_evaluation
 from runtime.host_memory import HostMemoryUnavailable, HostMemoryTimeout
 from pathlib import Path
@@ -68,6 +69,7 @@ from training.trainers import (
     reference_logprob_mean,
 )
 from training.hinge import hinge_advantages
+from training.rollout_policy import RolloutResetState
 from runtime.run_supervisor import restart_training
 
 
@@ -355,7 +357,7 @@ def _save_adapter(model, exp_dir, step_idx, *, directory_name=None, base_policy=
 def _prune_adapter_snapshots(exp_dir, keep_paths):
     """Delete completed adapter snapshots not required by the live state.
 
-    Retain the checkpoint's current adapter for generation and resume.
+    Retain the learner and any separate frozen rollout adapter.
     """
     root = Path(exp_dir)
     keep_names = {Path(path).name for path in keep_paths if path is not None}
@@ -380,18 +382,12 @@ def _prune_adapter_snapshots(exp_dir, keep_paths):
     return removed
 
 
-def _live_adapter_snapshots(exp_dir, current_adapter):
+def _live_adapter_snapshots(exp_dir, current_adapter, rollout_reset=None):
     """Return the minimal adapter set required to continue this run."""
-    candidates = []
-    if current_adapter is not None:
-        candidates.append(Path(current_adapter))
-    keep = []
-    seen = set()
-    for path in candidates:
-        if path.name not in seen:
-            keep.append(path)
-            seen.add(path.name)
-    return keep
+    keep = [Path(current_adapter)] if current_adapter is not None else []
+    if rollout_reset is not None:
+        keep.append(Path(exp_dir) / rollout_reset.adapter_dir)
+    return list(dict.fromkeys(keep))
 
 
 def _load_adapter(model, adapter_dir, *, announce=True):
@@ -432,7 +428,8 @@ def _load_adapter(model, adapter_dir, *, announce=True):
         setting_log_only(f"[resume] loaded LoRA adapter from {adapter_dir}")
 
 
-def _save_training_checkpoint(exp_dir, next_step, adapter_path, sampler, optimizer, *, hinge_frontier=None):
+def _save_training_checkpoint(exp_dir, next_step, adapter_path, sampler, optimizer, *,
+                              hinge_frontier=None, rollout_reset=None):
     """Atomically save the state required for an exact next-step resume."""
     import torch
 
@@ -446,6 +443,8 @@ def _save_training_checkpoint(exp_dir, next_step, adapter_path, sampler, optimiz
         "optimizer": optimizer.state_dict(),
         "hinge_frontier": hinge_frontier,
     }
+    if rollout_reset is not None:
+        payload.update(version=3, rollout_reset=asdict(rollout_reset))
     torch.save(payload, tmp)
     tmp.replace(target)
     return target
@@ -461,7 +460,7 @@ def _load_training_checkpoint(exp_dir, *, mmap=False):
         payload = torch.load(str(path), map_location="cpu", weights_only=False, **({"mmap": True} if mmap else {}))
     except TypeError:
         payload = torch.load(path, map_location="cpu")
-    if not isinstance(payload, dict) or payload.get("version") not in (1, 2):
+    if not isinstance(payload, dict) or payload.get("version") not in (1, 2, 3):
         raise ValueError(f"unsupported training checkpoint: {path}")
     # Version 1's next-batch fields are no longer required or consumed.
     # Fixed batch sizes come from the resolved saved config / CLI overrides.
@@ -469,6 +468,12 @@ def _load_training_checkpoint(exp_dir, *, mmap=False):
     for key in required:
         if key not in payload:
             raise ValueError(f"training checkpoint is missing {key!r}: {path}")
+    if payload["version"] == 3:
+        if not isinstance(payload.get("rollout_reset"), dict):
+            raise ValueError(f"Missing rollout reset state in checkpoint: {path}")
+        reset = RolloutResetState(**payload["rollout_reset"])
+        if not (Path(exp_dir) / reset.adapter_dir).is_dir():
+            raise FileNotFoundError(f"Frozen rollout adapter not found: {Path(exp_dir) / reset.adapter_dir}")
     saved_sampler = payload["sampler"]
     if not isinstance(saved_sampler, dict):
         raise ValueError(f"invalid sampler checkpoint: {path}")
@@ -759,25 +764,20 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
 
     mixed = getattr(cfg, "evaluation_backend", "local") == "mixed"
     worker_limit = getattr(cfg, "local_eval_workers", None)
-    local_limit = None
-    if mixed:
-        available = (len(_isolated_evaluation_cpu_ids(cfg)) if hasattr(os, "sched_getaffinity")
-                     else (os.cpu_count() or 1))
-        per_evaluation = (1 if cfg.problem not in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}
-                          and not getattr(cfg, "os_scheduled_cpu_evaluation", False)
-                          else max(1, cfg.eval_cpus))
-        local_limit = available // per_evaluation
-        if not local_limit:
-            return None, None, {"evaluation_isolated": False, "evaluation_workers": 0,
-                                "evaluation_cpu_count": 0, "evaluation_processes_per_cpu": 0}
-
     if getattr(cfg, "os_scheduled_cpu_evaluation", False):
+        cpu_count = 0
         n_reward_workers = max(1, rollout_count)
         if worker_limit is not None:
             n_reward_workers = min(n_reward_workers, worker_limit)
         if mixed:
-            n_reward_workers = min(n_reward_workers, local_limit)
-            # Routing reserves eval_cpus per local slot.
+            available = (len(_isolated_evaluation_cpu_ids(cfg)) if hasattr(os, "sched_getaffinity")
+                         else (os.cpu_count() or 1))
+            if worker_limit is None:
+                n_reward_workers = min(n_reward_workers, available // cfg.eval_cpus)
+            if not n_reward_workers or not available:
+                return None, None, {"evaluation_isolated": False, "evaluation_workers": 0,
+                                    "evaluation_cpu_count": 0, "evaluation_processes_per_cpu": 0}
+            cpu_count = min(available, n_reward_workers * cfg.eval_cpus)
             problem.sandbox_max_cpus = cfg.eval_cpus
         def evaluate(text, parent_ctx, **answer_options):
             return problem.compute_reward(
@@ -791,7 +791,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         return ThreadPoolExecutor(max_workers=n_reward_workers), evaluate, {
             "evaluation_isolated": False,
             "evaluation_workers": n_reward_workers,
-            "evaluation_cpu_count": n_reward_workers * cfg.eval_cpus if mixed else 0,
+            "evaluation_cpu_count": cpu_count,
             "evaluation_processes_per_cpu": 0,
         }
 
@@ -804,7 +804,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         host_admission = HostMemoryAdmission(
             multiprocessing.get_context("spawn"), hardware_profile=getattr(cfg, "hardware_profile", "RTX6000"))
     paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}
-    allocations = (_isolated_ac1_cpu_pairs(cfg) if paired
+    allocations = (_isolated_ac1_cpu_pairs(cfg, max_workers=max(1, rollout_count)) if paired
                    else _isolated_evaluation_cpu_ids(cfg))
     if mixed and not allocations:
         return None, None, {"evaluation_isolated": True, "evaluation_workers": 0,
@@ -812,6 +812,9 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     cpus_per_slot = len(allocations[0]) if paired else 1
     isolated_cpu_count = len(set(allocations)) * cpus_per_slot
     isolated_processes_per_cpu = 1 if paired else int(cfg.reward_workers)
+    if not paired and worker_limit is not None:
+        requested = min(worker_limit, max(1, rollout_count))
+        isolated_processes_per_cpu = max(isolated_processes_per_cpu, math.ceil(requested / len(allocations)))
     isolated_cpu_slots = Queue()
     # Give each CPU a slot before allowing any to host a second sandbox.
     for _layer in range(isolated_processes_per_cpu):
@@ -828,7 +831,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         placement = (f"workers share {unit}s; " if len(set(allocations)) < len(allocations)
                      else f"one sandbox per exclusive {unit}; ")
     else:
-        placement = (f"up to {isolated_processes_per_cpu}/CPU from reward_workers; each "
+        placement = (f"up to {isolated_processes_per_cpu}/CPU; each "
                      "process tree is pinned to one CPU and ")
     capture = ("stdout streamed for prompt feedback, stderr capture is bounded"
                if paired and getattr(cfg, "ac1_ttt_rollouts", False)
@@ -1138,7 +1141,13 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     active_advantage_mode = str(getattr(cfg, "advantage_mode", "entropic")).lower()
     hinge_mode = active_advantage_mode in HINGE_MODES
     adapter_path = None
-    if (sampling_adapter_path is not None and getattr(cfg, "hardware_profile", None) == "H100"
+    rollout_policy_meta = {}
+    if training_enabled and getattr(cfg, "reset", False):
+        if cfg.generation_backend != "vllm" or gen_pool is None or sampling_adapter_path is None:
+            raise ValueError("Rollout reset training requires vLLM and a frozen sampling adapter")
+        adapter_path = str(sampling_adapter_path)
+        rollout_policy_meta["rollout_adapter"] = Path(adapter_path).name
+    elif (sampling_adapter_path is not None and getattr(cfg, "hardware_profile", None) == "H100"
           and os.environ.get("TTT_NIBI_VLLM_CACHE")):
         adapter_path = str(sampling_adapter_path)
     elif gen_pool is not None and not sample_base_policy:
@@ -1367,6 +1376,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             "output_format_issue": issue,
         }
         pending_meta = {
+            **rollout_policy_meta,
             "output_format_issue": record["output_format_issue"],
             "status": "evaluation_pending",
             "step": int(step_idx),
@@ -1415,6 +1425,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 saved_rows = (isolated_batch["candidates"] if isolated_batch is not None
                               else [item["meta"] for item in pending_artifacts])
                 for row in saved_rows:
+                    if row.get("rollout_adapter") != rollout_policy_meta.get("rollout_adapter"):
+                        raise RuntimeError(f"Saved rollout belongs to a different sampling policy at step {step_idx}")
                     group = int(row["group"])
                     path, text, prompt = trimul_evaluation.read_rollout(exp_dir, step_idx, row)
                     index = queued_by_parent[group]
@@ -1557,6 +1569,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             for record in deferred_rollouts:
                 reference = record["reference_logprobs"]
                 row = {
+                    **rollout_policy_meta,
                     "group": record["group_id"], "rollout": record["rollout_index"],
                     "final_answer": record["_final_answer_text"],
                     "format_issue": record["output_format_issue"],
@@ -1768,6 +1781,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 if archive_in_evaluation_order:
                     archive_order[child.id] = record["evaluation_order"]
             meta = {
+                **rollout_policy_meta,
                 "output_format_issue": record["output_format_issue"],
                 "step": step_idx,
                 "group": g,
@@ -2093,6 +2107,8 @@ def _main(trainer_startup, run_resources):
             # loading, so stale overflow recovery cannot consume a new batch.
             checkpoint = _load_training_checkpoint(resume_dir, mmap=True)
             if checkpoint is not None:
+                if cfg.reset != ("rollout_reset" in checkpoint):
+                    raise ValueError("Rollout reset mode differs between config.json and training_state.pt")
                 restart_step = int(checkpoint["next_step"])
                 adapter = Path(resume_dir) / checkpoint["adapter_dir"]
                 if not adapter.is_dir():
@@ -2211,7 +2227,7 @@ def _main(trainer_startup, run_resources):
             raise ValueError("Denoising background reporting needs isolated local CPU evaluation")
         denoising_report_cpus = reporting_cpu_ids(cfg)
         ensure_report_data(cfg)
-        print(f"[denoising-report] dedicated CPUs {list(denoising_report_cpus)}; rollout workers unchanged")
+        print(f"[denoising-report] using evaluation CPUs {list(denoising_report_cpus)}")
     if nibi_evaluator is not None:
         problem._nibi_evaluator = nibi_evaluator
     if saved_step_pool is not None:
@@ -2281,6 +2297,8 @@ def _main(trainer_startup, run_resources):
     print(f"LR:                 {cfg.learning_rate}")
     print(f"KL coef:            {cfg.kl_penalty_coef}")
     print(f"Advantage mode:     {getattr(cfg, 'advantage_mode', 'entropic')}")
+    if cfg.reset and not cfg.no_train:
+        print(f"Rollout policy:     frozen until four-step gain < {cfg.reset_threshold:g}")
     print("Policy loss:        TTT token-summed importance sampling")
     print(f"Max new tokens:     {cfg.max_new_tokens}")
     if getattr(cfg, "coder_reasoning_effort", None) is not None:
@@ -2359,10 +2377,13 @@ def _main(trainer_startup, run_resources):
     start_step = 0
     hinge_frontier = None
     current_policy_adapter_path = None
+    rollout_reset = None
     if resume_dir:
         resume_payload = _load_training_checkpoint(exp_dir, mmap=True)
         if resume_payload is not None:
             start_step = int(resume_payload["next_step"])
+            if cfg.reset:
+                rollout_reset = RolloutResetState(**resume_payload["rollout_reset"])
             if hinge_mode:
                 if "hinge_frontier" not in resume_payload:
                     raise ValueError("hinge checkpoint is missing its pre-step frontier")
@@ -2372,11 +2393,11 @@ def _main(trainer_startup, run_resources):
             current_policy_adapter_path = adapter_path
             setting_log_only(f"[resume] training checkpoint found; next step is {start_step}")
         else:
-            if hinge_mode and _adapter_exists(exp_dir):
-                raise FileNotFoundError(f"resuming {configured_advantage_mode} requires its training_state.pt")
+            if (hinge_mode or cfg.reset) and _adapter_exists(exp_dir):
+                raise FileNotFoundError("Resuming this training mode requires its training_state.pt")
             initial_adapter = Path(exp_dir) / "adapter_initial"
             recreated_initial_adapter = False
-            if hinge_mode:
+            if hinge_mode or cfg.reset:
                 if initial_adapter.is_dir():
                     _load_adapter(model, initial_adapter)
                     current_policy_adapter_path = initial_adapter
@@ -2458,12 +2479,15 @@ def _main(trainer_startup, run_resources):
 
 
     save_initial_seeds = cfg.problem in {"erdos", "ac2"} and start_step == 0
-    if (resume_payload is None and (is_trimul or hinge_mode or save_initial_seeds)):
+    if resume_payload is None and (is_trimul or hinge_mode or save_initial_seeds or cfg.reset):
         if current_policy_adapter_path is None:
             current_policy_adapter_path = Path(_save_adapter(
                 model, exp_dir, start_step, directory_name="adapter_initial",
                 base_policy=True))
-        _save_training_checkpoint(exp_dir, start_step, current_policy_adapter_path, sampler, optimizer, hinge_frontier=hinge_frontier)
+        if cfg.reset:
+            rollout_reset = RolloutResetState(current_policy_adapter_path.name)
+        _save_training_checkpoint(exp_dir, start_step, current_policy_adapter_path, sampler, optimizer,
+                                  hinge_frontier=hinge_frontier, rollout_reset=rollout_reset)
 
     del resume_payload
     from runtime.host_memory import reclaim_unused_host_memory
@@ -2471,7 +2495,7 @@ def _main(trainer_startup, run_resources):
 
     removed_adapters = _prune_adapter_snapshots(
         exp_dir,
-        _live_adapter_snapshots(exp_dir, current_policy_adapter_path),
+        _live_adapter_snapshots(exp_dir, current_policy_adapter_path, rollout_reset),
     )
     if removed_adapters:
         setting_log_only(f"[checkpoint] removed {len(removed_adapters)} superseded "
@@ -2836,11 +2860,15 @@ def _main(trainer_startup, run_resources):
             # A newly initialized GPT-OSS LoRA has zero output. Resumed
             # and updated policies must use their actual saved adapter.
             sample_base_policy = nibi_ttt_rollouts and not resume_dir and step == 0
+            sampling_adapter = current_policy_adapter_path if nibi_ttt_rollouts and not sample_base_policy else None
+            if rollout_reset is not None and not cfg.no_train:
+                sampling_adapter = Path(exp_dir) / rollout_reset.adapter_dir
+                # The pool recognizes a zero-output initial adapter itself.
+                sample_base_policy = False
             stats = train_step(
                 backend, model, tokenizer, sampler, optimizer, step, step_cfg,
                 exp_dir, problem, gen_pool, parallel_trainer=parallel_trainer,
-                sampling_adapter_path=(current_policy_adapter_path
-                                       if nibi_ttt_rollouts and not sample_base_policy else None),
+                sampling_adapter_path=sampling_adapter,
                 sample_base_policy=sample_base_policy,
                 evaluation_complete=evaluation_complete,
                 pending_artifacts=pending_artifacts, hinge_frontier=hinge_frontier)
@@ -2860,7 +2888,17 @@ def _main(trainer_startup, run_resources):
             # valid.
             adapter_path = _save_adapter(model, exp_dir, step)
             next_frontier = stats["hinge_frontier_after"] if hinge_mode else None
-            checkpoint_path = _save_training_checkpoint(exp_dir, step + 1, adapter_path, sampler, optimizer, hinge_frontier=next_frontier)
+            if rollout_reset is not None and not cfg.no_train:
+                previous_adapter = rollout_reset.adapter_dir
+                rollout_reset, gain = rollout_reset.after_update(stats, Path(adapter_path).name, cfg.reset_threshold)
+                promoted = rollout_reset.adapter_dir != previous_adapter
+                stats.update(rollout_adapter=previous_adapter, next_rollout_adapter=rollout_reset.adapter_dir,
+                             reset_gain=gain, reset_triggered=promoted)
+                if promoted:
+                    print(f"[step {step}] rollout policy reset to {rollout_reset.adapter_dir} for step {step + 1} "
+                          f"(four-step gain {gain:.6g} < {cfg.reset_threshold:g})", flush=True)
+            checkpoint_path = _save_training_checkpoint(exp_dir, step + 1, adapter_path, sampler, optimizer,
+                                                        hinge_frontier=next_frontier, rollout_reset=rollout_reset)
             hinge_frontier = next_frontier
             step_summary = {
                 "step": step,
@@ -2894,14 +2932,10 @@ def _main(trainer_startup, run_resources):
                     sidecar.unlink(missing_ok=True)
             append_step_result(exp_dir, step, step_summary)
             current_policy_adapter_path = Path(adapter_path)
-            removed_adapters = _prune_adapter_snapshots(
-                exp_dir,
-                _live_adapter_snapshots(exp_dir, current_policy_adapter_path),
-            )
+            live_adapters = _live_adapter_snapshots(exp_dir, current_policy_adapter_path, rollout_reset)
+            removed_adapters = _prune_adapter_snapshots(exp_dir, live_adapters)
             if removed_adapters:
-                retained = (
-                    Path(adapter_path).name
-                )
+                retained = ", ".join(path.name for path in live_adapters)
                 setting_log_only(f"[checkpoint] removed {len(removed_adapters)} "
                                  f"superseded adapter snapshot(s); retained {retained}", flush=True)
             print(f"[checkpoint] completed step {step}; resume at step {step + 1}")
