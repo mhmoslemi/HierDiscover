@@ -76,6 +76,24 @@ if MAX_CPUS is not None:
     _futures.ProcessPoolExecutor = _process.ProcessPoolExecutor = _CappedProcessPoolExecutor
 
 
+# Match TTT's best-effort unlink behavior, including repeated deletion.
+try:
+    from multiprocessing import shared_memory as _shared_memory
+
+    class _PatchedSharedMemory(_shared_memory.SharedMemory):
+        def unlink(self):
+            try:
+                super().unlink()
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
+
+    _shared_memory.SharedMemory = _PatchedSharedMemory
+except Exception:
+    pass
+
+
 class _BoundedCapture:
     """Text/binary-compatible prefix capture with a hard byte ceiling."""
 
@@ -137,9 +155,11 @@ class _BoundedCapture:
 
 
 def _main():
-    if not os.environ.pop("TTT_SANDBOX_STDOUT_FEEDBACK", ""):
-        sys.stdout = _BoundedCapture(STDOUT_PATH, 1)
-    sys.stderr = _BoundedCapture(STDERR_PATH, 2)
+    # Spawned imports must not truncate the parent's capture files.
+    if __name__ == "__main__":
+        if not os.environ.pop("TTT_SANDBOX_STDOUT_FEEDBACK", ""):
+            sys.stdout = _BoundedCapture(STDOUT_PATH, 1)
+        sys.stderr = _BoundedCapture(STDERR_PATH, 2)
 
     # Descendants inherit the optional memory limit and the assigned CPU mask.
     memory_limit = int(os.environ.pop("TTT_SANDBOX_MEMORY_LIMIT_BYTES", "0") or 0)
@@ -186,9 +206,8 @@ def _main():
             pass
 
 
-# Spawned workers import the runner to resolve helpers, without rerunning it.
-if __name__ == "__main__":
-    _main()
+# Match TTT: importing the runner during spawn re-enters the candidate.
+_main()
 '''
 
 

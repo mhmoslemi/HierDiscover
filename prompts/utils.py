@@ -11,7 +11,8 @@ if TYPE_CHECKING:
 
 
 def render_state_context(metric_name: str, target: float, parent: ParentContext,
-                         maximize: bool = True) -> str:
+                         maximize: bool = True, *,
+                         current_value_direction: str | None = None) -> str:
     context = base.STATE_INTRO.format(metric_name=metric_name)
     if parent.code and parent.code.strip():
         code = parent.code
@@ -33,7 +34,8 @@ def render_state_context(metric_name: str, target: float, parent: ParentContext,
             )
         else:
             context += base.CURRENT_VALUE.format(
-                metric_name=metric_name, direction="higher" if maximize else "lower",
+                metric_name=metric_name,
+                direction=current_value_direction or ("higher" if maximize else "lower"),
                 after=score,
             )
         gap = target - score if maximize else score - target

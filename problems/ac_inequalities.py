@@ -126,6 +126,8 @@ class ACInequalities(Problem):
         task = ac1 if self.problem_type == "ac1" else ac2
         state_ctx = render_state_context(
             self.metric_name, task.TARGET, parent, maximize=self.maximize,
+            # TTT always says "higher" in current-score feedback, including AC1.
+            current_value_direction="higher",
         )
         if parent.construction is not None and len(parent.construction):
             state_ctx += ac_common.CONSTRUCTION_LENGTH.format(size=len(parent.construction))
