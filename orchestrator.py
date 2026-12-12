@@ -562,6 +562,9 @@ def _restore_legacy_archive(sampler, exp_dir, before_step, *, tokenizer=None):
             previous_raw_score=meta.get("parent_raw_score"),
             poisson=meta.get("poisson"),
             construction_length=meta.get("construction_length"),
+            metrics=({key: meta[key] for key in (
+                "determinant_ratio", "abs_determinant", "validity", "eval_time", "combined_score")
+                if key in meta} if sampler.problem_name == "hadamard" else None),
         ))
     sampler.import_legacy_states(states, total_expansions=total_rollouts)
     return len(states), total_rollouts
@@ -994,6 +997,7 @@ def _parent_context(parent):
         raw_score=parent.raw_score, construction=parent.construction,
         observation=parent.observation, previous_raw_score=parent.previous_raw_score,
         poisson=parent.poisson,
+        metrics=getattr(parent, "metrics", {}),
     )
 
 
@@ -1298,6 +1302,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             raw_score=result.raw_score, construction=result.construction,
             observation=result.stdout, poisson=result.poisson,
             construction_length=construction_length,
+            metrics=result.metrics if problem.name == "hadamard" else None,
         )
         return child
 

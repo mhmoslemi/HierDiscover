@@ -1,58 +1,55 @@
-"""SimpleTES Hadamard task adapted to HierDiscover's parent-feedback loop."""
+"""Pinned SimpleTES prompt with the hinge-selected parent as its inspiration."""
 
 from pathlib import Path
 
+from prompts.task.hadamard_simpletes_code import EvolveBlockContext, extract_code_detailed
+from prompts.task.hadamard_simpletes_templates import GENERATION_PROMPT_TEMPLATE, INSPIRATION_TEMPLATE
+
 
 SOURCE_COMMIT = "47d3413da1d85dc24341219d47452d2601e56a57"
-PROMPT_REVISION = f"simpletes-{SOURCE_COMMIT}-hadamard29-hierdiscover-v1"
+PROMPT_REVISION = f"simpletes-{SOURCE_COMMIT}-hadamard29-upstream-prompt-v2"
 SOURCE_DIR = Path(__file__).resolve().parents[2] / "examples" / "hadamard"
 SEED_PROGRAM = (SOURCE_DIR / "init_program.py").read_text()
-DESCRIPTION = (SOURCE_DIR / "hadamard_maximal_det_29.txt").read_text().strip()
+DESCRIPTION = (SOURCE_DIR / "hadamard_maximal_det_29.txt").read_text()
 START_MARKER = "# EVOLVE-BLOCK-START"
 END_MARKER = "# EVOLVE-BLOCK-END"
 FIXED_SUFFIX = SEED_PROGRAM.split(END_MARKER, 1)[1]
+EVOLVE_CONTEXT = EvolveBlockContext.from_program(SEED_PROGRAM)
+INIT_EVAL_REPEATS = 16  # SimpleTES EngineConfig default; reduce=max.
+METRIC_KEYS = ("determinant_ratio", "abs_determinant", "validity", "eval_time", "combined_score")
 
 
-TASK_PROMPT = """You are optimizing a construction for the order-29 maximum determinant problem.
+def build_prompt(code, score, metrics, timeout=350):
+    """Render upstream's standard (non-rpucg) template for one hinge parent.
 
-{description}
-
-Evaluation contract:
-- Define construct_hadamard_matrix(n=29), returning a NumPy array of shape (29, 29).
-- Every entry must be exactly +1 or -1. Invalid output, exceptions, and timeouts receive zero reward.
-- The evaluator independently computes the absolute determinant with exact integer arithmetic.
-- The score is abs(det(H)) / {normalizer}; higher is better. This is also the training reward.
-- Stop the search early enough to return within {timeout:g} seconds, including imports and serialization.
-- Evaluation uses {eval_cpus} CPU thread(s), with no GPU access.
-
-{state_ctx}
-
-Return one Python code block containing both markers below and all imports and
-helpers needed by construct_hadamard_matrix. Only the marked block is evolved;
-the evaluator restores the fixed suffix shown below. No prior matrix is injected
-as a runtime global. The previous program and its measured score are the search context.
-
-# EVOLVE-BLOCK-START
-# Your imports, helpers, and construct_hadamard_matrix implementation.
-# EVOLVE-BLOCK-END
-
-Fixed suffix (preserved by the evaluator):
-```python
-{fixed_suffix}
-```
-
-Explain your strategy briefly, then provide the final program between ```python and ```.
-"""
+    Only the configured evaluation deadline substitutes task text. No target,
+    target gap, custom strategy, stdout, or evaluation-contract prose is added.
+    Metric order and float formatting follow SimpleTES.format_inspiration.
+    """
+    metrics_lines = [f"  {key}: {value:.6f}" if isinstance(value, float)
+                     else f"  {key}: {value}" for key, value in metrics.items()]
+    inspiration = INSPIRATION_TEMPLATE.format(
+        index=1, score=score, metrics_text="\n".join(metrics_lines),
+        reflection_block="", code_fence_tag="python", code=code)
+    return GENERATION_PROMPT_TEMPLATE.format(
+        instruction=DESCRIPTION.replace("350 seconds", f"{timeout:g} seconds"),
+        start_marker_line=EVOLVE_CONTEXT.start_marker_line,
+        end_marker_line=EVOLVE_CONTEXT.end_marker_line,
+        language_name="Python", code_fence_tag="python",
+        prefix=EVOLVE_CONTEXT.prefix.rstrip("\n"),
+        suffix=EVOLVE_CONTEXT.suffix.rstrip("\n"),
+        available_packages_text="", policy_context_section="",
+        num_inspirations=1, inspirations_text=inspiration, failure_text="")
 
 
 def complete_program(code):
     """Restore the seed's immutable wrapper, also accepting a fenced archive entry."""
-    lines = code.splitlines()
-    starts = [i for i, line in enumerate(lines) if line.strip() == START_MARKER]
-    ends = [i for i, line in enumerate(lines) if line.strip() == END_MARKER]
-    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+    # Upstream evaluates and stores the original seed without reconstructing it.
+    if code.strip() == SEED_PROGRAM.strip():
+        return SEED_PROGRAM
+    program, _ = extract_code_detailed(code, EVOLVE_CONTEXT)
+    if program is None:
         # Let the existing sandbox report a candidate code failure, rather than
         # raising in the controller and aborting an entire training batch.
         return "raise ValueError('Expected exactly one complete EVOLVE-BLOCK')\n"
-    body = "\n".join(lines[starts[0] + 1:ends[0]])
-    return f"{START_MARKER}\n{body}\n{END_MARKER}{FIXED_SUFFIX}"
+    return program

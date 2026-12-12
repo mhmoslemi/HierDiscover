@@ -77,11 +77,12 @@ class State:
     previous_raw_score: float | None = None
     poisson: float | None = None
     construction_length: int | None = None
+    metrics: dict = field(default_factory=dict)
 
     @staticmethod
     def make(timestep, value, code, parents=None, is_seed=False,
              raw_score=None, construction=None, observation="",
-             previous_raw_score=None, poisson=None, construction_length=None):
+             previous_raw_score=None, poisson=None, construction_length=None, metrics=None):
         return State(
             id=str(uuid.uuid4()),
             timestep=timestep,
@@ -95,6 +96,7 @@ class State:
             previous_raw_score=previous_raw_score,
             poisson=poisson,
             construction_length=construction_length,
+            metrics=dict(metrics or {}),
         )
 
 
@@ -152,6 +154,7 @@ class PUCTSampler:
                     raw_score=getattr(ss, "raw_score", None),
                     construction=getattr(ss, "construction", None),
                     poisson=getattr(ss, "poisson", None),
+                    metrics=getattr(ss, "metrics", None),
                 )
                 self._states.append(s)
                 self._seed_ids.add(s.id)

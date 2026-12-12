@@ -25,11 +25,11 @@ overrides, for example `--hardware-profile B300_full_ram`,
 `--resume runs/hadamard-hinge-...`.
 
 The preset runs 100 steps with 8 parents and 24 children per parent (192
-candidates per step), short context enabled, and reset disabled as in AC2.
+candidates per step), short context enabled, and reset enabled.
 The launcher selects hinge, following the AC launch convention.
 
 Evaluation defaults to **local CPUs**, with two threads per candidate, up to
-60 concurrent workers, and a 350-second hard deadline. Worker count is set by
+60 concurrent workers, and a 500-second hard deadline. Worker count is set by
 `local_eval_workers` in the Hadamard YAML. No dedicated evaluation GPU or
 external dataset is needed. The existing Nibi/Vulcan evaluation configuration is also
 supported if you explicitly select those workers. Memory admission follows
@@ -48,13 +48,33 @@ remains valid. The reference `160/171 = 0.935672514619883...` is not a reward ca
 The denominator follows SimpleTES's evaluator; its README's `29**(29/2)` formula
 would produce a different metric.
 
-The pinned upstream seed is evaluated at startup and copied into independent
-archive roots. Its measured score is `0.14327485380116958`; no seed score is
-assumed by the implementation. Generation uses HierDiscover's parent feedback
-and preserves the upstream `EVOLVE-BLOCK` boundaries and `run_code()` wrapper.
-There is no injected `GLOBAL_BEST_CONSTRUCTION` warm start. This runs Hadamard
-with the project's hinge method; it does not reproduce the SimpleTES or
-HarnessTTT search algorithms.
+The unchanged pinned upstream seed is evaluated **16 times**, keeping the highest
+valid score, matching SimpleTES's default initialization. Local concurrency is
+bounded by available CPUs. The selected result is copied into eight independent
+hinge archive roots, all with the same original source, matrix, score, and metrics.
+Its measured score is `0.14327485380116958`; no seed score is assumed. These roots
+have timestep `-1`; step `0` is the first 192 generated candidates before training.
+
+Generation uses the **unmodified SimpleTES standard generation and inspiration
+templates** (its default `balance` renderer, also used by non-`rpucg` selectors).
+The hinge-selected parent fills one inspiration slot. Its measured determinant
+ratio, absolute determinant, validity, evaluation duration, and combined score
+use upstream's formatting. These metrics survive archive checkpoints. There is
+no custom target/gap text, evaluation-contract paragraph, or strategy instruction.
+The configured deadline is the sole task-text substitution: the current preset
+says 500 seconds; setting `sandbox_timeout_s: 350` preserves the original task
+text verbatim. Evaluation duration comes from this project's execution wrapper.
+
+The original seed source and upstream marker extraction/fixed-wrapper code are
+preserved. No `GLOBAL_BEST_CONSTRUCTION` is injected (upstream defaults to off).
+Hinge still controls parent selection, training, sampling, and the number of
+children; it does not reproduce SimpleTES's multi-inspiration search, reflection,
+or failure-history policies. Other baselines are unchanged.
+
+The new prompt revision ends in `hadamard29-upstream-prompt-v2`. Use a fresh run
+to compare from the unchanged seed; resuming an old run retains its already
+trained adapter and archive. Old archives lacking evaluator metrics can recover
+determinant metrics from saved matrices, but cannot recover an unrecorded duration.
 
 Each completed step and the run root contain `best_matrix.json`,
 `best_matrix.csv`, `best_score.txt`, and `best_code.py`. The JSON stores the exact
@@ -62,8 +82,11 @@ determinant as a decimal string. All 841 matrix entries also survive archive
 checkpoints and rollout replay. Use the saved matrix to reproduce a score;
 rerunning an evolved optimizer can produce another matrix.
 
-The seed, original task text, source hashes, and upstream AGPL-3.0-or-later
-license are in `examples/hadamard/`. The published matrix under
+The seed, original task text, source hashes, upstream prompt-builder test oracle,
+and upstream AGPL-3.0-or-later license are in `examples/hadamard/`. Vendored
+template and extraction modules are under `prompts/task/hadamard_simpletes_*`.
+Tests compare complete rendered initial and later-parent prompts with the pinned
+upstream renderer, holding its runtime inputs equal. The published matrix under
 `tests/fixtures/` is exclusively a verification fixture and is never a seed.
 
 CPU verification (in an environment with the project's test dependencies):

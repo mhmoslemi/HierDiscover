@@ -37,6 +37,7 @@ class SeedState:
     raw_score: Optional[float] = None  # true metric, shown in the prompt
     construction: Optional[list] = None  # injected global (height_sequence_1 / initial_h_values)
     poisson: Optional[float] = None
+    metrics: dict = field(default_factory=dict)  # Evaluator feedback for task prompts.
 
 
 @dataclass
@@ -49,6 +50,7 @@ class ParentContext:
     observation: str = ""
     previous_raw_score: Optional[float] = None
     poisson: Optional[float] = None
+    metrics: dict = field(default_factory=dict)
 
 
 @dataclass

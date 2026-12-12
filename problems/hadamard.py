@@ -1,7 +1,10 @@
 """Hadamard-29 through the existing hinge/entropic discovery pipeline."""
 
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
@@ -10,7 +13,6 @@ from evaluation.hadamard import (
 )
 from problems.base import ParentContext, Problem, RewardResult, SeedState
 from prompts.task import hadamard as task
-from prompts.utils import render_state_context
 
 
 class Hadamard(Problem):
@@ -30,19 +32,24 @@ class Hadamard(Problem):
         self._seed_result = None
 
     def build_prompt(self, parent: ParentContext):
-        timeout = float(self.cfg["sandbox_timeout_s"])
-        description = task.DESCRIPTION.replace("350 seconds", f"{timeout:g} seconds")
-        return [{"role": "user", "content": task.TASK_PROMPT.format(
-            description=description, normalizer=SCORE_NORMALIZER, timeout=timeout,
-            eval_cpus=self.eval_cpus, fixed_suffix=task.FIXED_SUFFIX.strip(),
-            state_ctx=render_state_context(self.metric_name, self.target, parent),
-        )}]
+        metrics = {key: parent.metrics[key] for key in task.METRIC_KEYS if key in parent.metrics}
+        # Older archives did not retain metrics. Recover mathematical values
+        # from their saved matrix; never fabricate an evaluation duration.
+        if not metrics and parent.construction is not None:
+            matrix = np.asarray(parent.construction).reshape(MATRIX_SIZE, MATRIX_SIZE)
+            measured = self.score((matrix,), "")
+            metrics = {key: measured.metrics[key] for key in task.METRIC_KEYS
+                       if key in measured.metrics}
+        return [{"role": "user", "content": task.build_prompt(
+            parent.code, parent.raw_score, metrics, float(self.cfg["sandbox_timeout_s"]))}]
 
     def preprocess(self, code, parent):
         return task.complete_program(code)
 
     def compute_reward(self, response_text, parent, timeout_s, **options):
+        started = perf_counter()
         result = super().compute_reward(response_text, parent, timeout_s, **options)
+        result.metrics["eval_time"] = perf_counter() - started
         if result.parsed:
             # Archive the actual executed program, including the fixed API.
             result.code = task.complete_program(result.code)
@@ -63,9 +70,12 @@ class Hadamard(Problem):
         result.raw_score = result.reward = determinant / SCORE_NORMALIZER
         result.construction = matrix.ravel().tolist()
         result.metrics = {
+            "determinant_ratio": result.raw_score,
+            "abs_determinant": float(determinant),
+            "validity": 1.0,
+            "combined_score": result.raw_score,
             "abs_determinant_exact": str(determinant),
             "determinant_normalizer": str(SCORE_NORMALIZER),
-            "determinant_ratio": result.raw_score,
             "matrix_size": MATRIX_SIZE,
         }
         result.msg = f"valid; determinant ratio={result.raw_score:.15g}"
@@ -76,15 +86,25 @@ class Hadamard(Problem):
 
     def seed_states(self):
         if self._seed_result is None:
-            measured = self.compute_reward(
-                f"```python\n{task.SEED_PROGRAM}\n```", ParentContext(),
-                float(self.cfg["sandbox_timeout_s"]))
+            def evaluate_seed(_):
+                return self.compute_reward(
+                    f"```python\n{task.SEED_PROGRAM}\n```", ParentContext(),
+                    float(self.cfg["sandbox_timeout_s"]))
+
+            # Same 16 evaluations and max reduction as SimpleTES. Bound local
+            # concurrency to the available CPUs; this does not change repeats.
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+            workers = max(1, min(task.INIT_EVAL_REPEATS, cpus // self.eval_cpus,
+                                 int(self.cfg.get("local_eval_workers", task.INIT_EVAL_REPEATS))))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                outcomes = list(pool.map(evaluate_seed, range(task.INIT_EVAL_REPEATS)))
+            measured = max(outcomes, key=lambda result: result.reward if result.valid else -float("inf"))
             if not measured.valid:
                 raise RuntimeError(f"Hadamard seed evaluation failed: {measured.msg}")
             self._seed_result = measured
         seed = self._seed_result
         return [SeedState(code=seed.code, value=seed.reward, raw_score=seed.raw_score,
-                          construction=list(seed.construction))
+                          construction=list(seed.construction), metrics=dict(seed.metrics))
                 for _ in range(self.num_seed_states)]
 
     def export_solution(self, directory, best):
