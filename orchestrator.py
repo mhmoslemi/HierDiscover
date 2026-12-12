@@ -839,6 +839,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         ram_policy = ("live RAM admission is shared with model transfers and activation offload; "
                       f"RAM reservation={reservation_gib:.2f} GiB/process")
     unit = "CPU" if cpus_per_slot == 1 else "CPU pair"
+    if cfg.problem == "hadamard":
+        unit = f"group of {cpus_per_slot} CPUs"
     if paired:
         placement = (f"workers share {unit}s; " if len(set(allocations)) < len(allocations)
                      else f"one sandbox per exclusive {unit}; ")
@@ -2328,6 +2330,8 @@ def _main(trainer_startup, run_resources):
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
     elif cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard"}:
         unit = "CPU" if cfg.eval_cpus == 1 else "CPU pair"
+        if cfg.problem == "hadamard":
+            unit = f"group of {cfg.eval_cpus} CPUs"
         evaluation_mode = f"isolated, one sandbox per exclusive {unit}"
     else:
         evaluation_mode = f"isolated, {cfg.reward_workers} processes per logical CPU"

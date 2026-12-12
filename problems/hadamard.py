@@ -21,7 +21,7 @@ class Hadamard(Problem):
     saves_construction = True
 
     def __init__(self, cfg):
-        super().__init__({"eval_cpus": 4, "sandbox_timeout_s": 350, **cfg})
+        super().__init__({"eval_cpus": 2, "sandbox_timeout_s": 350, **cfg})
         self.target = REFERENCE_SCORE if self.target is None else self.target
         if self.fail_score != 0.0:
             raise ValueError("hadamard requires fail_score=0")
@@ -76,11 +76,12 @@ class Hadamard(Problem):
 
     def seed_states(self):
         if self._seed_result is None:
-            self._seed_result = self.compute_reward(
+            measured = self.compute_reward(
                 f"```python\n{task.SEED_PROGRAM}\n```", ParentContext(),
                 float(self.cfg["sandbox_timeout_s"]))
-            if not self._seed_result.valid:
-                raise RuntimeError(f"Hadamard seed evaluation failed: {self._seed_result.msg}")
+            if not measured.valid:
+                raise RuntimeError(f"Hadamard seed evaluation failed: {measured.msg}")
+            self._seed_result = measured
         seed = self._seed_result
         return [SeedState(code=seed.code, value=seed.reward, raw_score=seed.raw_score,
                           construction=list(seed.construction))
