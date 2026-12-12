@@ -26,9 +26,10 @@ environment. It must have NumPy and SciPy and be available on both compute nodes
 scratch visible on both nodes) if needed. The launcher deploys evaluator source
 automatically. No separate checkout is required on Vulcan.
 
-Transfers reuse the Nibi persistent, batched SSH protocol. Vulcan runs only the
-generated program's sandbox; the training host verifies and scores the returned
-output on local CPUs, without a separate verification timeout. Raw outputs are
+Transfers reuse the Nibi persistent, batched SSH protocol. Vulcan runs the
+generated program in a sandbox. The training host verifies and scores the returned
+output on local CPUs. AC1 verification has a separate 30-minute limit.
+A timeout marks the candidate invalid and evaluation continues. Raw outputs are
 saved before scoring and retained for inspection. Transfer retries within an
 active run do not repeat execution. Circle geometry exports use the verified construction.
 

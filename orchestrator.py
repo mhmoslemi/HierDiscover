@@ -894,6 +894,8 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         stats = {"evaluation_backend": "saved", "evaluation_isolated": True,
                  "evaluation_workers": 0, "evaluation_cpu_count": 0,
                  "evaluation_processes_per_cpu": 0}
+        if not remote:
+            return reward_pool, None, stats
     elif getattr(cfg, "evaluation_backend", "local") == "mixed":
         from evaluation.routing import EvaluationStepPool
         router = problem._nibi_evaluator
@@ -1145,6 +1147,10 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     training_enabled = not bool(getattr(cfg, "no_train", False))
     if training_enabled and parallel_trainer is None:
         raise ValueError("training requires the process-distributed trainer")
+    saved_step_pool = getattr(problem, "_saved_step_pool", None)
+    if saved_step_pool is not None:
+        pending_artifacts = saved_step_pool.rows
+    local_replay = saved_step_pool is not None and cfg.evaluation_backend == "local"
     step_t0 = time.time()
     active_advantage_mode = str(getattr(cfg, "advantage_mode", "entropic")).lower()
     hinge_mode = active_advantage_mode in HINGE_MODES
@@ -1165,14 +1171,16 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     if gen_pool is not None and not sample_base_policy:
         if sampling_adapter_path is not None:
             adapter_path = str(sampling_adapter_path)
-        else:
+        elif not local_replay:
             adapter_path = _save_adapter(model, exp_dir, step_idx)
 
     is_trimul = getattr(problem, "problem_type", "") == "trimul"
     isolated_batch = trimul_evaluation.completed_batch(exp_dir, step_idx) if is_trimul else None
     ac1_archive = sampler.ac1_archive
-    admit_on_evaluation = sampler.upstream_archive
-    archive_in_evaluation_order = ac1_archive or admit_on_evaluation
+    # Replay reads in group order for training. Admit children in the original
+    # completion order at the batch update below so duplicates keep the same parent.
+    admit_on_evaluation = sampler.upstream_archive and not local_replay
+    archive_in_evaluation_order = ac1_archive or sampler.upstream_archive
     nibi_eval = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed")
     parents = _sample_step_parents(sampler, cfg, exp_dir, step_idx, reuse_saved=pending_artifacts is not None)
     if step_idx == 0 and (not sampler.ac1_ttt_rollouts or pending_artifacts is not None):
@@ -1191,13 +1199,14 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     # this survives later archive pruning and also exists if generation or
     # adapter training is interrupted.
     sampler_type = ("UCTSampler" if getattr(sampler, "use_uct", False) else type(sampler).__name__)
-    save_parent_selections(exp_dir, step_idx, sampler_type, parents, sampler.last_picks_info, rollout_config=cfg)
+    if not local_replay:
+        save_parent_selections(exp_dir, step_idx, sampler_type, parents, sampler.last_picks_info, rollout_config=cfg)
+        setting_log_only(
+            f"[step {step_idx}] saved {len(parents)} selected parent(s) before "
+            f"generation/training", flush=True)
     parent_fields = [_parent_rollout_fields(parent, sampler.last_picks_info[i]
                      if i < len(sampler.last_picks_info) else {}, sampler_type)
                      for i, parent in enumerate(parents)]
-    setting_log_only(
-        f"[step {step_idx}] saved {len(parents)} selected parent(s) before "
-        f"generation/training", flush=True)
 
     # Only problems that declare it get their construction written to disk.
     save_ctor = (bool(getattr(problem, "saves_construction", False))
@@ -1218,7 +1227,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             sampler.record_expansion(parent, count=int(cfg.group_size))
         pc = _parent_context(parent)
         parent_ctxs.append(pc)
-        base_messages.append(problem.build_prompt(pc))
+        base_messages.append(None if local_replay else problem.build_prompt(pc))
 
     coder_effort = getattr(cfg, "coder_reasoning_effort", None)
 
@@ -1229,7 +1238,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         prompt_jobs.append({
             "parent_group": g,
             "messages": messages,
-            "prompt_text": render_chat_prompt(tokenizer, messages, reasoning_effort=coder_effort),
+            "prompt_text": (None if local_replay else
+                            render_chat_prompt(tokenizer, messages, reasoning_effort=coder_effort)),
             "coder_reasoning_effort": coder_effort,
             "count": count,
         })
@@ -1253,7 +1263,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     # must use a unique temp file/dir and must not os.chdir or mutate shared
     # state; otherwise concurrent runs corrupt each other's rewards.
     cpu_eval_progress = None
-    if cfg.evaluation_gpu_id is None and not nibi_eval:
+    if cfg.evaluation_gpu_id is None and not nibi_eval and not local_replay:
         interval = getattr(cfg, "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
         cpu_eval_progress = CpuEvaluationProgress(step_idx, total_rollouts, interval=interval)
     reward_pool, submit_reward, evaluation_stats = _open_reward_pool(
@@ -1360,7 +1370,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         return fut
 
     def _queue_rollout(job_idx, text, token_ids, behavior_logprobs=None,
-                       injected_token_span=None, *, restored=False):
+                       injected_token_span=None, *, saved_meta=None):
         # Record malformed responses with the failure reward.
         token_ids = list(token_ids)
         from generation.short_context import validate_injected_span
@@ -1411,7 +1421,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 injected_token_start=injected_token_span[0] if injected_token_span else None,
                 injected_token_end=injected_token_span[1] if injected_token_span else None)
         record["_pending_meta"] = pending_meta
-        if isolated_batch is None and not (nibi_eval and restored):
+        if saved_meta is None:
             rollout_io_futures.append(rollout_io_pool.submit(
                 save_rollout_artifacts,
                 exp_dir, step_idx, group_id, rollout_index, text,
@@ -1424,7 +1434,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 rollout_io_futures[-1].result()
         if (training_enabled and cfg.generation_backend == "vllm" and token_ids):
             vllm_logprob_records.append(record)
-        if defer_gpu_evaluation:
+        if local_replay:
+            from evaluation.resume import saved_denoising_result
+            record["evaluation_order"] = saved_meta["evaluation_order"]
+            _submit_rollout(record, saved_denoising_result(saved_meta, final_text))
+        elif defer_gpu_evaluation:
             deferred_rollouts.append(record)
         else:
             _submit_rollout(record)
@@ -1448,11 +1462,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     path, text, prompt = trimul_evaluation.read_rollout(exp_dir, step_idx, row)
                     index = queued_by_parent[group]
                     if int(row["rollout"]) != index:
-                        raise RuntimeError(f"Unexpected saved TriMul rollout order: {path}")
+                        raise RuntimeError(f"Unexpected saved rollout order: {path}")
                     if index == 0:
                         prompt_jobs[group]["prompt_text"] = prompt
                     elif prompt != prompt_jobs[group]["prompt_text"]:
-                        raise RuntimeError(f"Inconsistent saved TriMul prompt: {path}")
+                        raise RuntimeError(f"Inconsistent saved prompt: {path}")
                     behavior_path = path.with_suffix(".behavior_logprobs.zlib")
                     if bool(row.get("context_short", False)) != bool(getattr(cfg, "context_short", False)):
                         raise RuntimeError(f"Saved rollout context_short differs from this launch: {path}")
@@ -1462,7 +1476,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                         group, text, load_rollout_token_ids(path.with_suffix(".tokens.zlib")),
                         load_rollout_logprobs(behavior_path) if behavior_path.is_file() else None,
                         span,
-                        restored=True)
+                        saved_meta=row)
                     if isolated_batch is not None:
                         if (record["_final_answer_text"] != row["final_answer"]
                                 or record["output_format_issue"] != row["format_issue"]):
@@ -1470,7 +1484,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                         if row["has_reference_logprobs"]:
                             record["reference_logprobs"] = load_rollout_logprobs(
                                 path.with_suffix(".reference_logprobs.zlib"))
-                print(f"[step {step_idx}] restored {len(saved_rows)} saved coder rollouts", flush=True)
+                if local_replay:
+                    print(f"[step {step_idx}] restored {len(saved_rows)} rollouts and evaluations. "
+                          "Skipping generation and CPU evaluation.", flush=True)
+                else:
+                    print(f"[step {step_idx}] restored {len(saved_rows)} saved coder rollouts", flush=True)
             generate_remaining = isolated_batch is None and (pending_artifacts is None or nibi_eval)
             remaining_counts = [job["count"] - queued_by_parent[job["parent_group"]]
                                 for job in prompt_jobs]
@@ -1849,6 +1867,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             }
             if archive_in_evaluation_order:
                 meta["evaluation_order"] = record["evaluation_order"]
+            if local_replay:
+                # Keep the batch replayable if training stops before the checkpoint advances.
+                meta["status"] = "evaluated"
             if res.geometry is not None:
                 meta["geometry"] = json.dumps(res.geometry, allow_nan=False)
             meta.update(res.metrics)
@@ -2104,6 +2125,9 @@ def _main(trainer_startup, run_resources):
     with startup_log.capture():
         cfg, merged = load_config()
         finish_pending_step = merged.pop("_finish_pending_step", False)
+        local_replay = finish_pending_step and cfg.evaluation_backend == "local"
+        if local_replay and (cfg.problem != "denoising" or cfg.no_train):
+            raise ValueError("Local --finish-pending-step requires a denoising run with training enabled")
         from runtime.gpu_runtime import GPU_PROBLEM_NAMES
         is_trimul = (str(cfg.problem).lower() in GPU_PROBLEM_NAMES
                      and str(getattr(cfg, "problem_type", "trimul")).lower() == "trimul")
@@ -2141,10 +2165,10 @@ def _main(trainer_startup, run_resources):
                     restart_step, _ = _legacy_resume_info(resume_dir)
                 except FileNotFoundError:
                     restart_step = 0
+            if local_replay and checkpoint is None:
+                raise FileNotFoundError("Finishing a local denoising step requires training_state.pt")
             del checkpoint
             if finish_pending_step:
-                if cfg.evaluation_backend not in ("nibi", "vulcan", "mixed"):
-                    raise ValueError("--finish-pending-step requires saved remote or mixed evaluations")
                 if restart_step >= cfg.num_steps:
                     raise ValueError("No pending training step remains")
                 from evaluation.resume import SavedStepPool
@@ -2235,7 +2259,7 @@ def _main(trainer_startup, run_resources):
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
-    if (cfg.problem in {"denoising", "optical_fiber"} and cfg.evaluation["local"]
+    if (not local_replay and cfg.problem in {"denoising", "optical_fiber"} and cfg.evaluation["local"]
             and merged.get("eval_python")):
         from evaluation.python_environment import check_evaluation_environment
         identity = check_evaluation_environment(cfg.problem, merged["eval_python"])
@@ -2244,7 +2268,7 @@ def _main(trainer_startup, run_resources):
         from evaluation.optical_fiber import require_environment
         require_environment()
     denoising_report_cpus = ()
-    if cfg.problem == "denoising":
+    if cfg.problem == "denoising" and not local_replay:
         from runtime.denoising_reporting import ensure_report_data, reporting_cpu_ids
         if cfg.os_scheduled_cpu_evaluation:
             raise ValueError("Denoising background reporting needs isolated local CPU evaluation")
@@ -2263,7 +2287,11 @@ def _main(trainer_startup, run_resources):
                 gpu_id=gpu_id)
 
     # Dataset-specific seed metrics also resolve the automatic baseline target.
-    seeds = problem.seed_states() if cfg.problem == "denoising" else None
+    # Replay uses the checkpoint archive and the saved prompts. Computing fresh
+    # Tabula seeds here would unnecessarily run the MAGIC evaluator.
+    seeds = [] if local_replay else None
+    if cfg.problem == "denoising" and not local_replay:
+        seeds = problem.seed_states()
     startup_log.begin_summary()
     print("=" * 70)
     print("Single-Model Discovery")
@@ -2287,7 +2315,9 @@ def _main(trainer_startup, run_resources):
     evaluation_gpus = (cfg.gpu_ids if getattr(problem, "problem_type", "") == "trimul"
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
-    if cfg.evaluation_backend == "mixed":
+    if local_replay:
+        evaluation_mode = "saved denoising results (no CPU workers)"
+    elif cfg.evaluation_backend == "mixed":
         clusters = ", ".join(name.capitalize() for name in ("nibi", "vulcan") if cfg.evaluation[name])
         evaluation_mode = ("local CPU slots first; overflow to " if cfg.evaluation["local"] else "remote only: ") + clusters
     elif cfg.evaluation_backend in ("nibi", "vulcan"):
@@ -2877,7 +2907,7 @@ def _main(trainer_startup, run_resources):
 
             pending_artifacts = None
 
-            if cfg.evaluation_backend in ("nibi", "vulcan", "mixed"):
+            if saved_step_pool is None and cfg.evaluation_backend in ("nibi", "vulcan", "mixed"):
                 from evaluation.nibi import partial_rollouts
                 pending_artifacts = partial_rollouts(exp_dir, step, cfg)
             # A newly initialized GPT-OSS LoRA has zero output. Resumed

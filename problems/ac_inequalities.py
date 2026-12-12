@@ -161,15 +161,21 @@ class ACInequalities(Problem):
         # authoritative evaluator once and trust only that result.
         try:
             if self.problem_type == "ac1":
-                # Use the same thread policy for the independent verifier.
+                timeout_s = 30 * 60
+                if self.cfg.get("verification_timeout_s") is not None:
+                    timeout_s = min(timeout_s, self.cfg["verification_timeout_s"])
                 verification = run_code(
                     f"import numpy as np\n\n{self._eval_src}\n\ndef verify():\n"
                     f"    return evaluate_sequence({json.dumps(output, allow_nan=False)})\n",
-                    "verify", timeout_s=self.cfg.get("verification_timeout_s"),
+                    "verify", timeout_s=timeout_s, hard_timeout=True,
                     max_cpus=self.sandbox_max_cpus,
                     memory_limit_bytes=(int(self.cfg["eval_memory_mb"]) * 1024**2
                                         if "eval_memory_mb" in self.cfg else None))
                 if not verification["ok"]:
+                    if verification["error"].startswith("Timeout after "):
+                        res.failure_kind = "timeout"
+                        res.msg = f"AC1 verification timed out after {timeout_s}s"
+                        return res
                     if "verification_timeout_s" in self.cfg:
                         from evaluation.nibi_worker import InfrastructureError
                         raise InfrastructureError(f"Independent AC1 verifier failed: {verification['error']}")

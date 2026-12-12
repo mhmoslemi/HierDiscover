@@ -299,8 +299,7 @@ class NibiEvaluator:
             label = "resuming retained pools" if "retained" in reply["states"] else "ready"
             print(f"[{self.label}] {label}: " + ", ".join(f"{row['job']}={row['slots']} slots" for row in self.allocations)
                   + f"; {self.capacity} total; {self.config['eval_memory_mb'] / 1024:g} GiB per evaluation", flush=True)
-            print(f"[{self.label}] sandbox execution remote; verification/scoring local, "
-                  "without a separate verification timeout", flush=True)
+            print(f"[{self.label}] Running candidates remotely and verifying results locally", flush=True)
             self.thread = threading.Thread(target=self._run, name="nibi-transfer", daemon=True)
             self.thread.start()
         except BaseException:

@@ -13,6 +13,22 @@ from runtime.denoising_reporting import reporting_cpu_ids
 from runtime.host_memory import GIB, HostMemoryUnavailable
 
 
+@pytest.mark.parametrize("settings", [{}, {"verification_timeout_s": 3600}])
+def test_ac1_verification_timeout_invalidates_candidate(monkeypatch, settings):
+    from problems import ac_inequalities as ac
+
+    verifier = Mock(return_value={"ok": False, "error": "Timeout after 1800s"})
+    monkeypatch.setattr(ac, "run_code", verifier)
+    problem = ac.ACInequalities(dict(settings, problem_type="ac1", fail_score=-1.0))
+    result = problem.score([1.0, 1.0], "")
+
+    assert verifier.call_args.kwargs["timeout_s"] == 1800
+    assert verifier.call_args.kwargs["hard_timeout"] is True
+    assert not result.valid and result.reward == -1.0
+    assert result.failure_kind == "timeout"
+    assert result.raw_score is None and result.construction is None
+
+
 @pytest.mark.parametrize("backend", ["local", "mixed"])
 @pytest.mark.parametrize("problem_name,os_scheduled", [
     ("optical_fiber", False), ("ac1", False), ("ac1", True),

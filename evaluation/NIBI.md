@@ -87,9 +87,9 @@ without restarting claimed evaluations. Queue deadlines begin at remote publicat
 so time spent waiting to upload during an outage does not consume them.
 
 A program timeout is a terminal candidate result. A lost worker is an
-infrastructure error, never a zero reward. Local verification uses the same
-validity/failure classification as local evaluation and has no separate timeout. An ambiguous
-claim is retained and **not automatically retried**. Inspect the task's
+infrastructure error, never a zero reward. The independent AC1 verifier has a
+separate 30-minute limit. A timeout marks the candidate invalid and evaluation
+continues. An ambiguous claim is retained and **not automatically retried**. Inspect the task's
 `started.json`, `worker.log`, and `result.json` under the remote run's `tasks/`,
 and the allocation's `pools/<job>/srun.log`. Successful completion asks the worker
 steps to exit. After interruption, normal resume releases old workers and

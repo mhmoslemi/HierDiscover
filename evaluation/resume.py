@@ -1,12 +1,64 @@
-"""Discard unfinished work before restoring a completed training checkpoint."""
+"""Restore a completed checkpoint and optionally replay its evaluated batch."""
 
 from contextlib import ExitStack, contextmanager
 import fcntl
+import math
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+import zlib
 
 from evaluation.nibi_worker import InfrastructureError, read
+
+
+def _validate_denoising_batch(rows, cfg):
+    """Check all saved inputs before starting the trainer or rewriting any results."""
+    from experiment_io import load_rollout_logprobs
+
+    order = set()
+    for row in rows:
+        meta, path = row["meta"], row["path"]
+        index = meta.get("evaluation_order")
+        if type(index) is not int or not 0 <= index < len(rows) or index in order:
+            raise InfrastructureError(f"Invalid saved evaluation order: {path}")
+        order.add(index)
+        if (meta.get("model_name") != cfg.coder_model_name
+                or meta.get("advantage_mode", "entropic") != cfg.advantage_mode
+                or bool(meta.get("context_short", False)) != cfg.context_short):
+            raise InfrastructureError(f"Saved denoising policy settings changed: {path}")
+        if (any(type(meta.get(key)) is not bool for key in ("valid", "parsed", "ran"))
+                or not {"raw_score", "poisson", "failure_kind", "msg", "sandbox_stdout"} <= meta.keys()):
+            raise InfrastructureError(f"Incomplete saved denoising evaluation: {path}")
+        scores = ["reward"]
+        if meta["valid"]:
+            scores.extend(("raw_score", "poisson", "mse", "mse_normalized", "poisson_normalized"))
+        if any(type(meta.get(key)) not in (int, float) or not math.isfinite(meta[key]) for key in scores):
+            raise InfrastructureError(f"Invalid saved denoising scores: {path}")
+        base = path.with_suffix("").with_suffix("")
+        behavior = base.with_suffix(".behavior_logprobs.zlib")
+        try:
+            values = load_rollout_logprobs(behavior)
+        except (OSError, ValueError, zlib.error) as error:
+            raise InfrastructureError(f"Cannot load saved behavior logprobs: {behavior}") from error
+        if not values or len(values) != meta["n_response_tokens"]:
+            raise InfrastructureError(f"Saved behavior logprobs do not match response tokens: {behavior}")
+
+
+def saved_denoising_result(meta, code):
+    """Use the original verifier output and the Python block decoded from the saved IDs."""
+    from problems.base import RewardResult
+
+    if meta["parsed"] != bool(code):
+        raise InfrastructureError(
+            f"Saved denoising code differs at group {meta['group']} rollout {meta['rollout']}")
+    metrics = {key: meta[key] for key in (
+        "mse", "poisson", "mse_normalized", "poisson_normalized", "sandbox_stderr", "sandbox_traceback"
+    ) if key in meta and meta[key] is not None}
+    return RewardResult(
+        reward=meta["reward"], raw_score=meta["raw_score"], poisson=meta["poisson"],
+        valid=meta["valid"], parsed=meta["parsed"], ran=meta["ran"],
+        failure_kind=meta["failure_kind"], msg=meta["msg"], stdout=meta["sandbox_stdout"],
+        code=code or "", construction=[] if meta["valid"] else None, metrics=metrics)
 
 
 class SavedStepPool:
@@ -41,6 +93,9 @@ class SavedStepPool:
             for key in (*ROLLOUT_CONFIG_KEYS, "rollout_prompt_revision"):
                 if key not in saved or saved[key] != getattr(self.cfg, key):
                     raise InfrastructureError(f"Saved pending-step setting changed: {key}; restore the original launch config")
+            if self.cfg.evaluation_backend == "local":
+                _validate_denoising_batch(rows, self.cfg)
+            self.rows = rows
             self.identities = {f"step{self.step}-group{row['meta']['group']}-rollout{row['meta']['rollout']}"
                                for row in rows}
             return self
