@@ -65,7 +65,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    help="Problem name. Loads configs/<problem>.yaml unless --config "
                         "is given. Defaults to erdos. "
                         "One of: circle_packing, "
-                        "erdos, ac1, ac2, denoising, optical_fiber, gpu_mode.")
+                        "erdos, ac1, ac2, denoising, optical_fiber, hadamard, gpu_mode.")
     p.add_argument("--config", default=None, help="Explicit path to a YAML config (overrides the --problem lookup).")
     p.add_argument("--hardware-profile", type=hardware_profile, default=None,
                    metavar="{RTX6000,B200_full_ram,B300_full_ram,H100,H200}",
@@ -507,6 +507,9 @@ def load_config():
             f"-archive-puct-{merged['max_buffer_size']}-{merged['topk_children_per_parent']}"
         )
     merged["rollout_prompt_revision"] = UPSTREAM_COMMIT + task_revision
+    if merged["problem"] == "hadamard":
+        from prompts.task.hadamard import PROMPT_REVISION
+        merged["rollout_prompt_revision"] = PROMPT_REVISION + task_revision
     if merged["problem"] == "ac1":
         if resume_dir is None or saved.get("ac1_ttt_rollouts"):
             merged["ac1_ttt_rollouts"] = True
@@ -820,7 +823,7 @@ def load_config():
     if cfg.evaluation_backend != "local" and cfg.problem not in ROUTED_PROBLEMS:
         raise ValueError(f"Remote evaluation supports {sorted(ROUTED_PROBLEMS)}")
     if (cfg.local_eval_workers is None and cfg.evaluation["local"] and not os_scheduled_cpu_evaluation
-            and cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}):
+            and cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard"}):
         _isolated_ac1_cpu_pairs(cfg)
     if cfg.generation_backend == 'vllm' and int(cfg.num_gpus or 0) < 1:
         raise ValueError("vLLM generation requires num_gpus >= 1")

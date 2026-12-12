@@ -801,7 +801,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
             "evaluation_processes_per_cpu": 0,
         }
 
-    paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}
+    paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard"}
     allocations = (_isolated_ac1_cpu_pairs(cfg, max_workers=max(1, rollout_count)) if paired
                    else _isolated_evaluation_cpu_ids(cfg))
     if mixed and not allocations:
@@ -2326,7 +2326,7 @@ def _main(trainer_startup, run_resources):
         evaluation_mode = "dedicated GPU benchmark evaluator"
     elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
-    elif cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising"}:
+    elif cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard"}:
         unit = "CPU" if cfg.eval_cpus == 1 else "CPU pair"
         evaluation_mode = f"isolated, one sandbox per exclusive {unit}"
     else:
@@ -2976,6 +2976,11 @@ def _main(trainer_startup, run_resources):
                     _atomic_write_text(step_dir / "best_code.py", best.code or "")
                     for name in ("best_code.py", "best_score.txt", "best_packing.json", "best_packing.csv"):
                         _atomic_write_bytes(Path(exp_dir) / name, (step_dir / name).read_bytes())
+            if cfg.problem == "hadamard":
+                best = sampler.best_raw_state(maximize=True) or sampler.best_state()
+                if best is not None and best.construction:
+                    problem.export_solution(Path(exp_dir) / f"step{step:02d}", best)
+                    problem.export_solution(exp_dir, best)
             save_step_summary(exp_dir, step, step_summary)
             step_plotter.submit_advantages(step)
             if is_trimul:
@@ -3068,6 +3073,8 @@ def _main(trainer_startup, run_resources):
         print("No valid solution was ever produced.")
         save_final_summary(exp_dir, None, None, None)
     if cfg.problem == "circle_packing" and best is not None and best.construction:
+        problem.export_solution(exp_dir, best)
+    if cfg.problem == "hadamard" and best is not None and best.construction:
         problem.export_solution(exp_dir, best)
     print(f"\nAll outputs saved under: {exp_dir}")
 

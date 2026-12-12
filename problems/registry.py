@@ -6,6 +6,7 @@ Names accepted:
   ac1 | ac2 | ac_inequalities      -> ACInequalities      (problem_type in cfg)
   denoising | single_cell          -> Denoising
   optical_fiber                   -> OpticalFiber
+   hadamard                        -> Hadamard (order 29)
   gpu_mode | kernel | trimul        -> GpuMode             (problem_type in cfg)
        | mla_decode_nvidia
   ahc | algorithm_engineering      -> Not Implemented 
@@ -18,7 +19,7 @@ from __future__ import annotations
 def available_problems():
     return [
         "circle_packing", "erdos", "ac1", "ac2",
-        "denoising", "optical_fiber", "gpu_mode", "ahc",
+        "denoising", "optical_fiber", "hadamard", "gpu_mode", "ahc",
     ]
 
 
@@ -47,6 +48,10 @@ def get_problem(name: str, cfg: dict):
     if key == "optical_fiber":
         from problems.optical_fiber import OpticalFiber
         return OpticalFiber(cfg)
+
+    if key == "hadamard":
+        from problems.hadamard import Hadamard
+        return Hadamard(cfg)
 
     if key in ("gpu_mode", "kernel", "kernel_engineering", "trimul", "mla_decode_nvidia", "mla"):
         from problems.gpu_mode import GpuMode

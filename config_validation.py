@@ -12,8 +12,8 @@ HINGE_MODE = "hinge"
 HINGE_MODES = (HINGE_MODE, "hinge2")
 ADVANTAGE_MODES = ("entropic", *HINGE_MODES)
 PARENT_SELECTION_MODES = ("puct", "uct")
-UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising"})
-ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber"})
+UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising", "hadamard"})
+ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber", "hadamard"})
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
 DEFAULT_RESET_THRESHOLD = 4e-4
 
@@ -60,10 +60,11 @@ COMMON_OPTIONAL_KEYS = frozenset({
 })
 
 CPU_PROBLEMS = frozenset({
-    "circle_packing", "erdos", "ac1", "ac2", "denoising", "optical_fiber",
+    "circle_packing", "erdos", "ac1", "ac2", "denoising", "optical_fiber", "hadamard",
 })
 
 PROBLEM_REQUIRED_KEYS = {
+    "hadamard": frozenset({"eval_cpus"}),
     "optical_fiber": frozenset({"eval_cpus"}),
     "circle_packing": frozenset({
         "num_circles", "eval_cpus",
@@ -82,6 +83,7 @@ PROBLEM_REQUIRED_KEYS = {
 }
 
 PROBLEM_OPTIONAL_KEYS = {
+    "hadamard": frozenset({"target_print"}),
     "optical_fiber": frozenset({"eval_python"}),
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
@@ -266,6 +268,8 @@ def validate_problem_config(
             f"{_label(source)}: advantage_mode must be one of {ADVANTAGE_MODES}")
     validate_hinge2_kappas(data, source=source)
     validate_reset_settings(data, source=source)
+    if problem == "hadamard" and data.get("fail_score", 0.0) != 0.0:
+        raise ValueError(f"{_label(source)}: hadamard requires fail_score=0")
     if "eval_cpus" in data:
         _positive_int(data, "eval_cpus", source)
     if "eval_python" in data and (

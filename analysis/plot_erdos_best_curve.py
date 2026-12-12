@@ -83,6 +83,8 @@ def _run_info(run_dir):
     # Return the display metric and whether larger values are better.
     if problem in ("circle_packing", "circle", "circles"):
         return config, problem, "sum of radii", True
+    if problem == "hadamard":
+        return config, problem, "determinant ratio", True
     if problem in ("erdos", "erdos_min_overlap", "erdos_minimum_overlap"):
         return config, "erdos", "C₅ bound", False
     if problem == "optical_fiber":

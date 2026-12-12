@@ -42,6 +42,7 @@ from config_validation import PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
 
 AC1_CONSTRUCTION_LIMITS = (1_000, 500_000)
 CONSTRUCTION_LIMITS = {
+    "hadamard": (841, 841),
     "ac2": (1_000, 500_000),
     "erdos": (1, 5_000),
 }
