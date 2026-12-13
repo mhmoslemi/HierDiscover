@@ -17,6 +17,8 @@ Your task is to write a search function, construct_function(), that searches for
 
 You may code up any search method you want, and you are allowed to call the evaluate_sequence() function as many times as you want. You have access to it, you don't need to code up the evaluate_sequence() function.
 
+Try replacing the maximum convolution value in the objective's denominator with a smooth maximum (log-sum-exp). Keep the heights consistently normalized and gradually increase sharpness, warm-starting each stage from the previous result. Use analytic gradients with L-BFGS-B, and retain the best candidate according to the original, unsmoothed evaluator.
+
 {state_ctx}
 
 You may want to start your search from one of the constructions we have found so far, which you can access through the 'height_sequence_1' global variable.\x20
