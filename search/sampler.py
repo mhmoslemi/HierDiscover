@@ -58,8 +58,14 @@ def parent_selection_mode(config):
     return mode.lower()
 
 
-def make_sampler(*, parent_selection="puct", **kwargs):
+def make_sampler(*, parent_selection="puct", hadamard_diverse_parents=0, **kwargs):
     mode = parent_selection_mode({"parent_selection": parent_selection})
+    if hadamard_diverse_parents:
+        if kwargs.get("problem_name") != "hadamard":
+            raise ValueError("Diverse Hadamard parents are only available for hadamard")
+        from search.hadamard import HadamardDiverseSampler
+        return HadamardDiverseSampler(diverse_parents=hadamard_diverse_parents,
+                                      use_uct=(mode == "uct"), **kwargs)
     return PUCTSampler(use_uct=(mode == "uct"), **kwargs)
 
 
@@ -545,6 +551,8 @@ class PUCTSampler:
         """Restore a snapshot produced by :meth:`state_dict`."""
         if not isinstance(payload, dict) or payload.get("version") != 1:
             raise ValueError("unsupported or invalid sampler checkpoint")
+        if payload.get("hadamard_diverse_parents", 0) != getattr(self, "diverse_parents", 0):
+            raise ValueError("Hadamard diversity setting differs from the sampler checkpoint")
         if bool(payload.get("ac1_archive")) != self.ac1_archive:
             raise ValueError("sampler checkpoint uses different AC1 archive scoring rules")
         archive_problem = payload.get("archive_problem")

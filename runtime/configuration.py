@@ -434,6 +434,7 @@ def load_config():
             "gpt_oss_shared_lora", "ac1_reward_version", "ac1_archive_seed",
             "ac1_ttt_rollouts", "rollout_prompt_revision", "evaluation_remotes",
             "trimul_reward_points", "erdos_reward_anchors",
+            "hadamard_failure_feedback", "hadamard_diverse_parents",
         }
         saved_options = {key: value for key, value in saved.items() if key in resume_keys}
         profile_explicit_keys.update(saved_options)
@@ -441,6 +442,11 @@ def load_config():
         merged["context_short"] = saved.get("context_short", False)
         merged["reset"] = saved.get("reset", False)
         merged["reset_threshold"] = saved.get("reset_threshold", DEFAULT_RESET_THRESHOLD)
+        if merged.get("problem") == "hadamard":
+            for key, default in (("hadamard_failure_feedback", False), ("hadamard_diverse_parents", 0)):
+                if key in ydict and ydict[key] != saved.get(key, default):
+                    raise ValueError(f"{key} differs from the saved run; start a fresh Hadamard experiment")
+                merged[key] = saved.get(key, default)
         # Older checkpoints must not inherit a new preset's seed resolutions.
         if merged.get("problem") == "erdos":
             merged["seed_min_points"] = saved.get("seed_min_points", 40)
@@ -510,6 +516,10 @@ def load_config():
     if merged["problem"] == "hadamard":
         from prompts.task.hadamard import PROMPT_REVISION
         merged["rollout_prompt_revision"] = PROMPT_REVISION + task_revision
+        if merged.get("hadamard_failure_feedback"):
+            merged["rollout_prompt_revision"] += "-feedback4-top5-v1"
+        if merged.get("hadamard_diverse_parents", 0):
+            merged["rollout_prompt_revision"] += f"-diverse{merged['hadamard_diverse_parents']}-v1"
     if merged["problem"] == "ac1":
         if resume_dir is None or saved.get("ac1_ttt_rollouts"):
             merged["ac1_ttt_rollouts"] = True

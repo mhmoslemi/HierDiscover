@@ -1014,6 +1014,8 @@ def _parent_rollout_fields(parent, pick_info, sampler_type):
         "parent_prior": float(pick_info["P"]) if pick_info.get("P") is not None else None,
         "parent_exploration_bonus": float(pick_info["bonus"]) if pick_info.get("bonus") is not None else None,
         "parent_selection_score": float(pick_info["score"]) if pick_info.get("score") is not None else None,
+        **{key: pick_info[key] for key in ("hadamard_parent_role", "hadamard_new_correlation_signature")
+           if key in pick_info},
     }
 
 
@@ -1227,6 +1229,12 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     # ----- BUILD PROMPTS (one per parent/group) -----
     parent_ctxs = []
     base_messages = []
+
+    if (getattr(cfg, "problem", "") == "hadamard"
+            and getattr(cfg, "hadamard_failure_feedback", False) and not local_replay):
+        feedback = problem.prepare_step_feedback(exp_dir, step_idx)
+        print(f"[step {step_idx}] Hadamard feedback: {len(feedback['failure_patterns'])} patterns "
+              f"from {feedback['total_trials']} earlier trials", flush=True)
 
     for parent in parents:
         if not admit_on_evaluation:
@@ -2522,6 +2530,7 @@ def _main(trainer_startup, run_resources):
         ac1_ttt_rollouts=ac1_ttt_rollouts,
         seed_timestep=-1 if cfg.problem in UPSTREAM_ARCHIVE_PROBLEMS else 0,
         problem_name=cfg.problem,
+        hadamard_diverse_parents=getattr(cfg, "hadamard_diverse_parents", 0),
     )
     if resume_payload is not None:
         sampler.load_state_dict(

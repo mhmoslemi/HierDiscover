@@ -273,10 +273,12 @@ def test_checkpoint_metadata_and_export_preserve_matrix(reference, tmp_path):
     assert replay["ok"] and problem.score(replay["value"], "").raw_score == REFERENCE_SCORE
 
 
-def test_config_uses_hinge_launcher_and_supports_remote_opt_in(monkeypatch):
+@pytest.mark.parametrize("preset,diverse", [("hadamard", 0), ("hadamard_explore", 2)])
+def test_config_uses_hinge_launcher_and_supports_remote_opt_in(monkeypatch, tmp_path, preset, diverse):
     from runtime import configuration, gpu_runtime
 
-    config = yaml.safe_load((ROOT / "configs/hadamard.yaml").read_text())
+    config_path = ROOT / "configs" / f"{preset}.yaml"
+    config = yaml.safe_load(config_path.read_text())
     validate_problem_config(config)
     assert "advantage_mode" not in config  # Like AC1/AC2, the launcher selects hinge.
     assert config["evaluation"] == {"local": True, "nibi": [], "vulcan": []}
@@ -290,13 +292,117 @@ def test_config_uses_hinge_launcher_and_supports_remote_opt_in(monkeypatch):
     monkeypatch.setattr(gpu_runtime, "query_gpu_memory", lambda: {})
     monkeypatch.setattr(gpu_runtime, "detect_attention_heads", lambda _: 64)
     monkeypatch.setattr(configuration, "local_checkpoint", lambda name, _: name)
-    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(ROOT / "configs/hadamard.yaml")])
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(config_path)])
     cfg, _ = configuration.load_config()
     assert cfg.advantage_mode == "hinge" and cfg.eval_cpus == 2
     assert (cfg.num_steps, cfg.groups_per_step, cfg.group_size, cfg.local_eval_workers) == (100, 8, 24, 60)
     assert cfg.context_short is True and cfg.hinge2_kappa_below == 0.7
     assert cfg.sandbox_timeout_s == config["sandbox_timeout_s"] and cfg.evaluation_backend == "local"
     assert cfg.rollout_prompt_revision.startswith(task.PROMPT_REVISION)
+    assert getattr(cfg, "hadamard_diverse_parents", 0) == diverse
+    assert ("feedback4-top5-v1-diverse2-v1" in cfg.rollout_prompt_revision) == bool(diverse)
+    # Saved experimental settings survive resume even with the baseline YAML.
+    (tmp_path / "config.json").write_text(json.dumps(vars(cfg)))
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(ROOT / "configs/hadamard.yaml"),
+                                      "--resume", str(tmp_path)])
+    resumed, _ = configuration.load_config()
+    assert getattr(resumed, "hadamard_diverse_parents", 0) == diverse
+    if not diverse:
+        monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(ROOT / "configs/hadamard_explore.yaml"),
+                                          "--resume", str(tmp_path)])
+        with pytest.raises(ValueError, match="fresh Hadamard experiment"):
+            configuration.load_config()
+
+
+def test_experiment_is_hadamard_only_and_preserves_baseline_preset():
+    baseline = yaml.safe_load((ROOT / "configs/hadamard.yaml").read_text())
+    experiment = yaml.safe_load((ROOT / "configs/hadamard_explore.yaml").read_text())
+    assert experiment.pop("hadamard_failure_feedback") is True
+    assert experiment.pop("hadamard_diverse_parents") == 2
+    assert experiment == baseline
+    for problem in ("ac1", "ac2", "erdos", "circle_packing", "denoising", "optical_fiber"):
+        for key, value in (("hadamard_failure_feedback", True), ("hadamard_diverse_parents", 2)):
+            with pytest.raises(ValueError, match="not valid"):
+                validate_problem_config({"problem": problem, key: value}, require_complete=False)
+    for value in (-1, True, 2.5, 8):
+        with pytest.raises(ValueError, match="hadamard_diverse_parents"):
+            validate_problem_config({**baseline, "hadamard_diverse_parents": value})
+
+
+def test_failure_feedback_uses_only_previous_completed_steps_and_freezes_on_resume(tmp_path):
+    error = "run_failed: choice() got an unexpected keyword argument 'dtype'"
+    for step in range(7):
+        folder = tmp_path / f"step{step:02d}"
+        folder.mkdir()
+        (folder / f"step{step:02d}.summary.json").write_text(json.dumps(
+            {"completed": step != 4, "planned_rollouts": 4}))
+        for index in range(4):
+            result = {"valid": index == 3, "failure_kind": "code", "msg": error if index < 2 else f"error step {step}"}
+            (folder / f"step{step:02d}_group00_rollout{index:03d}.meta.json").write_text(json.dumps(result))
+    baseline = get_problem("hadamard", {})
+    assert baseline.prepare_step_feedback(tmp_path, 5) is None
+    experiment = get_problem("hadamard", {"hadamard_failure_feedback": True})
+    assert experiment.prepare_step_feedback(tmp_path, 0)["failure_patterns"] == {}
+    payload = experiment.prepare_step_feedback(tmp_path, 5)
+    assert payload["source_steps"] == [1, 2, 3]
+    assert payload["total_trials"] == 12
+    assert payload["failure_patterns"][error] == 0.5
+    assert not any("step 0" in e or "step 4" in e or "step 5" in e for e in payload["failure_patterns"])
+    parent = ParentContext(code=task.SEED_PROGRAM, raw_score=.14327485380116958)
+    prompt = experiment.build_prompt(parent)[0]["content"]
+    assert "[FAILURE PATTERNS] (common errors to avoid)" in prompt
+    assert f"  - {error}: 50.0%" in prompt
+    from prompts.task.hadamard_simpletes_templates import FAILURE_PATTERNS_TEMPLATE
+    feedback = FAILURE_PATTERNS_TEMPLATE.format(failure_lines="\n".join(
+        f"  - {e}: {f * 100:.1f}%" for e, f in payload["failure_patterns"].items()))
+    assert prompt.replace(feedback, "") == baseline.build_prompt(parent)[0]["content"]
+    # On resume the persisted inputs remain stable, even if source files move.
+    shutil.rmtree(tmp_path / "step01")
+    resumed = get_problem("hadamard", {"hadamard_failure_feedback": True})
+    assert resumed.prepare_step_feedback(tmp_path, 5) == payload
+    assert resumed.build_prompt(parent)[0]["content"] == prompt
+
+
+def test_diverse_picker_retains_six_strong_and_two_new_structures(reference, tmp_path):
+    from search.hadamard import correlation_signature
+    from experiment_io import save_parent_selections
+    from orchestrator import _parent_rollout_fields
+
+    seeds = [SeedState(code=task.SEED_PROGRAM, value=.143, raw_score=.143,
+                       construction=reference.ravel().tolist()) for _ in range(8)]
+    baseline = make_sampler(num_seeds=8, problem_name="hadamard", seed_states=seeds)
+    experiment = make_sampler(num_seeds=8, problem_name="hadamard", hadamard_diverse_parents=2)
+    experiment.load_state_dict({**baseline.state_dict(), "hadamard_diverse_parents": 2})
+    assert [s.id for s in experiment.sample_states(8)] == [s.id for s in baseline.sample_states(8)]
+    rng = np.random.default_rng(123)
+    states = []
+    for index in range(12):
+        matrix = reference.copy()
+        matrix[index] *= -1
+        states.append(State.make(10, .92, f"strong {index}", raw_score=.92, construction=matrix.ravel().tolist()))
+    for index in range(2):
+        matrix = rng.choice([-1, 1], size=(29, 29))
+        states.append(State.make(index, .6 + index / 10, f"explore {index}", raw_score=.6 + index / 10,
+                                 construction=matrix.ravel().tolist()))
+    baseline._states.extend(states)
+    experiment.load_state_dict({**baseline.state_dict(), "hadamard_diverse_parents": 2})
+    expected_strong = baseline.sample_states(6)
+    picks = experiment.sample_states(8)
+    assert [s.id for s in picks[:6]] == [s.id for s in expected_strong]
+    assert len({s.id for s in picks}) == 8
+    assert {s.code for s in picks[6:]} == {"explore 0", "explore 1"}
+    assert len({correlation_signature(s) for s in picks}) == 3
+    assert [i["hadamard_parent_role"] for i in experiment.last_picks_info] == ["strong"] * 6 + ["diverse"] * 2
+    restored = make_sampler(num_seeds=8, problem_name="hadamard", hadamard_diverse_parents=2)
+    restored.load_state_dict(experiment.state_dict())
+    assert [s.id for s in restored.sample_states(8)] == [s.id for s in picks]
+    with pytest.raises(ValueError, match="diversity setting"):
+        baseline.load_state_dict(experiment.state_dict())
+    path = save_parent_selections(tmp_path, 11, type(experiment).__name__, picks, experiment.last_picks_info)
+    records = json.loads(path.read_text())["parents"]
+    assert records[6]["hadamard_parent_role"] == "diverse"
+    assert records[6]["hadamard_new_correlation_signature"] is True
+    assert _parent_rollout_fields(picks[6], experiment.last_picks_info[6], type(experiment).__name__)["hadamard_parent_role"] == "diverse"
 
 
 def test_hadamard_workers_receive_four_cpu_groups(monkeypatch):
@@ -359,5 +465,27 @@ def test_launcher_selects_only_hadamard_hinge(tmp_path):
     env.pop("TTT_CONFIG", None)
     args = subprocess.check_output(["sh", str(launcher), "--num-steps", "2"], env=env, text=True).splitlines()
     assert args[args.index("--config") + 1] == "configs/hadamard.yaml"
+    assert args[args.index("--advantage-mode") + 1] == "hinge"
+    assert args[-2:] == ["--num-steps", "2"]
+
+
+def test_experimental_b300_launcher_forwards_presets_and_overrides(tmp_path):
+    directory = tmp_path / "run-commands/hadamard"
+    directory.mkdir(parents=True)
+    for name in ("hinge-explore-b300.sh", "hinge-b300.sh", "hinge.sh"):
+        shutil.copy2(ROOT / "run-commands/hadamard" / name, directory / name)
+    fake = tmp_path / "bin/python3"
+    fake.parent.mkdir()
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$AVAILABLE_GPUS" "$@"\n')
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": str(fake.parent) + os.pathsep + os.environ["PATH"]}
+    for key in ("TTT_CONFIG", "AVAILABLE_GPUS"):
+        env.pop(key, None)
+    args = subprocess.check_output(["sh", str(directory / "hinge-explore-b300.sh"),
+                                    "--num-steps", "2"], env=env, text=True).splitlines()
+    assert args[0] == "0,1"
+    assert args[args.index("--config") + 1] == "configs/hadamard_explore.yaml"
+    assert args[args.index("--hardware-profile") + 1] == "B300_full_ram"
+    assert args[args.index("--coder-model-name") + 1] == "/home/mhm/models/gpt-oss-120b"
     assert args[args.index("--advantage-mode") + 1] == "hinge"
     assert args[-2:] == ["--num-steps", "2"]

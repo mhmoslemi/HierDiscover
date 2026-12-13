@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
@@ -30,6 +31,51 @@ class Hadamard(Problem):
         # Retain the requested thread budget on H100 and remote workers too.
         self.sandbox_max_cpus = self.eval_cpus
         self._seed_result = None
+        self.failure_patterns = {}
+
+    def prepare_step_feedback(self, directory, step):
+        """Freeze feedback from the previous four completed steps, also on resume."""
+        if not self.cfg.get("hadamard_failure_feedback", False):
+            return None
+        from experiment_io import _atomic_write_text
+
+        directory = Path(directory)
+        path = directory / f"step{step:02d}" / f"step{step:02d}.hadamard-feedback.json"
+        if path.exists():
+            payload = json.loads(path.read_text())
+            if payload.get("version") != 1 or payload.get("step") != step:
+                raise ValueError(f"Invalid Hadamard feedback snapshot: {path}")
+        else:
+            counts, total, steps = Counter(), 0, []
+            for previous in range(max(0, step - 4), step):
+                folder = directory / f"step{previous:02d}"
+                summary = folder / f"step{previous:02d}.summary.json"
+                if not summary.exists():
+                    continue
+                status = json.loads(summary.read_text())
+                if not status.get("completed"):
+                    continue
+                files = sorted(folder.glob(f"step{previous:02d}_group*_rollout*.meta.json"))
+                if not files or len(files) != status.get("planned_rollouts", len(files)):
+                    raise ValueError(f"Completed Hadamard step {previous} is missing rollout metadata for feedback")
+                steps.append(previous)
+                for file in files:
+                    result = json.loads(file.read_text())
+                    total += 1
+                    if result.get("valid") or result.get("failure_kind") == "infrastructure":
+                        continue
+                    # Keep feedback bounded and deterministic. Frequencies use
+                    # all trials, as in SimpleTES, rather than only failures.
+                    error = " ".join(str(result.get("msg") or "invalid output").split())[:240]
+                    counts[error] += 1
+            top = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:5]
+            payload = {"version": 1, "step": step, "source_steps": steps,
+                       "total_trials": total, "failure_counts": dict(top),
+                       "failure_patterns": {error: count / total for error, count in top}}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+        self.failure_patterns = payload["failure_patterns"]
+        return payload
 
     def build_prompt(self, parent: ParentContext):
         metrics = {key: parent.metrics[key] for key in task.METRIC_KEYS if key in parent.metrics}
@@ -41,7 +87,8 @@ class Hadamard(Problem):
             metrics = {key: measured.metrics[key] for key in task.METRIC_KEYS
                        if key in measured.metrics}
         return [{"role": "user", "content": task.build_prompt(
-            parent.code, parent.raw_score, metrics, float(self.cfg["sandbox_timeout_s"]))}]
+            parent.code, parent.raw_score, metrics, float(self.cfg["sandbox_timeout_s"]),
+            failure_patterns=self.failure_patterns if self.cfg.get("hadamard_failure_feedback", False) else None)}]
 
     def preprocess(self, code, parent):
         return task.complete_program(code)

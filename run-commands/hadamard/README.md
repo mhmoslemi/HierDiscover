@@ -17,6 +17,38 @@ This defaults to GPUs `0,1`, `B300_full_ram`, and
 `AVAILABLE_GPUS=4,5 sh run-commands/hadamard/hinge-b300.sh`.
 Additional CLI arguments are forwarded to the existing hinge launcher.
 
+For the **Hadamard-only exploration experiment**, start a fresh run with:
+
+```sh
+sh run-commands/hadamard/hinge-explore-b300.sh
+```
+
+This selects `configs/hadamard_explore.yaml`, which matches the original preset
+except for `hadamard_failure_feedback: true` and `hadamard_diverse_parents: 2`.
+The original `hinge-b300.sh` and `configs/hadamard.yaml` retain baseline behavior.
+The experiment keeps the same task text, initial seed, scoring, hinge loss, 100
+steps, 8 parents, 24 children, 60 workers, 2 CPUs per evaluation, and 500-second limit.
+
+After initialization, six parents follow the existing PUCT selection. Two slots
+prefer unseen absolute row/column Gram-matrix histograms, then unrelated branches,
+fewer previous expansions, and higher scores. The histograms are a cheap
+structural proxy, not a full matrix-equivalence test. Exploration slots may select
+ancestors blocked by the normal picker, allowing earlier branches to be revisited.
+Initialization still selects the original eight seed roots without diversification.
+
+The upstream failure-pattern section receives the five most frequent errors from
+the previous four completed steps, with frequencies measured over all trials.
+Feedback is empty at step 0. The input window and counts are saved in each
+`stepNN/stepNN.hadamard-feedback.json`; selection roles and structural-novelty flags
+are saved in parent selections and rollout metadata. Feedback snapshots are reused
+on interrupted-step resume. Prompt revisions identify both experimental options.
+
+Resume this experiment with the same launcher plus `--resume runs/hadamard-hinge-...`.
+Switching an existing baseline run to the experimental settings is rejected so
+the comparison starts from the same original seed. The experiment changes both
+feedback and selection together; its results alone cannot attribute a gain to
+one of those changes. No other benchmark accepts these two configuration keys.
+
 Choose free GPUs on your machine. The launcher uses `configs/hadamard.yaml`,
 GPT-OSS-120B, and the existing `hinge` objective. It supports the usual CLI
 overrides, for example `--hardware-profile B300_full_ram`,

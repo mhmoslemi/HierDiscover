@@ -430,6 +430,8 @@ def save_parent_selections(exp_dir: Path, step: int, sampler_type: str,
                                   if info.get("bonus") is not None else None),
             "selection_score": (float(info["score"])
                                 if info.get("score") is not None else None),
+            **{key: info[key] for key in ("hadamard_parent_role", "hadamard_new_correlation_signature")
+               if key in info},
         })
         if parent.is_seed and (getattr(rollout_config, "ac1_ttt_rollouts", False)
                                or getattr(rollout_config, "problem", None) == "ac2"):

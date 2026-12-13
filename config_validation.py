@@ -83,7 +83,7 @@ PROBLEM_REQUIRED_KEYS = {
 }
 
 PROBLEM_OPTIONAL_KEYS = {
-    "hadamard": frozenset({"target_print"}),
+    "hadamard": frozenset({"target_print", "hadamard_failure_feedback", "hadamard_diverse_parents"}),
     "optical_fiber": frozenset({"eval_python"}),
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
@@ -99,6 +99,8 @@ PROBLEM_OPTIONAL_KEYS = {
 # partial external config. This catches exactly the copy/paste failure that put
 # num_circles in every preset.
 EXCLUSIVE_KEY_OWNERS = {
+    "hadamard_failure_feedback": frozenset({"hadamard"}),
+    "hadamard_diverse_parents": frozenset({"hadamard"}),
     "dataset": frozenset({"denoising"}),
     "num_circles": frozenset({"circle_packing"}),
     "degenerate_threshold": frozenset({"circle_packing"}),
@@ -202,6 +204,15 @@ def validate_problem_config(
             raise ValueError(
                 f"{_label(source)}: {key} is not valid for problem={problem}"
             )
+
+    if "hadamard_failure_feedback" in data and not isinstance(data["hadamard_failure_feedback"], bool):
+        raise ValueError("hadamard_failure_feedback must be true or false")
+    if "hadamard_diverse_parents" in data:
+        count = data["hadamard_diverse_parents"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("hadamard_diverse_parents must be a nonnegative integer")
+        if "groups_per_step" in data and count >= data["groups_per_step"]:
+            raise ValueError("hadamard_diverse_parents must leave at least one regular parent")
 
     required = COMMON_REQUIRED_KEYS | PROBLEM_REQUIRED_KEYS[problem]
     allowed = required | COMMON_OPTIONAL_KEYS | PROBLEM_OPTIONAL_KEYS[problem]
