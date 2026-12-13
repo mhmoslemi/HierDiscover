@@ -1,44 +1,47 @@
-"""Upstream TTT-Discover task for AC2."""
+"""AC2 guidance for iterative refinement of archived constructions."""
 
 
 TARGET = 0.97
 
 
-TASK_PROMPT = """'Act as an expert software developer and inequality specialist specializing in creating step functions with certain properties.
+TASK_PROMPT = """Write a numerical search program that improves a nonnegative step function for the second autocorrelation inequality (AC2). Higher scores are better. Your program must define construct_function() and return a plain list of finite nonnegative Python floats.
 
-Your task is to generate the sequence of non-negative heights of a step functions, that maximizes the following evaluation function:
+The authoritative score is:
 
 ```python
 {evaluator}
 ```
 
-{literature}
-Your task is to write a search function, construct_function(), that searches for the best sequence of coefficients. Your function will have 1000 seconds to run, and after that it has to have returned the best sequence it found. If after 1000 seconds it has not returned anything, it will be terminated with negative infinity points. All numbers in your sequence have to be positive or zero. Larger sequences with 1000s of items often have better attack surface, but too large sequences with 100s of thousands of items may be too slow to search.
-
-You may code up any search method you want, and you are allowed to call the evaluate_sequence() function as many times as you want. You have access to it, you don't need to code up the evaluate_sequence() function.
-
-Try replacing the maximum convolution value in the objective's denominator with a smooth maximum (log-sum-exp). Keep the heights consistently normalized and gradually increase sharpness, warm-starting each stage from the previous result. Use analytic gradients with L-BFGS-B, and retain the best candidate according to the original, unsmoothed evaluator.
+{runtime_guidance}
 
 {state_ctx}
 
-You may want to start your search from one of the constructions we have found so far, which you can access through the 'height_sequence_1' global variable.\x20
-However, you are encouraged to explore solutions that use other starting points to prevent getting stuck in a local minimum.
+This is one step in an iterative search. When a parent construction exists, its heights are supplied at execution time as the NumPy array height_sequence_1 (check with globals().get('height_sequence_1')). Copy and score them first, preserve them as the fallback, and initially refine at their existing resolution. If absent, refine a small set of feasible structured initializations and keep the best. The previous program and output are evidence of what has already been tried; use them to choose the next useful refinement. You do not need to invent a different optimizer each iteration. A target score is a reference, not a reason to stop searching before the deadline.
 
-Reason about how you could further improve this construction.
-Ideally, try to do something different than the above algorithm. Could be using different algorithmic ideas, adjusting your heuristics, adjusting / sweeping your hyperparemeters, etc.\x20
-Unless you make a meaningful improvement, you will not be rewarded, if you are stuck you should think about how to get unstuck.
+{literature}
+
+Include or adapt the following numerical helper in your program; it is reference code, not an automatically imported function. Its third return value is the unsmoothed score. Keep the supplied value and gradient consistent if you change the objective.
+
+{numerical_kernel}
+
+Implementation order:
+1. Establish the parent score and a safe return checkpoint. Use the FFT formula for frequent scoring; compare it with evaluate_sequence on a short sequence as a cheap consistency check. The authoritative evaluator uses direct convolution and is unsuitable for every large-scale optimizer step.
+2. Refine with scipy.optimize.minimize(method='L-BFGS-B', jac=True), using nonnegative height bounds and the supplied kernel with task='ac2'. Write a top-level objective wrapper that checks the deadline, records a copy whenever true_score improves, and returns only (loss, gradient) to SciPy. Checkpoints must include objective evaluations during line search, not just the final optimizer result.
+3. Continue through progressively sharper smooth maxima, warm-starting each stage. Keep the best actual score separately from the current smooth objective. Reserve time to return the checkpoint even if a stage stalls or the deadline interrupts optimization.
+4. After a measured stall, attempt one targeted perturbation or affordable structural change, refine it, and compare its true score with the incumbent. For a weak or nearly uniform parent, allow a small number of structured alternatives and refine the most promising; avoid spending most of the run enumerating unrelated seed families.
+
+Aim to produce a reliable improvement over the supplied parent. Use the established numerical backbone first, then improve continuation, support exploration, or resolution choices based on measured results.
 
 Rules:
 - You must define the `construct_function` function as this is what will be invoked.
 - You can use scientific libraries like scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math.
-- You can use up to 2 CPUs.
 - Make all helper functions top level and have no closures from function nesting. Don't use any lambda functions.
 - No filesystem or network IO.
-- Do not import evaluate_sequence yourself. Assume it will already be imported and can be directly invoked. Do not import height_sequence_1 yourself; it will already be available.
-- **Print statements**: Use `print()` to log progress, intermediate bounds, timing info, etc. Your output will be shown back to you.
+- Do not import evaluate_sequence yourself. Assume it will already be imported and can be directly invoked. Do not import height_sequence_1; it is injected when a parent construction exists.
+- Print useful progress. End with one compact summary containing baseline score, best score, gain, sequence length, elapsed time, and the change that helped; print scores to 12 decimal places. The next iteration only receives the final portion of stdout.
 - Include a short docstring at the top summarizing your algorithm.
 
-Make sure to think and return the final program between ```python and ```."""
+Return the complete program between ```python and ```."""
 
 
 EVALUATOR = '''
@@ -103,42 +106,20 @@ def evaluate_sequence(sequence: list[float]) -> float:
 '''
 
 
-LITERATURE = r"""A previous state of the art used the following approach. You can use it as inspiration, but you are not required to use it, and you are encoraged to explore.
-```latex
-Their procedure is a coarse-to-fine optimization of the score. It starts with a stochastic global search that repeatedly perturbs the current best candidate and keeps the perturbation whenever it improves (Q), with the perturbation scale gradually reduced over time. Once a good basin is found, they switch to a deterministic local improvement step, performing projected gradient ascent (move in the gradient direction and project back to the feasible region). To reach higher resolution, they lift a good low-resolution solution to a higher-dimensional one by simply repeating its entries and then rerun the local refinement. Iterating this explore–refine–upscale cycle yields their final high-resolution maximizer and the improved lower bound.
-```"""
+LITERATURE = r"""Recommended numerical backbone, based on successful published AC2 refinements:
 
+For heights a, compute the full linear autoconvolution c = a*a with zero-padded FFTs. The exact evaluator-equivalent ratio is
+    C = (2*sum(c*c) + sum(c[:-1]*c[1:])) / (3*sum(c)*max(c)).
+The adjacent-product term is essential: it comes from integrating the square of the piecewise-linear convolution with zero endpoints.
 
-# LITERATURE = r"""
-# One promising approach is to build the height sequence from short blocks
-# whose self-convolution has flat regions. This is inspired by Crmaric,
-# Kovac, and Rupcic, who proved that scores arbitrarily
-# close to 1 are possible. Their construction suggests the following
-# starting point for an iterative search.
+Use q = 2*n*c/sum(a)**2 to remove amplitude scale before choosing smooth-max sharpness. Let M_beta(q) = max(q) + log(sum(exp(beta*(q-max(q)))))/beta. Define A = (2*sum(q*q) + sum(q[:-1]*q[1:]))/3 and B_beta = sum(q)*M_beta(q). First maximize A/B_beta with analytic gradients and L-BFGS-B. The helper returns its negative for minimization, includes the derivative of the normalization, and separately reports the true ratio with max(q).
 
-# Define u[0] = 1 and u[j+1] = u[j] * (2*j+1)/(2*j+2). Make block i
-# a list of i+1 heights, with block_i[h] = u[h] * u[i-h] for h=0,...,i.
-# Choose a small K, set B = 2*K+2, and place blocks 0 through K at offsets
-# 0, B, 2*B, ..., K*B in an otherwise zero sequence. This layout gives you
-# a useful check: for every s <= K, the self-convolution has s+1 consecutive
-# values equal to 1 starting at index s*B. Beyond that point the plateaus
-# are incomplete. Improving that part of the convolution while preserving
-# the good plateaus is one concrete direction to explore.
+Increase beta geometrically across warm-started stages; a lower beta is useful for a weak parent, while a mature construction needs much sharper treatment of its many nearly tied peaks. The smooth maximum overestimates the hard maximum by at most log(2*n-1)/beta. Choose the schedule using that scale, actual score progress, and the remaining runtime. Do not decrease beta while calling the stage a sharper approximation, and do not jump immediately to an extremely sharp objective from a poor starting point.
 
-# Start by scoring both this construction and height_sequence_1. Use the
-# better sequence as the incumbent and keep the other as an alternative
-# starting point. In each round, try a change to the structure, then refine
-# the heights and compare against the incumbent using the exact score. For
-# example, vary the block weights to reduce the mass on incomplete plateaus,
-# shift groups of blocks together, or add a block where it could extend a
-# plateau. Changing one feature at a time makes it easier to see which idea
-# helped. If height refinement stalls, try a different layout or starting
-# point.
+As an additional refinement, use normalized Dinkelbach stages: set lam to the current true ratio, maximize A - lam*B_beta with L-BFGS-B, then update lam from the refined true ratio and repeat while useful. Call the helper with this lam; it returns the negative objective. Keep q normalized inside every evaluation. Optimizing the unnormalized homogeneous difference can encourage amplitude explosion or collapse. Preserve the best true-ratio checkpoint across both successful and unsuccessful stages.
 
-# Use previous runs to decide what to try next. Print the baseline score,
-# the best score, and the specific change that produced the gain. If a
-# promising change failed, record what happened to the convolution: did
-# it create a higher peak, break an existing plateau, or leave too much
-# mass at intermediate heights? Use that observation to propose the next
-# experiment. You are encouraged to improve or replace this strategy.
-# """
+Good constructions often have a sparse, comb-like pattern of heights, with autoconvolution values near zero or near a common upper plateau. Preserve useful support structure while refining amplitudes. Do not force the entire convolution to a constant, impose symmetry, or smooth away its oscillations. Avoid unrelated auxiliary penalties; any deliberate modified objective must have its matching derivative and must demonstrate a gain in the original score.
+
+When refinement stalls, try a small perturbation followed by the same optimizer. Allow selected zero heights to become positive when exploring support: direct nonnegative height bounds permit this, whereas a=w*w has zero gradient at w=0 and multiplicative noise cannot activate zeros. Retain the original candidate until the perturbed branch proves better. A small extrapolation of a successful update is another optional branch, not an assumed improvement.
+
+If affordable within the runtime and archive limits, np.repeat(a, 2) preserves the starting score and provides more degrees of freedom. AC2 also permits score-preserving zero padding, followed by controlled activation and refinement of the added cells. Growth is conditional on stagnation and available refinement time; do not automatically grow every iteration or copy a published million-cell resolution into this pipeline. Do not linearly interpolate or downsample the incumbent as the default starting point. These methods refine a good construction; weak parents may still need bounded exploration of a different support pattern."""

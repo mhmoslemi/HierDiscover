@@ -123,16 +123,42 @@ class ACInequalities(Problem):
 
     # ------------------------------------------------------------------
     def build_prompt(self, parent: ParentContext) -> List[dict]:
+        from search.sampler import AC1_CONSTRUCTION_LIMITS, CONSTRUCTION_LIMITS
+
         task = ac1 if self.problem_type == "ac1" else ac2
         state_ctx = render_state_context(
-            self.metric_name, task.TARGET, parent, maximize=self.maximize,
-            # TTT always says "higher" in current-score feedback, including AC1.
-            current_value_direction="higher",
+            self.metric_name, self.target, parent, maximize=self.maximize,
+            score_precision=12,
         )
         if parent.construction is not None and len(parent.construction):
             state_ctx += ac_common.CONSTRUCTION_LENGTH.format(size=len(parent.construction))
+        ac1_archive = self.problem_type == "ac1" and (
+            self.cfg.get("ac1_ttt_rollouts") or self.cfg.get("ac1_archive_seed") is not None)
+        limits = AC1_CONSTRUCTION_LIMITS if ac1_archive else CONSTRUCTION_LIMITS.get(self.problem_type)
+        if limits is not None:
+            low, high = limits
+            length_guidance = (
+                f"Only constructions with {low:,} to {high:,} heights are eligible as future "
+                "archive parents. Keep returned candidates in that range; a scored result "
+                "outside it cannot carry this search forward. In particular, do not grow "
+                "past the upper limit by automatically doubling the length.")
+        else:
+            length_guidance = (
+                "This archive mode has no construction-length filter. Preserve the parent's "
+                "resolution initially and increase it only if there is time to optimize and "
+                "verify the larger vector. Hundreds of thousands of heights can be expensive "
+                "on the available CPUs; size alone is not an improvement.")
+        budget_s = self.budget_s
+        sandbox_timeout_s = self.cfg.get("sandbox_timeout_s")
+        if sandbox_timeout_s is not None:
+            budget_s = min(budget_s, float(sandbox_timeout_s))
+        runtime_guidance = ac_common.RUNTIME_GUIDANCE.format(
+            budget_s=budget_s, max_cpus=self.sandbox_max_cpus,
+            length_guidance=length_guidance,
+        )
         return [{"role": "user", "content": task.TASK_PROMPT.format(
             evaluator=task.EVALUATOR, literature=task.LITERATURE, state_ctx=state_ctx,
+            numerical_kernel=ac_common.NUMERICAL_KERNEL, runtime_guidance=runtime_guidance,
         )}]
 
     # ------------------------------------------------------------------
