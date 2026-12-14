@@ -7,6 +7,9 @@ sh run-commands/ac1-ac2-hadamard-b300.sh --dry-run
 sh run-commands/ac1-ac2-hadamard-b300.sh
 ```
 
+Change `EVAL_WORKERS=75` near the top of the shell runner to set the total shared
+worker count. A command-line `--workers N` overrides that setting for one launch.
+
 The default deployment runs AC1 on GPUs **0,1**, AC2 on **2,3**, and Hadamard on
 **4,5**. Each job has its own vLLM engines, trainer, adapters, archive, checkpoints,
 supervisor, logs, temporary files, and compilation caches. All three submit to
