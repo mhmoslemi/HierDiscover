@@ -227,8 +227,21 @@ def test_recovery_resources_and_next_batch(tmp_path, monkeypatch, batch):
     saved = json.loads((tmp_path / 'config.json').read_text())
     saved.update(available_gpu_ids='0,1,2,3', training_gpu_ids='0,1,2,3',
                  gpu_ids='0,1,2,3', num_gpus=4, num_training_gpus=4,
-                 budget_s=2950, sandbox_timeout_s=3000, local_eval_workers=60)
+                 budget_s=2950, sandbox_timeout_s=3000, local_eval_workers=60,
+                 max_buffer_size=1000, topk_children_per_parent=2)
     (tmp_path / 'config.json').write_text(json.dumps(saved))
+    # The real B300 batch predates the default YAML's 3000-entry archive.
+    # Its revision records the original archive contract, even though all
+    # prompts and responses have already been persisted.
+    parents_path = tmp_path / 'step12/step12.parents.json'
+    parents = json.loads(parents_path.read_text())
+    original_revision = '6c40e82dab9d5de7416ac873ad5cd3106084aaed-archive-puct-1000-2'
+    parents['rollout_config']['rollout_prompt_revision'] = original_revision
+    parents_path.write_text(json.dumps(parents))
+    pending_path = tmp_path / 'step12/step12_group00_rollout000.meta.json'
+    pending = json.loads(pending_path.read_text())
+    pending['status'] = 'evaluation_pending'
+    pending_path.write_text(json.dumps(pending))
     monkeypatch.setenv('AVAILABLE_GPUS', '7')
     args = ['orchestrator.py', '--config', str(launch), '--resume', str(tmp_path)]
     monkeypatch.setattr(sys, 'argv', args + ['--resume-pending-evaluations'])
@@ -238,10 +251,15 @@ def test_recovery_resources_and_next_batch(tmp_path, monkeypatch, batch):
     assert (cfg.budget_s, cfg.sandbox_timeout_s, cfg.local_eval_workers) == (2500, 2550, 50)
     assert cfg.gpu_ids == cfg.training_gpu_ids == '7'
     assert cfg.num_gpus == cfg.num_training_gpus == 1
+    assert cfg.max_buffer_size == 1000 and cfg.topk_children_per_parent == 2
+    assert cfg.rollout_prompt_revision == original_revision
+    with SavedStepPool(tmp_path, 12, cfg, allow_pending=True) as recovery:
+        assert len(recovery.rows) == 4 and recovery.pending_count == 1
     monkeypatch.setattr(sys, 'argv', args)
     cfg, _ = configuration.load_config()
     assert (cfg.groups_per_step, cfg.group_size) == (7, 80)
     assert (cfg.budget_s, cfg.sandbox_timeout_s, cfg.local_eval_workers) == (2500, 2550, 50)
+    assert cfg.rollout_prompt_revision == original_revision
 
 
 def test_recovery_flag_removed_after_checkpoint(monkeypatch, tmp_path):
