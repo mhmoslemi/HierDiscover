@@ -1,5 +1,26 @@
 """Seed programs for the autocorrelation tasks."""
 
+from math import isfinite
+from pathlib import Path
+
+from config_validation import AC_MAX_POINTS
+
+
+def fft_seed_program(problem_type, budget_s):
+    """Render a standalone CPU program; file access occurs only in the host pipeline."""
+    if problem_type not in {"ac1", "ac2"}:
+        raise ValueError(f"Unknown AC problem: {problem_type}")
+    budget_s = float(budget_s)
+    if not isfinite(budget_s) or budget_s <= 0:
+        raise ValueError("AC search budget must be positive and finite")
+    source = Path(__file__).with_name(f"fft_{problem_type}.py").read_text()
+    default = 1000.0 if problem_type == "ac1" else 1400.0
+    return (source.replace(f"BUDGET_SECONDS = {default}", f"BUDGET_SECONDS = {budget_s!r}")
+            .replace("MAX_POINTS = 600_000", f"MAX_POINTS = {AC_MAX_POINTS}"))
+
+
+# Historical seed programs retained for inspecting earlier experiments.
+
 
 def example_ae_program_random_init(num_seconds):
     return f'''

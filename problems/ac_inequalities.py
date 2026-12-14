@@ -16,12 +16,9 @@ from typing import Any, List
 
 import numpy as np
 
+from config_validation import AC_MAX_POINTS
 from evaluation.sandbox import run_code
-from examples.ac_inequalities.seeds import (
-    example_ae_program_random_init,
-    thetaevolve_initial_program_prev_init,
-    upstream_ac1_seed_program,
-)
+from examples.ac_inequalities.seeds import fft_seed_program
 from problems.base import ParentContext, Problem, RewardResult, SeedState
 from prompts.task import ac1, ac2, ac_common
 from prompts.utils import render_state_context
@@ -109,7 +106,7 @@ class ACInequalities(Problem):
             self.metric_name = "upper bound"
             self.maximize = False
             if self.target is None:
-                self.target = 1.5030
+                self.target = ac1.TARGET
             self._evaluate = evaluate_sequence_ac1
             self._eval_src = inspect.getsource(evaluate_sequence_ac1)
         else:
@@ -117,48 +114,26 @@ class ACInequalities(Problem):
             self.metric_name = "lower bound"
             self.maximize = True
             if self.target is None:
-                self.target = 0.97
+                self.target = ac2.TARGET
             self._evaluate = evaluate_sequence_ac2
             self._eval_src = inspect.getsource(evaluate_sequence_ac2)
 
     # ------------------------------------------------------------------
     def build_prompt(self, parent: ParentContext) -> List[dict]:
-        from search.sampler import AC1_CONSTRUCTION_LIMITS, CONSTRUCTION_LIMITS
-
         task = ac1 if self.problem_type == "ac1" else ac2
         state_ctx = render_state_context(
             self.metric_name, self.target, parent, maximize=self.maximize,
-            score_precision=12,
+            score_precision=12, starter_program=bool(parent.metrics.get("ac_starter_program")),
         )
         if parent.construction is not None and len(parent.construction):
             state_ctx += ac_common.CONSTRUCTION_LENGTH.format(size=len(parent.construction))
-        ac1_archive = self.problem_type == "ac1" and (
-            self.cfg.get("ac1_ttt_rollouts") or self.cfg.get("ac1_archive_seed") is not None)
-        limits = AC1_CONSTRUCTION_LIMITS if ac1_archive else CONSTRUCTION_LIMITS.get(self.problem_type)
-        if limits is not None:
-            low, high = limits
-            length_guidance = (
-                f"Only constructions with {low:,} to {high:,} heights are eligible as future "
-                "archive parents. Keep returned candidates in that range; a scored result "
-                "outside it cannot carry this search forward. In particular, do not grow "
-                "past the upper limit by automatically doubling the length.")
-        else:
-            length_guidance = (
-                "This archive mode has no construction-length filter. Preserve the parent's "
-                "resolution initially and increase it only if there is time to optimize and "
-                "verify the larger vector. Hundreds of thousands of heights can be expensive "
-                "on the available CPUs; size alone is not an improvement.")
         budget_s = self.budget_s
         sandbox_timeout_s = self.cfg.get("sandbox_timeout_s")
         if sandbox_timeout_s is not None:
             budget_s = min(budget_s, float(sandbox_timeout_s))
-        runtime_guidance = ac_common.RUNTIME_GUIDANCE.format(
-            budget_s=budget_s, max_cpus=self.sandbox_max_cpus,
-            length_guidance=length_guidance,
-        )
         return [{"role": "user", "content": task.TASK_PROMPT.format(
             evaluator=task.EVALUATOR, literature=task.LITERATURE, state_ctx=state_ctx,
-            numerical_kernel=ac_common.NUMERICAL_KERNEL, runtime_guidance=runtime_guidance,
+            budget_s=budget_s, max_cpus=self.sandbox_max_cpus, max_points=AC_MAX_POINTS,
         )}]
 
     # ------------------------------------------------------------------
@@ -241,15 +216,16 @@ class ACInequalities(Problem):
     def refresh_ac1_seed(self, rng) -> SeedState:
         construction = [float(rng.random())] * int(rng.integers(1000, 8000))
         raw = float(evaluate_sequence_ac1(construction))
-        code = "```python\n" + upstream_ac1_seed_program() + "\n```"
+        code = "```python\n" + fft_seed_program("ac1", self.budget_s) + "\n```"
         return SeedState(code=code, value=self._ac1_reward(raw), raw_score=raw,
-                         construction=construction)
+                         construction=construction, metrics={"ac_starter_program": True})
 
     def refresh_ac2_seed(self, rng) -> SeedState:
         construction = [float(rng.random())] * int(rng.integers(1000, 8000))
         raw = float(evaluate_sequence_ac2(construction))
-        code = "```python\n" + thetaevolve_initial_program_prev_init + "\n```"
-        return SeedState(code=code, value=raw, raw_score=raw, construction=construction)
+        code = "```python\n" + fft_seed_program("ac2", self.budget_s) + "\n```"
+        return SeedState(code=code, value=raw, raw_score=raw, construction=construction,
+                         metrics={"ac_starter_program": True})
 
     def seed_states(self) -> List[SeedState]:
         if self.problem_type == "ac2":
@@ -263,7 +239,7 @@ class ACInequalities(Problem):
             rng = np.random.default_rng(self.seed + i)
             construction = [float(rng.random())] * int(rng.integers(1000, 8000))
             raw = float(evaluate_sequence_ac1(construction))
-            seeds.append(SeedState(code=example_ae_program_random_init(self.budget_s),
+            seeds.append(SeedState(code=fft_seed_program("ac1", self.budget_s),
                                    value=self._ac1_reward(raw), raw_score=raw,
-                                   construction=construction))
+                                   construction=construction, metrics={"ac_starter_program": True}))
         return seeds

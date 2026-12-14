@@ -1,39 +1,39 @@
-"""AC1 prompt for iterative, parent-preserving numerical refinement."""
+"""AC1 search task in the TTT-Discover prompt format."""
 
 
-TARGET = 1.5030
+TARGET = 1.5027
 
 
-TASK_PROMPT = '''Improve a nonnegative step function for the first autocorrelation inequality. Write a numerical search program that returns its best sequence of heights. LOWER scores are better; every genuine decrease from the supplied parent matters.
+TASK_PROMPT = '''Act as an expert software developer and inequality specialist specializing in creating step functions with certain properties.
 
-The authoritative evaluation function is:
+Your task is to generate the sequence of non-negative heights of a step function, that minimizes the following evaluation function:
 
 {evaluator}
 
-{runtime_guidance}
+{literature}
+
+Your task is to write a search function that searches for the best sequence of coefficients. Your function has {budget_s:g} seconds to return the best sequence it found. Check elapsed time during the search and retain the best candidate so you can return it before the deadline.
+
+You may code up any search method you want. The evaluate_sequence() function is already available and determines the final score. You may use a mathematically equivalent FFT-based objective and gradients internally to make the search faster. Use float64 for numerical optimization and compare candidates using the unsmoothed score.
 
 {state_ctx}
 
-Use the injected global `height_sequence_1`, when available, as the starting construction (check with globals().get('height_sequence_1')). Copy it, score it, and retain it as the fallback. First refine its heights at their existing resolution. Preserve useful parts of the previous solver; a different algorithm is not required each iteration. Treat the target as a reference, never as an early-stop condition: keep seeking a lower score even after crossing it.
+You may want to start your search from one of the constructions we have found so far, which you can access through the 'height_sequence_1' global variable.\x20
+However, you are encouraged to explore solutions that use other starting points to prevent getting stuck in a local minimum.
 
-{literature}
-
-The following numerical kernel supplies the normalized objective and its analytic gradient. Copy it into your returned program and build the search around it; it is guidance, not an already imported helper.
-
-{numerical_kernel}
-
-For AC1 call `ac_value_gradient(a, beta, 'ac1')`, which returns `(loss_to_minimize, gradient, true_score)`. Wrap it in a top-level objective that checks the deadline, checkpoints a copy whenever the true score improves, and returns only `(loss, gradient)` to SciPy. Use `scipy.optimize.minimize` with `method='L-BFGS-B'`, `jac=True`, nonnegative bounds, and `args=(beta,)`. Warm-start each stage from the previous solution while preserving the best true-score candidate separately. Catch a dedicated deadline exception outside the optimizer and return that saved candidate. A finite-difference directional check on a small positive vector can verify any changes to the kernel before a long solve.
-
-After a measured stall, try one targeted change and re-optimize it. Useful changes include sharpening the objective, a small perturbation, changing which near-maximum constraints receive attention, or affordable resolution refinement. Compare each trial by the true score. Avoid spending the run on thousands of fresh shape guesses or replacing a good parent with an interpolated coarse version. If no valid parent is available, use a small set of feasible nonuniform initializations and refine the best one.
+Reason about how you could further improve this construction.
+Ideally, try to do something different than the above algorithm. Could be using different algorithmic ideas, adjusting your heuristics, adjusting / sweeping your hyperparemeters, etc.\x20
+Unless you make a meaningful improvement, you will not be rewarded.
 
 Rules:
 - You must define the `propose_candidate` function as this is what will be invoked.
-- You can use scientific libraries such as scipy, numpy and math.
+- Return a nonempty Python list of at most {max_points:,} finite, nonnegative heights. The evaluator clips heights above 1000; if necessary, rescale all heights together before returning them. Uniform positive rescaling preserves the score.
+- You can use scientific libraries like scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math.
+- You can use up to {max_cpus} CPUs.
 - Make all helper functions top level and have no closures from function nesting. Don't use any lambda functions.
 - No filesystem or network IO.
-- Do not import `evaluate_sequence` or `height_sequence_1`; the evaluator is already available and the heights are injected when a parent construction exists.
-- Return a plain Python list of finite nonnegative floats. Retain the valid parent if no improvement survives true-score checks.
-- Finish with a compact progress summary containing parent score, best score, length, elapsed time, and the change that helped. Print scores to 12 decimal places so the next iteration can see small gains.
+- Do not import evaluate_sequence yourself. Assume it will already be imported and can be directly invoked.
+- **Print statements**: Use `print()` to log progress, intermediate bounds, timing info, etc. Your output will be shown back to you.
 - Include a short docstring at the top summarizing your algorithm.
 
 Make sure to think and return the final program between ```python and ```.'''
@@ -90,12 +90,4 @@ def evaluate_sequence(sequence: list[float]) -> float:
 ```'''
 
 
-LITERATURE = r"""Use the following refinement strategy, motivated by published smooth-minimax and near-active-constraint methods.
-
-For n heights a, let S=sum(a), c=a*a (full linear convolution), and q=2*n*c/S**2. The true score is max(q). Compute convolution and gradients with zero-padded FFTs. Minimize the stable smooth maximum F_beta=max(q)+log(sum(exp(beta*(q-max(q)))))/beta using nonnegative L-BFGS-B. Its gradient must include the derivative of S**2; the supplied kernel does this. This normalized objective makes beta independent of the arbitrary height scale.
-
-Use a continuation schedule: begin with moderate sharpness for a weak or substantially perturbed parent, then INCREASE beta geometrically as each stage settles. For an already refined parent, start sharper and use smaller increments. The smoothing bias is at most log(2*n-1)/beta; use this bound to relate sharpness to the score improvement being sought. Do not jump to extreme beta from a weak start, and do not reduce beta while calling it finer maximum refinement. Check actual max(q) throughout: improvement of the smoothed loss alone is insufficient. Many convolution positions can nearly tie for the maximum, so use their combined softmax gradient rather than only the largest position.
-
-Once height refinement stalls, try small perturb-and-refine cycles, retaining the best true score. Direct nonnegative height optimization allows zero heights to become positive; if using a squared parameterization instead, explicitly activate selected zeros before refinement when testing support changes. If runtime and archive limits permit, np.repeat(a, 2) preserves the starting score and opens new degrees of freedom. Refine the enlarged sequence before considering another increase. Do not automatically double every iteration, interpolate or downsample the incumbent, or add zero padding: zero padding worsens AC1 through its explicit n factor.
-
-As an optional stalled-search branch, solve a restricted LP or local minimax step using positions close to the convolution maximum. Add violated constraints as needed and validate the proposed step against the full nonlinear convolution before accepting it. Avoid constructing a dense all-position LP at large n. Allow a promising trial to refine away from the incumbent while keeping the best original-score sequence safe."""
+LITERATURE = """Useful approaches in the literature include FFT-based minimax optimization and linear programming on the convolution constraints that are close to binding. One approach minimizes a smooth approximation to the largest normalized autoconvolution value with L-BFGS-B, then progressively sharpens that approximation. Perturbations, mass transfers, and restarts can explore different constructions. Repeating every height an equal number of times preserves the represented step function and permits refinement at higher resolution. These are suggestions; you are encouraged to explore other methods."""

@@ -37,13 +37,13 @@ import uuid
 import numpy as np
 from dataclasses import asdict, dataclass, field, replace
 
-from config_validation import PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
+from config_validation import AC_MAX_POINTS, PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
 
 
-AC1_CONSTRUCTION_LIMITS = (1, 500_000)
+AC1_CONSTRUCTION_LIMITS = (1, AC_MAX_POINTS)
 CONSTRUCTION_LIMITS = {
     "hadamard": (841, 841),
-    "ac2": (1, 500_000),
+    "ac2": (1, AC_MAX_POINTS),
     "erdos": (1, 5_000),
 }
 
@@ -381,6 +381,7 @@ class PUCTSampler:
             refreshed = {}
             for index, state in enumerate(picks):
                 if state.id in self._seed_ids:
+                    seed_fields = {}
                     if saved_parents is not None:
                         row = saved_parents[index]
                         construction = row.get("seed_construction")
@@ -393,8 +394,12 @@ class PUCTSampler:
                             rng = np.random.default_rng()
                         seed = self._refresh_seed(rng)
                         construction, raw_score, value = seed.construction, seed.raw_score, seed.value
+                        # Fresh seeds use the current starter program, including on resume.
+                        # Saved-parent replay retains the checkpoint's original program.
+                        seed_fields = {"code": seed.code, "metrics": dict(seed.metrics)}
                     refreshed[state.id] = picks[index] = replace(
-                        state, construction=construction, raw_score=raw_score, value=value)
+                        state, construction=construction, raw_score=raw_score, value=value,
+                        **seed_fields)
             self._states = [refreshed.get(s.id, s) for s in self._states]
             self._archive_keys = None
             self._record_raw_states(refreshed.values())

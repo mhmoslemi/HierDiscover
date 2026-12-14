@@ -38,7 +38,8 @@ def source_bundle(backend="nibi"):
         "problems/optical_fiber.py", "evaluation/optical_fiber.py",
         "requirements/requirements-optical.txt",
         "generation/__init__.py", "generation/output_validation.py",
-        "examples/ac_inequalities/seeds.py")]
+        "examples/ac_inequalities/seeds.py",
+        "examples/ac_inequalities/fft_ac1.py", "examples/ac_inequalities/fft_ac2.py")]
     if backend == "vulcan":
         paths.append(root / "evaluation/vulcan_worker.py")
     paths.extend((root / "prompts").rglob("*.py"))

@@ -9,6 +9,8 @@ STATE_INTRO = "You are iteratively optimizing {metric_name}."
 
 LAST_CODE = "\nHere is the last code we ran:\n{code}"
 
+STARTER_CODE = "\nHere is a starter search program you can improve (not yet run on this starting construction):\n{code}"
+
 
 PYTHON_BLOCK = "```python\n{code}\n```"
 
@@ -18,15 +20,17 @@ NO_CODE = "\nNo previous code available."
 
 BEFORE_AFTER = (
     "\nHere is the {metric_name} before and after running the code above "
-    "({direction} is better): {before:.6f} -> {after:.6f}"
+    "({direction} is better): {before:.{precision}f} -> {after:.{precision}f}"
 )
 
 
-CURRENT_VALUE = "\nCurrent {metric_name} ({direction} is better): {after:.6f}"
+CURRENT_VALUE = "\nCurrent {metric_name} ({direction} is better): {after:.{precision}f}"
+
+INITIAL_VALUE = "\nStarting construction's {metric_name} ({direction} is better): {after:.{precision}f}"
 
 
 TARGET_GAP = (
-    "\nTarget: {target}. Current gap: {gap:.6f}. "
+    "\nTarget: {target}. Current gap: {gap:.{precision}f}. "
     "Further improvements will also be generously rewarded."
 )
 

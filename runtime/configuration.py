@@ -543,6 +543,8 @@ def load_config():
     else:
         merged.pop("ac1_archive_seed", None)
         merged.pop("ac1_ttt_rollouts", None)
+    if merged["problem"] in {"ac1", "ac2"}:
+        merged["rollout_prompt_revision"] += "-fft-seed-v1"
     merged["fused_long_attention"] = bool(args.fused_long_attention)
     merged["no_train"] = bool(args.no_train)
     merged["local_eval_workers"] = (args.local_eval_workers if args.local_eval_workers is not None

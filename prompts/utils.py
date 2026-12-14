@@ -13,13 +13,13 @@ if TYPE_CHECKING:
 def render_state_context(metric_name: str, target: float, parent: ParentContext,
                          maximize: bool = True, *,
                          current_value_direction: str | None = None,
-                         score_precision: int = 6) -> str:
+                         score_precision: int = 6, starter_program: bool = False) -> str:
     context = base.STATE_INTRO.format(metric_name=metric_name)
     if parent.code and parent.code.strip():
         code = parent.code
         if not code.startswith("```python\n"):
             code = base.PYTHON_BLOCK.format(code=code)
-        context += base.LAST_CODE.format(code=code)
+        context += (base.STARTER_CODE if starter_program else base.LAST_CODE).format(code=code)
     else:
         context += base.NO_CODE
 
@@ -27,21 +27,23 @@ def render_state_context(metric_name: str, target: float, parent: ParentContext,
     if score is None:
         context += base.TARGET.format(metric_name=metric_name, target=target)
     else:
-        if (parent.previous_raw_score is not None
+        if (not starter_program and parent.previous_raw_score is not None
                 and parent.construction is not None and len(parent.construction)):
-            context += base.BEFORE_AFTER.replace(".6f", f".{score_precision}f").format(
+            context += base.BEFORE_AFTER.format(
                 metric_name=metric_name, direction="higher" if maximize else "lower",
                 before=parent.previous_raw_score, after=score,
+                precision=score_precision,
             )
         else:
-            context += base.CURRENT_VALUE.replace(".6f", f".{score_precision}f").format(
+            context += (base.INITIAL_VALUE if starter_program else base.CURRENT_VALUE).format(
                 metric_name=metric_name,
                 direction=current_value_direction or ("higher" if maximize else "lower"),
                 after=score,
+                precision=score_precision,
             )
         gap = target - score if maximize else score - target
-        context += base.TARGET_GAP.replace(".6f", f".{score_precision}f").format(
-            target=target, gap=gap)
+        context += base.TARGET_GAP.format(
+            target=target, gap=gap, precision=score_precision)
 
     stdout = parent.observation.strip() if parent.observation else ""
     if stdout:
