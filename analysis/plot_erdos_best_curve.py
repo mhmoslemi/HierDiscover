@@ -479,13 +479,19 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     ax.plot(xs, ys, ls="none", marker="o", ms=4.8, color=BLUE,
             mec=SURFACE, mew=1.0, zorder=5)
     uncertainty_limits = []
+    std_bars = None
     if reporting is not None:
         errors = [(step, value, point["best_seen"]["std_us"])
                   for step, value, point in zip(steps, cumulative, reporting)
                   if math.isfinite(value)]
-        ax.errorbar([x for x, _, _ in errors], [y for _, y, _ in errors],
-                    yerr=[std for _, _, std in errors], fmt="none", ecolor=BLUE,
-                    elinewidth=1.2, capsize=3, alpha=0.7, zorder=3)
+        # Small timing deviations can fit entirely inside the highlighted
+        # markers. Draw opaque, contrasting caps above those markers/halos,
+        # while keeping the vertical extent exactly mean +/- one measured SD.
+        std_bars = ax.errorbar(
+            [x for x, _, _ in errors], [y for _, y, _ in errors],
+            yerr=[std for _, _, std in errors], fmt="none", ecolor=INK_SOFT,
+            elinewidth=1.8, capsize=6, capthick=1.8, zorder=6.5,
+            label="±1 standard deviation")
         uncertainty_limits = [bound for _, y, std in errors for bound in (y - std, y + std)]
 
     # Plot the problem's display-only SOTA threshold when configured. Fall
@@ -559,9 +565,11 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     handles = [
         Line2D([], [], color=BLUE, lw=2.2, marker="o", ms=6,
                mec=SURFACE, mew=1.0,
-               label=("best-ever kernel: mean ± 1 SD (10 evaluations)" if reporting is not None
+               label=("best-ever kernel mean (10 evaluations)" if reporting is not None
                       else f"{direction_word} valid {metric_name} so far")),
     ]
+    if std_bars is not None:
+        handles.append(std_bars)
     if target is not None:
         handles.append(Line2D([], [], color=INK_MUTED, lw=1.2,
                               ls=(0, (5, 4)), label="target"))

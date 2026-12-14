@@ -127,6 +127,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", type=float, default=None)
     p.add_argument("--sandbox-timeout-s", type=float, default=None)
     p.add_argument("--evaluation-backend", choices=("local", "nibi", "vulcan", "shared"), default=None)
+    p.add_argument("--local-eval-workers", type=int, default=None,
+                   help="Launch-scoped local worker limit, overriding the YAML including on resume.")
     p.add_argument("--shared-eval-socket", default=None, metavar="PATH",
                    help="Unix socket for --evaluation-backend shared. Launch-scoped; "
                         "never inherited when resuming a standalone run.")
@@ -543,7 +545,10 @@ def load_config():
         merged.pop("ac1_ttt_rollouts", None)
     merged["fused_long_attention"] = bool(args.fused_long_attention)
     merged["no_train"] = bool(args.no_train)
-    merged["local_eval_workers"] = ydict.get("local_eval_workers")
+    merged["local_eval_workers"] = (args.local_eval_workers if args.local_eval_workers is not None
+                                    else ydict.get("local_eval_workers"))
+    if merged["local_eval_workers"] is not None and merged["local_eval_workers"] < 1:
+        parser.error("--local-eval-workers must be a positive integer")
     from runtime.evaluation_config import configure_evaluation
     configure_evaluation(merged, ydict, saved, args, resume_dir)
     merged["eval_progress_interval_s"] = ydict.get(
@@ -872,6 +877,15 @@ def _isolated_evaluation_cpu_ids(cfg=None):
     """Use the allowed cpuset, excluding reserved inference cores."""
     if not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
         raise RuntimeError("Isolated CPU evaluation requires Linux CPU affinity support")
+    dedicated = os.environ.get("TTT_DEDICATED_EVAL_CPU_IDS")
+    if dedicated is not None:
+        # The suite already reserved separate model cores. Do not remove another
+        # inference reservation from this private pool or fall back to model CPUs.
+        # Preserve the launcher's order: one SMT thread from each core comes first.
+        cpu_ids = [int(cpu) for cpu in dedicated.split(",") if cpu.strip()]
+        if not cpu_ids or min(cpu_ids) < 0 or len(cpu_ids) != len(set(cpu_ids)):
+            raise ValueError("TTT_DEDICATED_EVAL_CPU_IDS must contain distinct nonnegative CPUs")
+        return cpu_ids
     launch_cpus = os.environ.get("TTT_LOCAL_EVAL_CPU_IDS")
     cpu_ids = (sorted({int(cpu) for cpu in launch_cpus.split(",")})
                if launch_cpus else sorted(int(cpu) for cpu in os.sched_getaffinity(0)))
