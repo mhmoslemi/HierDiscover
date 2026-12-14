@@ -6,6 +6,10 @@ The paper/released code do not specify the CI estimator. We explicitly use
 Student's t interval (9 degrees of freedom), with sample standard deviation.
 Each observation is a complete leaderboard evaluation's geometric-mean runtime
 in microseconds, not an individual CUDA timing or an inverse-runtime reward.
+Per-trial records live in stepNN/stepNN.trimul-report.json. Step/final summaries
+and result.txt contain separate reporting fields; the sampler keeps its original
+single-evaluation scores. Failed trials make reporting unavailable, rather than
+producing an average over only successful trials.
 """
 
 import hashlib
@@ -88,7 +92,8 @@ def _find_report(reports, code, found_step):
 def _summary(candidate):
     if candidate is None:
         return None
-    return {key: value for key, value in candidate.items() if key != "trials"}
+    return {**{key: value for key, value in candidate.items() if key != "trials"},
+            "confidence_level": PROTOCOL["confidence_level"], "ci_method": PROTOCOL["ci_method"]}
 
 
 def state_report(root, state, max_step=None):
@@ -145,11 +150,11 @@ def print_statistics(step, label, candidate):
 def evaluate_step_best(root, step, batch, problem):
     """Run after the rollout pool joins, before the supervisor restores models.
 
-Trials run serially on one physical GPU, through the same compute_reward /
-leaderboard subprocess path as rollouts. Save each trial so a restart resumes
-the fixed ten-trial batch. Failed correctness trials remain visible and prevent
-publishing an average over only the surviving trials.
-"""
+    Trials run serially on one physical GPU, through the same compute_reward /
+    leaderboard subprocess path as rollouts. Save each trial so a restart resumes
+    the fixed ten-trial batch. Failed correctness trials remain visible and prevent
+    publishing an average over only the surviving trials.
+    """
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
         raise RuntimeError("TriMul reporting must run in the isolated evaluation coordinator")
     from experiment_io import load_best_state_snapshot

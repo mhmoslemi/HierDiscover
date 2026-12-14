@@ -452,7 +452,7 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
             if identity != previous_identity:
                 improvements.append(index)
                 previous_identity = identity
-        final_index = improvements[-1] if improvements else None
+        final_index = improvements[-1] if improvements and math.isfinite(cumulative[-1]) else None
     if final_index is not None and final_index not in improvements:
         improvements = sorted(improvements + [final_index])
 
@@ -474,7 +474,8 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
                      if math.isfinite(value)]
     xs = [point[0] for point in finite_points]
     ys = [point[1] for point in finite_points]
-    ax.plot(xs, ys, color=BLUE, linewidth=2.2, solid_capstyle="round", zorder=4)
+    line_x, line_y = (steps, cumulative) if reporting is not None else (xs, ys)
+    ax.plot(line_x, line_y, color=BLUE, linewidth=2.2, solid_capstyle="round", zorder=4)
     ax.plot(xs, ys, ls="none", marker="o", ms=4.8, color=BLUE,
             mec=SURFACE, mew=1.0, zorder=5)
     uncertainty_limits = []
@@ -548,7 +549,10 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     # fig.suptitle(title or f"{problem}: best-so-far score vs. training step",
                 #  x=0.075, ha="left", y=0.95, fontsize=14,
                 #  color=INK, fontweight="bold")
-    fig.text(0.075, 0.86, config_caption(run_dir, valid_count, metric_name, maximize),
+    caption = config_caption(run_dir, valid_count, metric_name, maximize)
+    if reporting is not None and not math.isfinite(cumulative[-1]):
+        caption += " · latest best: reporting unavailable"
+    fig.text(0.075, 0.86, caption,
              ha="left", fontsize=14, color=INK)
 
     # Build the legend for the best-so-far curve and optional target line.
@@ -573,10 +577,12 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     fig.savefig(pdf_path, bbox_inches="tight", transparent=True)
     plt.close(fig)
 
-    final_step = steps[final_index]
-    final_best = cumulative[final_index]
     print(f"read {valid_count} valid rollouts across steps 0-{steps[-1]}")
-    print(f"best {metric_name} = {final_best:.9f} by step {final_step}")
+    if final_index is not None:
+        final_step, final_best = steps[final_index], cumulative[final_index]
+        print(f"best {metric_name} = {final_best:.9f} by step {final_step}")
+    else:
+        print("latest best kernel reporting unavailable; showing earlier completed measurements")
     print(f"wrote {pdf_path}")
     return pdf_path
 

@@ -139,6 +139,11 @@ def test_batch_repeats_only_the_step_winner_without_replacing_rollout_scores(tmp
     # Reconnecting a completed batch cannot silently add another ten trials.
     trimul_evaluation.evaluate_batch(trimul_evaluation.batch_path(tmp_path, 0))
     assert len(evaluator.repeats) == 10
+    state = SimpleNamespace(id="winner", timestep=0, raw_score=100, value=15, code=source("fast"))
+    save_best_state_snapshot(tmp_path, 0, state, metric_name="runtime", maximize=False)
+    from analysis.plot_erdos_best_curve import load_best_curve
+    _, means, _, count = load_best_curve(tmp_path)
+    assert means == [1004.5] and count == 2  # Reporting never becomes more rollouts.
 
 
 def test_partial_reporting_resumes_without_repeating_completed_rollouts_or_trials(tmp_path, evaluator):
@@ -178,6 +183,32 @@ def test_reporting_infrastructure_failure_blocks_trainer_restoration(tmp_path, e
     assert len(read_report(tmp_path)["step_best"]["trials"]) == 2
     with pytest.raises(trimul_evaluation.EvaluationHandoff):
         trimul_evaluation.completed_batch(tmp_path, 0)
+
+
+@pytest.mark.parametrize("visible", [None, "0", "0,1"])
+def test_evaluation_and_reporting_refuse_a_coordinator_with_gpu_visibility(tmp_path, monkeypatch, visible):
+    if visible is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    with pytest.raises(RuntimeError, match="empty CUDA_VISIBLE_DEVICES"):
+        trimul_evaluation.evaluate_batch(tmp_path / "unused.json")
+    with pytest.raises(RuntimeError, match="isolated evaluation coordinator"):
+        trimul_reporting.evaluate_step_best(tmp_path, 0, {}, None)
+
+
+def test_partial_trials_cannot_be_mixed_across_changed_reporting_environments(tmp_path, evaluator):
+    path = make_batch(tmp_path)
+    evaluator.interrupt_at = 4
+    with pytest.raises(KeyboardInterrupt):
+        trimul_evaluation.evaluate_batch(path)
+    batch = json.loads(path.read_text())
+    batch["config"]["triton_version"] = "different-version"
+    path.write_text(json.dumps(batch))
+    with pytest.raises(ValueError, match="different TriMul reporting environments"):
+        trimul_evaluation.evaluate_batch(path)
+    assert len(read_report(tmp_path)["step_best"]["trials"]) == 3
+    assert len(evaluator.repeats) == 4
 
 
 def test_no_valid_candidate_skips_repetitions(tmp_path, evaluator):
@@ -293,8 +324,8 @@ def test_plot_uses_incumbent_mean_and_std_even_when_mean_ranking_disagrees(tmp_p
     assert calls == [([0, 1, 2], [140, 140, 150], [2, 2, 4])]
 
 
-def test_failed_reporting_is_a_gap_in_the_curve_not_a_single_score_fallback(tmp_path):
-    from analysis.plot_erdos_best_curve import load_best_curve
+def test_failed_reporting_is_a_gap_in_the_curve_not_a_single_score_fallback(tmp_path, capsys):
+    from analysis.plot_erdos_best_curve import load_best_curve, plot_best_curve
 
     make_curve(tmp_path)
     path = trimul_reporting.report_path(tmp_path, 2)
@@ -302,6 +333,8 @@ def test_failed_reporting_is_a_gap_in_the_curve_not_a_single_score_fallback(tmp_
     report["step_best"].update(status="failed", mean_us=None, std_us=None)
     path.write_text(json.dumps(report))
     assert math.isnan(load_best_curve(tmp_path)[1][-1])
+    assert plot_best_curve(tmp_path).is_file()
+    assert "latest best kernel reporting unavailable" in capsys.readouterr().out
 
 
 def test_legacy_and_non_trimul_curves_keep_original_scores(tmp_path):
