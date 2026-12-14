@@ -900,7 +900,10 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                  "evaluation_workers": 0, "evaluation_cpu_count": 0,
                  "evaluation_processes_per_cpu": 0}
         if not remote:
-            return reward_pool, None, stats
+            if not reward_pool.pending_count:
+                return reward_pool, None, stats
+            reward_pool, evaluate, stats = _evaluation_pool(
+                cfg, problem, problem._saved_step_pool.pending_count, step_idx, gen_pool, parallel_trainer)
     elif getattr(cfg, "evaluation_backend", "local") == "mixed":
         from evaluation.routing import EvaluationStepPool
         router = problem._nibi_evaluator
@@ -1159,6 +1162,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     if saved_step_pool is not None:
         pending_artifacts = saved_step_pool.rows
     local_replay = saved_step_pool is not None and cfg.evaluation_backend == "local"
+    pending_evaluations = saved_step_pool.pending_count if local_replay else 0
+    next_recovered_order = (len(saved_step_pool.rows) - pending_evaluations) if local_replay else 0
     step_t0 = time.time()
     active_advantage_mode = str(getattr(cfg, "advantage_mode", "entropic")).lower()
     hinge_mode = active_advantage_mode in HINGE_MODES
@@ -1277,9 +1282,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     # must use a unique temp file/dir and must not os.chdir or mutate shared
     # state; otherwise concurrent runs corrupt each other's rewards.
     cpu_eval_progress = None
-    if cfg.evaluation_gpu_id is None and not nibi_eval and not local_replay:
+    if cfg.evaluation_gpu_id is None and not nibi_eval and (not local_replay or pending_evaluations):
         interval = getattr(cfg, "eval_progress_interval_s", DEFAULT_EVAL_PROGRESS_INTERVAL_S)
-        cpu_eval_progress = CpuEvaluationProgress(step_idx, total_rollouts, interval=interval)
+        cpu_eval_progress = CpuEvaluationProgress(step_idx, pending_evaluations or total_rollouts, interval=interval)
     reward_pool, submit_reward, evaluation_stats = _open_reward_pool(
         cfg, problem, total_rollouts, step_idx, gen_pool, parallel_trainer,
         cpu_eval_progress=cpu_eval_progress)
@@ -1315,7 +1320,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         return child
 
     def _record_evaluation_completion(_future, record=None):
-        nonlocal eval_bar, eval_progress_completed, live_best_raw
+        nonlocal eval_bar, eval_progress_completed, live_best_raw, next_recovered_order
         with eval_progress_condition:
             best_line = None
             if (record is not None and not _future.cancelled()
@@ -1324,8 +1329,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 live_best_raw, best_line = _advance_live_best_raw(result, live_best_raw, problem)
                 evaluated_meta = _evaluated_rollout_meta(record["_pending_meta"], result)
                 if archive_in_evaluation_order:
-                    record["evaluation_order"] = eval_progress_completed
-                    evaluated_meta["evaluation_order"] = eval_progress_completed
+                    order = next_recovered_order if local_replay else eval_progress_completed
+                    record["evaluation_order"] = order
+                    evaluated_meta["evaluation_order"] = order
+                    if local_replay:
+                        next_recovered_order += 1
                 if admit_on_evaluation or (ac1_archive and False):
                     try:
                         if admit_on_evaluation:
@@ -1449,7 +1457,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 rollout_io_futures[-1].result()
         if (training_enabled and cfg.generation_backend == "vllm" and token_ids):
             vllm_logprob_records.append(record)
-        if local_replay:
+        if local_replay and saved_meta.get("status") == "evaluated":
             from evaluation.resume import saved_denoising_result
             record["evaluation_order"] = saved_meta["evaluation_order"]
             _submit_rollout(record, saved_denoising_result(saved_meta, final_text))
@@ -1500,8 +1508,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                             record["reference_logprobs"] = load_rollout_logprobs(
                                 path.with_suffix(".reference_logprobs.zlib"))
                 if local_replay:
-                    print(f"[step {step_idx}] restored {len(saved_rows)} rollouts and evaluations. "
-                          "Skipping generation and CPU evaluation.", flush=True)
+                    print(f"[step {step_idx}] restored {len(saved_rows)} rollouts; "
+                          f"reusing {len(saved_rows) - pending_evaluations} evaluations, "
+                          f"running {pending_evaluations} missing evaluations. Skipping generation.", flush=True)
                 else:
                     print(f"[step {step_idx}] restored {len(saved_rows)} saved coder rollouts", flush=True)
             generate_remaining = isolated_batch is None and (pending_artifacts is None or nibi_eval)
@@ -2140,6 +2149,9 @@ def _main(trainer_startup, run_resources):
     with startup_log.capture():
         cfg, merged = load_config()
         finish_pending_step = merged.pop("_finish_pending_step", False)
+        resume_pending_evaluations = merged.pop("_resume_pending_evaluations", False)
+        if resume_pending_evaluations and (cfg.problem != "denoising" or cfg.evaluation_backend != "local"):
+            raise ValueError("--resume-pending-evaluations requires local denoising")
         local_replay = finish_pending_step and cfg.evaluation_backend == "local"
         if local_replay and (cfg.problem != "denoising" or cfg.no_train):
             raise ValueError("Local --finish-pending-step requires a denoising run with training enabled")
@@ -2187,7 +2199,8 @@ def _main(trainer_startup, run_resources):
                 if restart_step >= cfg.num_steps:
                     raise ValueError("No pending training step remains")
                 from evaluation.resume import SavedStepPool
-                saved_step_pool = run_resources.enter_context(SavedStepPool(resume_dir, restart_step, cfg))
+                saved_step_pool = run_resources.enter_context(SavedStepPool(
+                    resume_dir, restart_step, cfg, allow_pending=resume_pending_evaluations))
             elif os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") != "1":
                 from evaluation.resume import restart_from_checkpoint
                 run_resources.enter_context(restart_from_checkpoint(
@@ -2274,7 +2287,7 @@ def _main(trainer_startup, run_resources):
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
-    if (not local_replay and cfg.problem in {"denoising", "optical_fiber"} and cfg.evaluation["local"]
+    if ((not local_replay or resume_pending_evaluations) and cfg.problem in {"denoising", "optical_fiber"} and cfg.evaluation["local"]
             and merged.get("eval_python")):
         from evaluation.python_environment import check_evaluation_environment
         identity = check_evaluation_environment(cfg.problem, merged["eval_python"])
@@ -2331,7 +2344,7 @@ def _main(trainer_startup, run_resources):
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
     if local_replay:
-        evaluation_mode = "saved denoising results (no CPU workers)"
+        evaluation_mode = f"saved denoising results; {saved_step_pool.pending_count} missing evaluations"
     elif cfg.evaluation_backend == "mixed":
         clusters = ", ".join(name.capitalize() for name in ("nibi", "vulcan") if cfg.evaluation[name])
         evaluation_mode = ("local CPU slots first; overflow to " if cfg.evaluation["local"] else "remote only: ") + clusters

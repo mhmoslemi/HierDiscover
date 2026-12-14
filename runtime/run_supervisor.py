@@ -52,7 +52,7 @@ def restart_training(run_dir, *, continue_step=True):
                *sys.argv[1:]]
     argv = _resume_command(command, Path(run_dir).resolve())
     if not continue_step:
-        argv = [argument for argument in argv if argument != "--finish-pending-step"]
+        argv = [argument for argument in argv if argument not in ("--finish-pending-step", "--resume-pending-evaluations")]
     sys.stdout.flush()
     sys.stderr.flush()
     os.execvpe(sys.executable, argv, dict(os.environ, TTT_SUPERVISOR_CONTINUE_STEP="1" if continue_step else "0"))
@@ -110,7 +110,7 @@ def supervise(command, *, initial_delay=2.0, maximum_delay=60.0):
                 environment["TTT_SUPERVISOR_CONTINUE_STEP"] = (
                     "1" if evaluation_requested or restart_requested else "0")
                 if restart_requested and restart_file.read_text(encoding="utf-8").strip() == NEXT_STEP_RESTART:
-                    command = [argument for argument in command if argument != "--finish-pending-step"]
+                    command = [argument for argument in command if argument not in ("--finish-pending-step", "--resume-pending-evaluations")]
                     environment["TTT_SUPERVISOR_CONTINUE_STEP"] = "0"
                 killed = returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
                 if stopping or not (killed or restart_requested or evaluation_requested):

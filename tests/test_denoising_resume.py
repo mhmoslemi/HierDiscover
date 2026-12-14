@@ -93,7 +93,8 @@ def test_incomplete_batch_is_preserved(tmp_path, batch, fault):
     assert path.read_bytes() == before
 
 
-def test_finish_and_retry_from_checkpoint(tmp_path, monkeypatch, batch):
+@pytest.mark.parametrize("pending", [False, True])
+def test_finish_and_retry_from_checkpoint(tmp_path, monkeypatch, batch, pending):
     cfg, sampler, parents = batch
     model = torch.nn.Linear(1, 1, bias=False)
     model.device = "cpu"
@@ -106,6 +107,31 @@ def test_finish_and_retry_from_checkpoint(tmp_path, monkeypatch, batch):
     orchestrator._save_training_checkpoint(tmp_path, 12, learner, sampler, optimizer, hinge_frontier=4.)
     directory = tmp_path / "step12"
     inputs = {p: p.read_bytes() for p in directory.iterdir() if not p.name.endswith(".meta.json")}
+    evaluations = []
+    if pending:
+        monkeypatch.setattr(sys, "argv", [arg.replace("--finish-pending-step", "--resume-pending-evaluations")
+                                          for arg in sys.argv])
+        path = directory / 'step12_group00_rollout000.meta.json'
+        original = json.loads(path.read_text())
+        path.write_text(json.dumps(dict(original, status='evaluation_pending')))
+        from threading import Event
+        from concurrent.futures import ThreadPoolExecutor
+        from evaluation.resume import saved_denoising_result
+        scoring = Event()
+
+        def evaluation_pool(*args, **kwargs):
+            assert args[2] == 1
+            def evaluate(text, parent, **options):
+                evaluations.append(text)
+                assert scoring.wait(5), 'Missing evaluation did not overlap reference scoring'
+                return saved_denoising_result(original, BLOCK)
+            return ThreadPoolExecutor(max_workers=1), evaluate, dict(
+                evaluation_workers=1, evaluation_isolated=True,
+                evaluation_cpu_count=1, evaluation_processes_per_cpu=1)
+
+        from evaluation import python_environment
+        monkeypatch.setattr(python_environment, 'check_evaluation_environment',
+                            lambda *args: dict(python='test', prefix='test'))
 
     class Tokenizer:
         def encode(self, text, **kwargs):
@@ -124,7 +150,7 @@ def test_finish_and_retry_from_checkpoint(tmp_path, monkeypatch, batch):
 
     for method in ("compute_reward", "build_prompt", "seed_states"):
         monkeypatch.setattr(Denoising, method, forbidden)
-    monkeypatch.setattr(orchestrator, "_evaluation_pool", forbidden)
+    monkeypatch.setattr(orchestrator, "_evaluation_pool", evaluation_pool if pending else forbidden)
     monkeypatch.setattr(orchestrator, "_pin_training_process", Mock())
     monkeypatch.setattr(orchestrator, "_install_console_timestamps", Mock())
     monkeypatch.setattr(orchestrator, "_install_terminal_log", Mock())
@@ -138,6 +164,8 @@ def test_finish_and_retry_from_checkpoint(tmp_path, monkeypatch, batch):
     def score(pairs, *, adapter_path, require_complete, **kwargs):
         assert adapter_path is None and require_complete
         assert pairs == [([100 + i // 2], [10 + i, 99]) for i in range(4)]
+        if pending:
+            scoring.set()
         return [[-2., -3.]] * 4
 
     pool = Mock(sequential=True, iter_group_jobs=forbidden, score_token_logprobs=Mock(side_effect=score))
@@ -171,6 +199,7 @@ def test_finish_and_retry_from_checkpoint(tmp_path, monkeypatch, batch):
     trainer.train_policy.side_effect = train
     orchestrator.main()
     assert pool.score_token_logprobs.call_count == 2
+    assert len(evaluations) == (1 if pending else 0)
     orchestrator._load_adapter.assert_called_with(model, learner)
     checkpoint = orchestrator._load_training_checkpoint(tmp_path)
     assert checkpoint["next_step"] == 13 and checkpoint["adapter_dir"] == "adapter_step012"
@@ -191,3 +220,35 @@ def test_finish_and_retry_from_checkpoint(tmp_path, monkeypatch, batch):
     assert (tmp_path / "restart").read_text() == run_supervisor.NEXT_STEP_RESTART
     assert not (tmp_path / "_restarted_steps").exists()
     assert all(p.read_bytes() == data for p, data in inputs.items())
+
+
+def test_recovery_resources_and_next_batch(tmp_path, monkeypatch, batch):
+    launch = CONFIG.parent.parent / 'run-commands/rna/resume-step16.yaml'
+    saved = json.loads((tmp_path / 'config.json').read_text())
+    saved.update(available_gpu_ids='0,1,2,3', training_gpu_ids='0,1,2,3',
+                 gpu_ids='0,1,2,3', num_gpus=4, num_training_gpus=4,
+                 budget_s=2950, sandbox_timeout_s=3000, local_eval_workers=60)
+    (tmp_path / 'config.json').write_text(json.dumps(saved))
+    monkeypatch.setenv('AVAILABLE_GPUS', '7')
+    args = ['orchestrator.py', '--config', str(launch), '--resume', str(tmp_path)]
+    monkeypatch.setattr(sys, 'argv', args + ['--resume-pending-evaluations'])
+    cfg, merged = configuration.load_config()
+    assert (cfg.groups_per_step, cfg.group_size) == (2, 2)  # preserve generated batch
+    assert merged['_finish_pending_step'] and merged['_resume_pending_evaluations']
+    assert (cfg.budget_s, cfg.sandbox_timeout_s, cfg.local_eval_workers) == (2500, 2550, 50)
+    assert cfg.gpu_ids == cfg.training_gpu_ids == '7'
+    assert cfg.num_gpus == cfg.num_training_gpus == 1
+    monkeypatch.setattr(sys, 'argv', args)
+    cfg, _ = configuration.load_config()
+    assert (cfg.groups_per_step, cfg.group_size) == (7, 80)
+    assert (cfg.budget_s, cfg.sandbox_timeout_s, cfg.local_eval_workers) == (2500, 2550, 50)
+
+
+def test_recovery_flag_removed_after_checkpoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, 'argv', ['orchestrator.py', '--resume-pending-evaluations',
+                                     '--resume', str(tmp_path)])
+    def execvpe(executable, args, env):
+        assert '--resume-pending-evaluations' not in args
+        assert env['TTT_SUPERVISOR_CONTINUE_STEP'] == '0'
+    monkeypatch.setattr(os, 'execvpe', execvpe)
+    run_supervisor.restart_training(tmp_path, continue_step=False)

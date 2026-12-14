@@ -11,26 +11,30 @@ import zlib
 from evaluation.nibi_worker import InfrastructureError, read
 
 
-def _validate_denoising_batch(rows, cfg):
+def _validate_denoising_batch(rows, cfg, *, allow_pending=False):
     """Check all saved inputs before starting the trainer or rewriting any results."""
     from experiment_io import load_rollout_logprobs
 
     order = set()
     for row in rows:
         meta, path = row["meta"], row["path"]
-        index = meta.get("evaluation_order")
-        if type(index) is not int or not 0 <= index < len(rows) or index in order:
-            raise InfrastructureError(f"Invalid saved evaluation order: {path}")
-        order.add(index)
+        evaluated = meta.get("status") == "evaluated"
+        if not evaluated and not (allow_pending and meta.get("status") == "evaluation_pending"):
+            raise InfrastructureError(f"Invalid saved evaluation status: {path}")
+        if evaluated:
+            index = meta.get("evaluation_order")
+            if type(index) is not int or not 0 <= index < len(rows) or index in order:
+                raise InfrastructureError(f"Invalid saved evaluation order: {path}")
+            order.add(index)
         if (meta.get("model_name") != cfg.coder_model_name
                 or meta.get("advantage_mode", "entropic") != cfg.advantage_mode
                 or bool(meta.get("context_short", False)) != cfg.context_short):
             raise InfrastructureError(f"Saved denoising policy settings changed: {path}")
-        if (any(type(meta.get(key)) is not bool for key in ("valid", "parsed", "ran"))
+        if evaluated and (any(type(meta.get(key)) is not bool for key in ("valid", "parsed", "ran"))
                 or not {"raw_score", "poisson", "failure_kind", "msg", "sandbox_stdout"} <= meta.keys()):
             raise InfrastructureError(f"Incomplete saved denoising evaluation: {path}")
-        scores = ["reward"]
-        if meta["valid"]:
+        scores = ["reward"] if evaluated else []
+        if evaluated and meta["valid"]:
             scores.extend(("raw_score", "poisson", "mse", "mse_normalized", "poisson_normalized"))
         if any(type(meta.get(key)) not in (int, float) or not math.isfinite(meta[key]) for key in scores):
             raise InfrastructureError(f"Invalid saved denoising scores: {path}")
@@ -42,6 +46,8 @@ def _validate_denoising_batch(rows, cfg):
             raise InfrastructureError(f"Cannot load saved behavior logprobs: {behavior}") from error
         if not values or len(values) != meta["n_response_tokens"]:
             raise InfrastructureError(f"Saved behavior logprobs do not match response tokens: {behavior}")
+    if order != set(range(len(order))):
+        raise InfrastructureError("Saved evaluations must have a contiguous completion order")
 
 
 def saved_denoising_result(meta, code):
@@ -64,11 +70,13 @@ def saved_denoising_result(meta, code):
 class SavedStepPool:
     """Replay verified results without starting evaluators or submitting work."""
 
-    def __init__(self, run_dir, step, cfg):
+    def __init__(self, run_dir, step, cfg, *, allow_pending=False):
         self.run = Path(run_dir)
         self.step = step
         self.cfg = cfg
         self.resources = ExitStack()
+        self.allow_pending = allow_pending
+        self.pending_count = 0
 
     def __enter__(self):
         from evaluation.nibi import partial_rollouts
@@ -85,7 +93,7 @@ class SavedStepPool:
                     raise InfrastructureError("Stop the running trainer before finishing its pending step") from error
             rows = partial_rollouts(self.run, self.step, self.cfg)
             if (rows is None or len(rows) != self.cfg.groups_per_step * self.cfg.group_size
-                    or any(row["meta"].get("status") != "evaluated" for row in rows)):
+                    or (not self.allow_pending and any(row["meta"].get("status") != "evaluated" for row in rows))):
                 raise InfrastructureError("--finish-pending-step requires every rollout to be saved and evaluated")
             path = self.run / f"step{self.step:02d}" / f"step{self.step:02d}.parents.json"
             saved = read(path).get("rollout_config", {})
@@ -94,8 +102,11 @@ class SavedStepPool:
                 if key not in saved or saved[key] != getattr(self.cfg, key):
                     raise InfrastructureError(f"Saved pending-step setting changed: {key}; restore the original launch config")
             if self.cfg.evaluation_backend == "local":
-                _validate_denoising_batch(rows, self.cfg)
+                _validate_denoising_batch(rows, self.cfg, allow_pending=self.allow_pending)
+            elif self.allow_pending:
+                raise InfrastructureError("Pending evaluation recovery requires local denoising")
             self.rows = rows
+            self.pending_count = sum(row["meta"].get("status") != "evaluated" for row in rows)
             self.identities = {f"step{self.step}-group{row['meta']['group']}-rollout{row['meta']['rollout']}"
                                for row in rows}
             return self

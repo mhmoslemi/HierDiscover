@@ -95,14 +95,14 @@ def test_prompt_uses_actual_budget_direction_precision_and_configured_target(tas
     assert prompt.count("def ac_value_gradient(") == 1
     assert "not pre-imported" in prompt
     assert "{runtime_guidance}" not in prompt
-    assert ("1,000 to 500,000" in prompt) == (task == "ac2")
+    assert ("1 to 500,000" in prompt) == (task == "ac2")
 
 
 def test_archive_mode_and_sandbox_cap_are_reflected_in_prompt():
     problem = ACInequalities(dict(problem_type="ac1", ac1_archive_seed=0,
                                   budget_s=1000, sandbox_timeout_s=800, eval_cpus=2))
     prompt = problem.build_prompt(ParentContext())[0]["content"]
-    assert "1,000 to 500,000" in prompt
+    assert "1 to 500,000" in prompt
     assert "search budget is 800 seconds" in prompt
     plain = ACInequalities(dict(problem_type="ac1")).build_prompt(ParentContext())[0]["content"]
     assert "no construction-length filter" in plain

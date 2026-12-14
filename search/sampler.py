@@ -40,10 +40,10 @@ from dataclasses import asdict, dataclass, field, replace
 from config_validation import PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
 
 
-AC1_CONSTRUCTION_LIMITS = (1_000, 500_000)
+AC1_CONSTRUCTION_LIMITS = (1, 500_000)
 CONSTRUCTION_LIMITS = {
     "hadamard": (841, 841),
-    "ac2": (1_000, 500_000),
+    "ac2": (1, 500_000),
     "erdos": (1, 5_000),
 }
 
@@ -670,6 +670,6 @@ if __name__ == "__main__":
     short = State.make(1, 2.0, "short", raw_score=1.4, construction=[0.5] * 999)
     slower = State.make(1, 3.0, "slower", raw_score=1.6, construction=[1.0] * 1_000)
     stats = ac1.update((child, parent) for child in (first, duplicate, short, slower))
-    assert stats["unique_new"] == 2
-    assert ac1._states == [parent, first]
+    assert stats["unique_new"] == 3
+    assert ac1._states == [parent, short]
     assert ac1._m[parent.id] == -1.4
