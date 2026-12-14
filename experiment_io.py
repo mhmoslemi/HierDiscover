@@ -561,8 +561,15 @@ def append_step_result(exp_dir: Path, step: int, summary: dict):
         f"{marker}metric={metric}\tdirection={direction}\t"
         f"step_best_raw={step_raw}\tstep_best_reward={step_reward}\t"
         f"best_seen_raw={run_raw}\tbest_seen_reward={run_reward}\t"
-        f"best_seen_found_step={found_step}\n"
+        f"best_seen_found_step={found_step}"
     )
+    for label, report in (summary.get("trimul_reporting") or {}).items():
+        prefix = f"{label}_report"
+        line += f"\t{prefix}_status={report['status'] if report else 'unavailable'}"
+        if report is not None:
+            for field in ("n", "mean_us", "std_us", "ci95_low_us", "ci95_high_us"):
+                line += f"\t{prefix}_{field}={_number(report.get(field))}"
+    line += "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(line)
@@ -571,7 +578,7 @@ def append_step_result(exp_dir: Path, step: int, summary: dict):
 
 
 def save_final_summary(exp_dir: Path, best_value, best_code, best_step,
-                       best_construction=None, best_raw_score=None):
+                       best_construction=None, best_raw_score=None, trimul_reporting=None):
     """
     Write the end-of-run summary.
 
@@ -588,6 +595,8 @@ def save_final_summary(exp_dir: Path, best_value, best_code, best_step,
         "best_code": best_code or "",
         "best_construction": best_construction,
     }
+    if trimul_reporting is not None:
+        out["trimul_reporting"] = trimul_reporting
     (exp_dir / "final.summary.json").write_text(json.dumps(out, indent=2))
     if best_code:
         (exp_dir / "best_code.py").write_text(best_code)

@@ -163,6 +163,14 @@ def gpu_inventory():
 def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir, memory):
     persistent = ROOT / ".runtime" / "b300-suites" / suite_id / task
     fast = Path(runtime_root) / suite_id / task
+    # vLLM appends a UUID to TMPDIR for its Unix sockets. The descriptive
+    # cache path can exceed sockaddr_un.sun_path even on a short checkout.
+    # Give every suite/task a separate, bounded temporary path instead.
+    temp_root = Path("/dev/shm") if os.access("/dev/shm", os.W_OK) else Path("/tmp")
+    temp_token = hashlib.sha256(f"{suite_dir}/{suite_id}/{task}".encode()).hexdigest()[:20]
+    temporary = temp_root / f"ttt-{temp_token}"
+    if len(os.fsencode(temporary / str(uuid.UUID(int=0)))) > 107:
+        raise ValueError("Temporary directory is too long for vLLM Unix sockets")
     settings = {
         "AVAILABLE_GPUS": ",".join(map(str, gpu_ids)),
         "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpu_ids)),
@@ -171,7 +179,7 @@ def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir,
         "TRIOUT": str({"ac1": 100, "ac2": 101, "hadamard": 102}[task]),
         "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "1"),
         "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
-        "TTT_FAST_RUNTIME_DIR": str(fast), "TMPDIR": str(fast / "tmp"),
+        "TTT_FAST_RUNTIME_DIR": str(fast), "TMPDIR": str(temporary),
         "XDG_CACHE_HOME": str(persistent / "cache"),
         "XDG_CONFIG_HOME": str(persistent / "config"),
         "XDG_DATA_HOME": str(persistent / "data"), "XDG_STATE_HOME": str(persistent / "state"),

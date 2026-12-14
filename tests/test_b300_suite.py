@@ -1,7 +1,10 @@
 """Deployment planning must not duplicate task configs or share runtime state."""
 
 import json
+import os
 from pathlib import Path
+import socket
+import uuid
 
 import pytest
 import yaml
@@ -66,6 +69,46 @@ def test_latest_yaml_is_read_on_each_plan_without_overrides(tmp_path, monkeypatc
     command = second["jobs"]["ac2"]["command"]
     assert command[command.index("--config") + 1] == str(paths["ac2"])
     assert "--lr" not in command and "--group-size" not in command
+
+
+def test_vllm_socket_paths_fit_with_real_suite_names_and_long_runtime_roots(tmp_path, monkeypatch):
+    args, _, inputs = plan_for(tmp_path, monkeypatch)
+    inputs["suite_id"] = "b300-suite-20261214-112727-aa659cad"
+    socket_name = str(uuid.UUID(int=0))
+    # Reproduce the exact Hadamard path that failed on B300.
+    old_path = Path("/dev/shm/ttt-b300-suites") / inputs["suite_id"] / "hadamard/tmp" / socket_name
+    assert len(os.fsencode(old_path)) == 110
+    temp_paths = set()
+    for root in ("/dev/shm/ttt-b300-suites", str(tmp_path / ("long-runtime-root-" * 12))):
+        args.runtime_root = root
+        plan = suite.build_plan(args, **inputs)
+        for job in plan["jobs"].values():
+            temporary = Path(job["environment"]["TMPDIR"])
+            assert len(os.fsencode(temporary / socket_name)) < 100
+            temp_paths.add(temporary)
+    assert len(temp_paths) == 3  # Stable per suite/task, independent of cache location.
+    inputs["suite_id"] = "b300-suite-20261214-112728-another"
+    other = suite.build_plan(args, **inputs)
+    assert temp_paths.isdisjoint(Path(job["environment"]["TMPDIR"]) for job in other["jobs"].values())
+
+
+def test_generated_tmpdir_allows_an_actual_unix_socket(tmp_path, monkeypatch):
+    monkeypatch.setattr(suite.os, "access", lambda *_: False)
+    settings = suite._runtime_environment(
+        "hadamard", [4, 5], [0, 1], "b300-suite-20261214-112727-aa659cad",
+        tmp_path / ("long-cache-root-" * 12), tmp_path,
+        {"activation_offload_per_run_gib": 128})
+    temporary = Path(settings["TMPDIR"])
+    temporary.mkdir(exist_ok=False)
+    socket_path = temporary / str(uuid.uuid4())
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as endpoint:
+            endpoint.bind(str(socket_path))
+            endpoint.listen(1)
+        assert socket_path.exists()
+    finally:
+        socket_path.unlink(missing_ok=True)
+        temporary.rmdir()
 
 
 def test_single_task_and_resume_remain_independent(tmp_path, monkeypatch):

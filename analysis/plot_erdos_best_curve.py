@@ -132,15 +132,15 @@ def _display_target(config, run_dir=None):
     return target
 
 
-def load_best_curve(run_dir, max_step=None):
-    """Return (steps, cumulative_best, per_step_best, valid_rollout_count)."""
+def _load_best_curve(run_dir, max_step=None):
+    """Load curve values and optional independent TriMul reporting statistics."""
     # Validate the requested run directory.
     run_dir = Path(run_dir)
     if not run_dir.is_dir():
         raise ValueError(f"not a directory: {run_dir}")
 
     # Determine which score to read and whether to minimize or maximize it.
-    _, problem, metric_name, maximize = _run_info(run_dir)
+    config, problem, metric_name, maximize = _run_info(run_dir)
 
     # Collect the best valid rollout found inside each training step. These
     # files are also used to count valid evaluations and support old runs that
@@ -249,7 +249,30 @@ def load_best_curve(run_dir, max_step=None):
         elif math.isfinite(value):
             best = choose(best, value)
         cumulative.append(best if math.isfinite(best) else math.nan)
-    return steps, cumulative, per_step, valid_count
+    reporting = None
+    if (problem == "trimul" or
+            (problem in ("gpu_mode", "kernel", "kernel_engineering")
+             and config.get("problem_type", "trimul") == "trimul")):
+        from runtime.trimul_reporting import curve_statistics
+
+        reporting = curve_statistics(run_dir, steps)
+        if reporting is not None:
+            def mean(point, key):
+                report = point.get(key)
+                return report["mean_us"] if report and report["status"] == "complete" else math.nan
+
+            cumulative = [mean(point, "best_seen") for point in reporting]
+            per_step = [mean(point, "step_best") for point in reporting]
+    return steps, cumulative, per_step, valid_count, reporting
+
+
+def load_best_curve(run_dir, max_step=None):
+    """Return steps, incumbent values, step-best values, and valid rollout count.
+
+    TriMul uses independent reporting means when available. Its incumbent still
+    follows the original search scores, so these means need not be monotonic.
+    """
+    return _load_best_curve(run_dir, max_step)[:4]
 
 
 def improvement_indices(values, min_delta, maximize=False):
@@ -385,8 +408,10 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     # Load the problem settings and score history.
     run_dir = Path(run_dir)
     config, problem, metric_name, maximize = _run_info(run_dir)
-    steps, cumulative, per_step, valid_count = load_best_curve(
+    steps, cumulative, per_step, valid_count, reporting = _load_best_curve(
         run_dir, max_step=max_step)
+    if not any(math.isfinite(value) for value in cumulative):
+        raise ValueError("no complete best-candidate measurements to plot")
 
     # Import plotting dependencies only when a plot is requested.
     try:
@@ -407,12 +432,27 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
         steps = [steps[i] for i in keep]
         cumulative = [cumulative[i] for i in keep]
         per_step = [per_step[i] for i in keep]
+        if reporting is not None:
+            reporting = [reporting[i] for i in keep]
         if not steps or not any(math.isfinite(v) for v in cumulative):
             raise ValueError(f"no valid score at or before step {max_step}")
 
     # Choose the improvements to mark and ensure the final plateau is included.
     improvements = improvement_indices(cumulative, min_label_delta, maximize)
     final_index = plateau_index(cumulative, maximize=maximize)
+    if reporting is not None:
+        # Mark changes of the search-selected kernel, even if its repeated mean
+        # increases. Taking another cumulative minimum would select on noise.
+        improvements, previous_identity = [], None
+        for index, (value, point) in enumerate(zip(cumulative, reporting)):
+            if not math.isfinite(value):
+                continue
+            report = point["best_seen"]
+            identity = (report["code_sha256"], report["found_step"])
+            if identity != previous_identity:
+                improvements.append(index)
+                previous_identity = identity
+        final_index = improvements[-1] if improvements else None
     if final_index is not None and final_index not in improvements:
         improvements = sorted(improvements + [final_index])
 
@@ -437,6 +477,15 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     ax.plot(xs, ys, color=BLUE, linewidth=2.2, solid_capstyle="round", zorder=4)
     ax.plot(xs, ys, ls="none", marker="o", ms=4.8, color=BLUE,
             mec=SURFACE, mew=1.0, zorder=5)
+    uncertainty_limits = []
+    if reporting is not None:
+        errors = [(step, value, point["best_seen"]["std_us"])
+                  for step, value, point in zip(steps, cumulative, reporting)
+                  if math.isfinite(value)]
+        ax.errorbar([x for x, _, _ in errors], [y for _, y, _ in errors],
+                    yerr=[std for _, _, std in errors], fmt="none", ecolor=BLUE,
+                    elinewidth=1.2, capsize=3, alpha=0.7, zorder=3)
+        uncertainty_limits = [bound for _, y, std in errors for bound in (y - std, y + std)]
 
     # Plot the problem's display-only SOTA threshold when configured. Fall
     # back to the prompt target for older run directories. Never hard-code an
@@ -462,8 +511,10 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
         # plateau. Every improvement still receives the enlarged marker.
         if order != 0 and order % 3 != 0 and index != final_index:
             continue
+        label = (f"{y:.3f} ± {reporting[index]['best_seen']['std_us']:.3f}"
+                 if reporting is not None else f"{y:.9f}")
         annotation = ax.annotate(
-            f"{y:.9f}", xy=(x, y), xycoords="data",
+            label, xy=(x, y), xycoords="data",
             xytext=(7, 12), textcoords="offset points",
             fontsize=8.4, color=INK, ha="left", va="bottom",
             bbox=dict(boxstyle="round,pad=0.22", fc=SURFACE, ec=BLUE,
@@ -475,7 +526,7 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
         annotations.append(annotation)
 
     # Include both curve values and the target when calculating y-axis limits.
-    values_for_limits = list(ys)
+    values_for_limits = list(ys) + uncertainty_limits
     if target is not None:
         values_for_limits.append(target)
     
@@ -490,7 +541,9 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     # Add axis labels and the run summary above the chart.
     ax.set_xlabel("training step", fontsize=10.5, color=INK, labelpad=8)
     direction_word = "highest" if maximize else "lowest"
-    ax.set_ylabel(f"{direction_word} {metric_name} seen so far",
+    ylabel = ("best-ever kernel mean runtime (microseconds)" if reporting is not None
+              else f"{direction_word} {metric_name} seen so far")
+    ax.set_ylabel(ylabel,
                   fontsize=10.5, color=INK, labelpad=8)
     # fig.suptitle(title or f"{problem}: best-so-far score vs. training step",
                 #  x=0.075, ha="left", y=0.95, fontsize=14,
@@ -502,7 +555,8 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     handles = [
         Line2D([], [], color=BLUE, lw=2.2, marker="o", ms=6,
                mec=SURFACE, mew=1.0,
-               label=f"{direction_word} valid {metric_name} so far"),
+               label=("best-ever kernel: mean ± 1 SD (10 evaluations)" if reporting is not None
+                      else f"{direction_word} valid {metric_name} so far")),
     ]
     if target is not None:
         handles.append(Line2D([], [], color=INK_MUTED, lw=1.2,

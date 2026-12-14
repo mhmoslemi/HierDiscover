@@ -22,7 +22,7 @@ import time
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from functools import partial
-from runtime import trimul_evaluation
+from runtime import trimul_evaluation, trimul_reporting
 from runtime.host_memory import HostMemoryUnavailable, HostMemoryTimeout
 from pathlib import Path
 from types import SimpleNamespace
@@ -2020,6 +2020,12 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
 
     best_seen_result = _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value)
 
+    trimul_report = None
+    if is_trimul:
+        trimul_report = trimul_reporting.step_statistics(exp_dir, step_idx, step_best_result, best_seen_result)
+        trimul_reporting.print_statistics(step_idx, "step best", trimul_report["step_best"])
+        trimul_reporting.print_statistics(step_idx, "best ever", trimul_report["best_seen"])
+
     best_snapshot_path = save_best_state_snapshot(
         exp_dir, step_idx, best_seen_result,
         metric_name=str(problem.metric_name), maximize=bool(problem.maximize),
@@ -2079,6 +2085,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         "code_valid_fraction": float(code_valid_fraction),
         **evaluation_stats,
     }
+    if trimul_report is not None:
+        step_stats["trimul_reporting"] = trimul_report
+        step_stats["trimul_reporting_seconds"] = isolated_batch.get("reporting_seconds", 0.0)
     if hinge_mode:
         step_stats["hinge_frontier_before"] = hinge_frontier
         step_stats["hinge_frontier_after"] = hinge_frontier_after
@@ -3130,7 +3139,10 @@ def _main(trainer_startup, run_resources):
                                cfg.max_saved_construction)
                                if getattr(problem, "saves_construction", False)
                                else None),
-                           best_raw_score=(float(best.raw_score) if best.raw_score is not None else None))
+                           best_raw_score=(float(best.raw_score) if best.raw_score is not None else None),
+                           trimul_reporting=(
+                               trimul_reporting.state_report(exp_dir, best)
+                               if is_trimul else None))
     else:
         print("No valid solution was ever produced.")
         save_final_summary(exp_dir, None, None, None)

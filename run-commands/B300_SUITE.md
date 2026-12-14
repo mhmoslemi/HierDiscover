@@ -95,4 +95,7 @@ the existing model-sharded training fallback.
 The default checkpoint is `/home/mhm/models/gpt-oss-120b`; use
 `--coder-model-name` to change it. `--runtime-root` chooses the fast-runtime parent;
 by default it uses `/dev/shm/ttt-b300-suites` when available. Each launch and each
-job gets a distinct subdirectory. Run `--help` for all deployment options.
+job gets a distinct subdirectory. Temporary files use separate short paths under
+`/dev/shm/ttt-<hash>` (or `/tmp/ttt-<hash>`) so vLLM's Unix socket paths fit the
+operating-system limit, including when `--runtime-root` is long.
+Run `--help` for all deployment options.

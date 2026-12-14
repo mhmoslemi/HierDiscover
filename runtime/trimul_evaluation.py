@@ -26,11 +26,13 @@ def _save_batch(path, batch):
 
 
 def completed_batch(root, step):
+    from runtime.trimul_reporting import report_completed
+
     path = batch_path(root, step)
     if not path.is_file():
         return None
     batch = json.loads(path.read_text(encoding="utf-8"))
-    if not batch["completed"]:
+    if not batch["completed"] or not report_completed(root, step):
         raise EvaluationHandoff(path)
     return batch
 
@@ -86,12 +88,14 @@ def evaluate_batch(path):
     from generation.gen_workers import make_progress_bar
     from problems.base import ParentContext, RewardResult
     from problems.gpu_mode import GpuMode
+    from runtime.trimul_reporting import evaluate_step_best, report_completed
 
     path = Path(path)
     batch = json.loads(path.read_text(encoding="utf-8"))
-    if batch["completed"]:
-        return
     root, step = path.parent.parent, int(batch["step"])
+    if batch["completed"] and report_completed(root, step):
+        return
+    batch["completed"] = False
     problem = GpuMode(batch["config"])
     if problem.problem_type != "trimul" or not problem.kernel_gpu_ids:
         raise ValueError("isolated evaluation requires TriMul and at least one evaluation GPU")
@@ -142,7 +146,14 @@ def evaluate_batch(path):
     finally:
         if bar is not None:
             bar.close()
-    batch["evaluation_seconds"] = time.monotonic() - begin
+    batch["evaluation_seconds"] = batch.get("evaluation_seconds", 0.0) + time.monotonic() - begin
+    _save_batch(path, batch)
+    # The supervisor cannot restore vLLM/training until this process exits.
+    # Reporting starts only after every rollout evaluator has finished, and
+    # writes separate statistics without changing any rollout reward/score.
+    reporting_begin = time.monotonic()
+    evaluate_step_best(root, step, batch, problem)
+    batch["reporting_seconds"] = time.monotonic() - reporting_begin
     batch["completed"] = True
     _save_batch(path, batch)
 
