@@ -1,4 +1,4 @@
-"""Launch independent discovery jobs with one host-local evaluation service.
+"""Launch independent discovery jobs with shared and private CPU evaluation pools.
 
 The task YAML files remain authoritative for scientific/training settings.
 This module owns only deployment: GPU/CPU assignment, private runtime paths,
@@ -23,7 +23,9 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-TASK_GPUS = {"ac1": "0,1", "ac2": "2,3", "hadamard": "4,5"}
+DEFAULT_TASKS = ("ac1", "ac2", "hadamard")
+TASK_GPUS = {"ac1": "0,1", "ac2": "2,3", "hadamard": "4,5", "rna": "4"}
+TASK_PROBLEMS = {task: ("denoising" if task == "rna" else task) for task in TASK_GPUS}
 GIB = 1024 ** 3
 
 
@@ -43,21 +45,25 @@ def _positive_int(value):
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--tasks", default=",".join(TASK_GPUS),
-                        help="Comma-separated tasks to start (default: ac1,ac2,hadamard).")
+    result.add_argument("--tasks", default=",".join(DEFAULT_TASKS),
+                        help="Comma-separated tasks: ac1,ac2,hadamard,rna (default: ac1,ac2,hadamard).")
     for task, gpu_ids in TASK_GPUS.items():
-        result.add_argument(f"--{task}-config", default=str(ROOT / "configs" / f"{task}.yaml"))
+        result.add_argument(f"--{task}-config", default=str(ROOT / "configs" / f"{TASK_PROBLEMS[task]}.yaml"))
         result.add_argument(f"--{task}-resume", default=None, metavar="RUN_DIR")
         result.add_argument(f"--{task}-gpus", default=gpu_ids)
     result.add_argument("--workers", type=_positive_int, default=75,
-                        help="Total shared workers; every worker gets two distinct logical CPUs.")
+                        help="Total evaluation worker budget; RNA's private workers are subtracted from the shared pool.")
+    result.add_argument("--rna-workers", type=_positive_int, default=15,
+                        help="Private RNA workers, reserving two logical CPUs per worker (default: 15).")
+    result.add_argument("--rna-eval-python", default="/home/mhm/unsloth_optical/bin/python",
+                        help="RNA evaluation environment on B300; independent of the training Python.")
     result.add_argument("--model-cores-per-run", type=_positive_int, default=6,
                         help="Whole physical CPU cores reserved for each GPU job (default: 6).")
     result.add_argument("--cpu-ids", default=None,
                         help="Optional allowed CPU subset, e.g. 0-191 (Linux affinity still applies).")
     result.add_argument("--coder-model-name", default="/home/mhm/models/gpt-oss-120b")
     result.add_argument("--suite-dir", default=None,
-                        help="New directory for the manifest, evaluator state, and three console logs.")
+                        help="New directory for the manifest, evaluator state, and task console logs.")
     result.add_argument("--runtime-root", default=None,
                         help="Fast runtime parent (default: /dev/shm/ttt-b300-suites when available).")
     result.add_argument("--offload-budget-gib", type=_positive, default=None,
@@ -129,6 +135,24 @@ def allocate_cpus(groups, tasks, model_cores, workers):
     return {task: sorted(cpus) for task, cpus in model.items()}, sorted(available[:needed])
 
 
+def partition_evaluation_cpus(groups, cpu_ids, private_workers):
+    """Reserve whole cores for RNA so it cannot share SMT siblings with AC."""
+    available = set(cpu_ids)
+    needed = 2 * private_workers
+    private_groups = []
+    for group in groups:
+        if needed and set(group) <= available and len(group) <= needed:
+            private_groups.append(list(group))
+            available.difference_update(group)
+            needed -= len(group)
+    if needed:
+        raise ValueError("Cannot reserve RNA's CPU budget without splitting physical cores")
+    # With eval_cpus=1, put one thread from each reserved core first. The local
+    # worker cap then uses separate cores; spare siblings remain private to RNA.
+    private = [cpu for row in zip_longest(*private_groups) for cpu in row if cpu is not None]
+    return sorted(available), private
+
+
 def memory_plan(available_gib, jobs, workers, *, model_reserve, eval_reserve,
                 host_reserve, offload_budget=None):
     reserved = jobs * model_reserve + workers * eval_reserve + host_reserve
@@ -176,7 +200,7 @@ def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir,
         "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpu_ids)),
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "TTT_LAUNCH_ADVANTAGE_DEFAULT": "hinge",
-        "TRIOUT": str({"ac1": 100, "ac2": 101, "hadamard": 102}[task]),
+        "TRIOUT": str({"ac1": 100, "ac2": 101, "hadamard": 102, "rna": 103}[task]),
         "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "1"),
         "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
         "TTT_FAST_RUNTIME_DIR": str(fast), "TMPDIR": str(temporary),
@@ -198,6 +222,9 @@ def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir,
     for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                 "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS"):
         settings[key] = str(max(1, len(cpus) // len(gpu_ids)))
+    if task == "rna":
+        settings["OPENPROBLEMS_CACHE_DIR"] = os.environ.get(
+            "OPENPROBLEMS_CACHE_DIR", "/home/mhm/software/optical-denoising/data/openproblems_cache")
     return settings
 
 
@@ -208,7 +235,7 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
 
     tasks = [task.strip() for task in args.tasks.split(",")]
     if not tasks or len(tasks) != len(set(tasks)) or any(task not in TASK_GPUS for task in tasks):
-        raise ValueError("--tasks must contain distinct choices from ac1,ac2,hadamard")
+        raise ValueError("--tasks must contain distinct choices from ac1,ac2,hadamard,rna")
     if args.service_restarts < 0:
         raise ValueError("--service-restarts must be nonnegative")
     if allowed_cpus is None:
@@ -219,14 +246,21 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
     if not set(cpu_ids) <= set(allowed_cpus):
         raise ValueError("--cpu-ids contains CPUs outside this process's allowed affinity")
     groups = physical_core_groups(cpu_ids) if core_groups is None else core_groups
-    model_cpus, eval_cpus = allocate_cpus(groups, tasks, args.model_cores_per_run, args.workers)
+    private_workers = args.rna_workers if "rna" in tasks else 0
+    shared_tasks = [task for task in tasks if task != "rna"]
+    shared_workers = args.workers - private_workers if shared_tasks else 0
+    if private_workers > args.workers or (shared_tasks and shared_workers < 1):
+        raise ValueError("--workers must cover RNA's private workers and at least one worker for shared tasks")
+    total_workers = private_workers + shared_workers
+    model_cpus, eval_cpus = allocate_cpus(groups, tasks, args.model_cores_per_run, total_workers)
+    eval_cpus, rna_cpus = partition_evaluation_cpus(groups, eval_cpus, private_workers)
     if available_ram_gib is None:
         from runtime.host_memory import host_memory_info
         info = host_memory_info()
         if info is None:
             raise RuntimeError("Cannot determine available host RAM")
         available_ram_gib = info["available"] / GIB
-    memory = memory_plan(available_ram_gib, len(tasks), args.workers,
+    memory = memory_plan(available_ram_gib, len(tasks), total_workers,
                          model_reserve=args.model_ram_reserve_gib,
                          eval_reserve=args.eval_ram_per_worker_gib,
                          host_reserve=args.host_reserve_gib,
@@ -247,11 +281,12 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         source = path.read_bytes()
         config = yaml.safe_load(source)
         validate_problem_config(config, source=path, require_complete=True)
-        if config.get("problem") != task or (task in {"ac1", "ac2"} and config.get("problem_type") != task):
+        if config.get("problem") != TASK_PROBLEMS[task] or (task in {"ac1", "ac2"} and config.get("problem_type") != task):
             raise ValueError(f"{path} must select {task}")
         gpu_ids = parse_ids(getattr(args, f"{task}_gpus"))
-        if len(gpu_ids) != 2:
-            raise ValueError(f"{task} requires exactly two GPUs")
+        expected_gpus = 1 if task == "rna" else 2
+        if len(gpu_ids) != expected_gpus:
+            raise ValueError(f"{task} requires exactly {expected_gpus} GPU(s)")
         if used_gpus.intersection(gpu_ids):
             raise ValueError("GPU assignments overlap between tasks")
         used_gpus.update(gpu_ids)
@@ -263,30 +298,43 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         command = [sys.executable, str(ROOT / "runtime" / "run_supervisor.py"), "--",
                    sys.executable, str(ROOT / "orchestrator.py"), "--config", str(path),
                    "--coder-model-name", args.coder_model_name, "--hardware-profile", "B300_full_ram",
-                   "--fused-long-attention", "--evaluation-backend", "shared", "--shared-eval-socket", str(socket_path)]
+                   "--fused-long-attention"]
+        if task == "rna":
+            command.extend(["--evaluation-backend", "local", "--local-eval-workers", str(private_workers),
+                            "--eval-cpus", "1", "--eval-python", args.rna_eval_python])
+        else:
+            command.extend(["--evaluation-backend", "shared", "--shared-eval-socket", str(socket_path)])
         resume = getattr(args, f"{task}_resume")
         if resume:
             resume_path = Path(resume).expanduser().resolve()
             if not (resume_path / "config.json").is_file():
                 raise ValueError(f"Missing resume configuration: {resume_path / 'config.json'}")
             saved = json.loads((resume_path / "config.json").read_text())
-            if saved.get("problem") != task:
+            if saved.get("problem") != TASK_PROBLEMS[task]:
                 raise ValueError(f"{task} resume directory belongs to {saved.get('problem')!r}")
+            if task == "rna" and saved.get("dataset", "ttt") != config.get("dataset", "ttt"):
+                raise ValueError("RNA resume YAML must use the saved run's dataset")
             command.extend(["--resume", str(resume_path)])
         settings = _runtime_environment(task, gpu_ids, model_cpus[task], suite_id, runtime_root, suite_dir, memory)
+        if task == "rna":
+            settings["TTT_DEDICATED_EVAL_CPU_IDS"] = ",".join(map(str, rna_cpus))
         jobs[task] = {"config": str(path), "config_sha256": hashlib.sha256(source).hexdigest(),
                       "sandbox_timeout_s": config["sandbox_timeout_s"], "budget_s": config.get("budget_s"),
                       "gpu_ids": gpu_ids, "cpu_ids": model_cpus[task], "command": command,
+                      "evaluation_backend": "local" if task == "rna" else "shared",
+                      "evaluation_cpu_ids": rna_cpus if task == "rna" else eval_cpus,
+                      "evaluation_workers": private_workers if task == "rna" else shared_workers,
                       "environment": settings, "log": str(suite_dir / f"{task}.log"), "status": "planned"}
     return {"version": 1, "suite_id": suite_id, "directory": str(suite_dir),
             "service_restarts": args.service_restarts,
             "memory": memory, "gpu_inventory": inventory, "jobs": jobs,
-            "evaluator": {"socket": str(socket_path), "workers": args.workers, "cpu_ids": eval_cpus,
+            "total_evaluation_workers": total_workers,
+            "evaluator": {"socket": str(socket_path), "workers": shared_workers, "cpu_ids": eval_cpus,
                           "state_dir": str(suite_dir / "evaluation"),
                           "log": str(suite_dir / "evaluation.log"),
                           "command": [sys.executable, "-m", "evaluation.shared_service", "--socket", str(socket_path),
-                                      "--state-dir", str(suite_dir / "evaluation"), "--workers", str(args.workers),
-                                      "--cpu-ids", ",".join(map(str, eval_cpus))]}}
+                                      "--state-dir", str(suite_dir / "evaluation"), "--workers", str(shared_workers),
+                                      "--cpu-ids", ",".join(map(str, eval_cpus))]} if shared_tasks else None}
 
 
 def _write_manifest(plan):
@@ -300,7 +348,8 @@ def _job_environment(settings):
     # Never inherit another supervisor's launch snapshot or restart controls.
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("TTT_SUPERVISOR_") and key not in {
-                       "TTT_LOCAL_EVAL_CPU_IDS", "TTT_EVALUATION_GPU_ID", "TTT_TRAINING_GPU_ID", "TTT_TRAINING_GPU_IDS"}}
+                       "TTT_LOCAL_EVAL_CPU_IDS", "TTT_DEDICATED_EVAL_CPU_IDS",
+                       "TTT_EVALUATION_GPU_ID", "TTT_TRAINING_GPU_ID", "TTT_TRAINING_GPU_IDS"}}
     environment.update(settings)
     return environment
 
@@ -362,6 +411,9 @@ def _cancel_job(plan, task):
     from evaluation.shared_client import rpc
 
     job = plan["jobs"][task]
+    if job.get("evaluation_backend", "shared") != "shared":
+        job["evaluations_retired"] = True
+        return
     run_file = Path(job["environment"]["TTT_SUITE_RUN_FILE"])
     if run_file.is_file():
         job["run_dir"] = run_file.read_text().strip()
@@ -418,15 +470,16 @@ def run_plan(plan, startup_timeout_s):
     try:
         _write_manifest(plan)
         evaluation = plan["evaluator"]
-        service_log = open(evaluation["log"], "a", buffering=1)
-        logs.append(service_log)
-        service_tmp = directory / "evaluation-tmp"
-        service_tmp.mkdir()
-        service_env = _job_environment({"CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "",
-                                        "ROCR_VISIBLE_DEVICES": "", "TMPDIR": str(service_tmp),
-                                        "PYTHONUNBUFFERED": "1", "OMP_NUM_THREADS": "2",
-                                        "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"})
-        start_service(evaluation, service_env, service_log)
+        if evaluation is not None:
+            service_log = open(evaluation["log"], "a", buffering=1)
+            logs.append(service_log)
+            service_tmp = directory / "evaluation-tmp"
+            service_tmp.mkdir()
+            service_env = _job_environment({"CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "",
+                                            "ROCR_VISIBLE_DEVICES": "", "TMPDIR": str(service_tmp),
+                                            "PYTHONUNBUFFERED": "1", "OMP_NUM_THREADS": "2",
+                                            "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"})
+            start_service(evaluation, service_env, service_log)
         if stopping:
             return exit_code
         for task, job in plan["jobs"].items():
@@ -442,11 +495,17 @@ def run_plan(plan, startup_timeout_s):
             children[task] = process
             job.update(pid=process.pid, status="running")
             print(f"[suite] {task}: GPUs {job['gpu_ids']}; log {job['log']}", flush=True)
-        print(f"[suite] Shared evaluator: {evaluation['workers']} workers; manifest {directory / 'manifest.json'}", flush=True)
+        if evaluation is not None:
+            print(f"[suite] Shared evaluator: {evaluation['workers']} workers", flush=True)
+        if "rna" in plan["jobs"]:
+            rna = plan["jobs"]["rna"]
+            print(f"[suite] RNA private evaluator: {rna['evaluation_workers']} workers; "
+                  f"{len(rna['evaluation_cpu_ids'])} reserved CPUs", flush=True)
+        print(f"[suite] manifest {directory / 'manifest.json'}", flush=True)
         _write_manifest(plan)
         restarts = 0
         while children and not stopping:
-            if service.poll() is not None:
+            if service is not None and service.poll() is not None:
                 if restarts >= plan["service_restarts"]:
                     raise RuntimeError(f"Shared evaluator exhausted its restart limit. See {evaluation['log']}")
                 restarts += 1
@@ -497,10 +556,11 @@ def run_plan(plan, startup_timeout_s):
         # The broker might have been SIGKILLed before its own cleanup. Its
         # durable job tokens identify sandbox trees without broad process kills.
         from evaluation.shared_service import reap_service_jobs
-        try:
-            reap_service_jobs(plan["evaluator"]["state_dir"])
-        except Exception as error:
-            cleanup_errors.append(str(error))
+        if plan["evaluator"] is not None:
+            try:
+                reap_service_jobs(plan["evaluator"]["state_dir"])
+            except Exception as error:
+                cleanup_errors.append(str(error))
         if cleanup_errors:
             plan["cleanup_errors"] = cleanup_errors
         try:
