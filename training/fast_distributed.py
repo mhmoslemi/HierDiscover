@@ -712,8 +712,9 @@ def worker_main(rank, world_size, cfg_dict, init_method, work_queue,
             import torch.distributed as dist
             from models.model_backend import load_backend
 
-            torch.set_num_threads(max(
-                1, int(os.cpu_count() or world_size) // int(world_size)))
+            allowed_cpus = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+                            else int(os.cpu_count() or world_size))
+            torch.set_num_threads(max(1, allowed_cpus // int(world_size)))
             torch.cuda.set_device(int(rank))
             memory_fraction = float(
                 cfg_dict.get("training_memory_fraction", 0.80))

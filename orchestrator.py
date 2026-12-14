@@ -893,7 +893,7 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
     from concurrent.futures import Future
     from problems.base import RewardResult
 
-    remote = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed")
+    remote = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed", "shared")
     if getattr(problem, "_saved_step_pool", None) is not None:
         reward_pool = problem._saved_step_pool
         stats = {"evaluation_backend": "saved", "evaluation_isolated": True,
@@ -904,6 +904,14 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                 return reward_pool, None, stats
             reward_pool, evaluate, stats = _evaluation_pool(
                 cfg, problem, problem._saved_step_pool.pending_count, step_idx, gen_pool, parallel_trainer)
+    elif getattr(cfg, "evaluation_backend", "local") == "shared":
+        from evaluation.shared_client import SharedStepPool
+        evaluator = problem._shared_evaluator
+        reward_pool = SharedStepPool(evaluator)
+        stats = {"evaluation_backend": "shared", "evaluation_isolated": True,
+                 "evaluation_workers": evaluator.capacity,
+                 "evaluation_cpu_count": evaluator.cpu_count,
+                 "evaluation_processes_per_cpu": 0}
     elif getattr(cfg, "evaluation_backend", "local") == "mixed":
         from evaluation.routing import EvaluationStepPool
         router = problem._nibi_evaluator
@@ -1194,7 +1202,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     # completion order at the batch update below so duplicates keep the same parent.
     admit_on_evaluation = sampler.upstream_archive and not local_replay
     archive_in_evaluation_order = ac1_archive or sampler.upstream_archive
-    nibi_eval = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed")
+    nibi_eval = getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed", "shared")
     parents = _sample_step_parents(sampler, cfg, exp_dir, step_idx, reuse_saved=pending_artifacts is not None)
     if step_idx == 0 and (not sampler.ac1_ttt_rollouts or pending_artifacts is not None):
         _rebind_interrupted_step_zero_selection(sampler, exp_dir, parents)
@@ -2175,12 +2183,14 @@ def _main(trainer_startup, run_resources):
         resume_dir = merged.pop("_resume_dir", None)
         saved_step_pool = None
         restart_step = 0
+        checkpoint_available = False
         if resume_dir:
             bind_setting_log(Path(resume_dir) / "setting.log")
             # Read only the cursor via memory-mapped CPU storage before model
             # loading, so stale overflow recovery cannot consume a new batch.
             checkpoint = _load_training_checkpoint(resume_dir, mmap=True)
             if checkpoint is not None:
+                checkpoint_available = True
                 if cfg.reset != ("reference_reset" in checkpoint):
                     raise ValueError("KL reference reset mode differs between config.json and training_state.pt")
                 restart_step = int(checkpoint["next_step"])
@@ -2205,7 +2215,18 @@ def _main(trainer_startup, run_resources):
                 from evaluation.resume import restart_from_checkpoint
                 run_resources.enter_context(restart_from_checkpoint(
                     resume_dir, restart_step, local_only=cfg.evaluation_backend == "local"))
+                # A manual resume starts the unfinished step again. Use a new
+                # evaluation namespace so old stochastic candidates cannot be
+                # mistaken for new requests with the same step/group indices.
+                if (Path(resume_dir) / "shared_eval").exists():
+                    from evaluation.shared_client import reset_shared_attempt
+                    reset_shared_attempt(resume_dir, getattr(cfg, "shared_eval_socket", None))
         exp_dir = make_experiment_dir(cfg, resume_dir=resume_dir, config_dict=merged)
+        shared_evaluator = None
+        if cfg.evaluation_backend == "shared" and restart_step < cfg.num_steps:
+            from evaluation.shared_client import SharedEvaluator
+            shared_evaluator = SharedEvaluator(cfg, exp_dir)
+            run_resources.callback(shared_evaluator.close)
         nibi_evaluator = None
         if (not finish_pending_step and cfg.evaluation_backend in ("nibi", "vulcan", "mixed")
                 and restart_step < cfg.num_steps):
@@ -2216,9 +2237,11 @@ def _main(trainer_startup, run_resources):
                 from evaluation.nibi import NibiEvaluator
                 nibi_evaluator = NibiEvaluator(cfg, exp_dir)
             run_resources.callback(nibi_evaluator.close)
-        supervisor_run_file = os.environ.get("TTT_SUPERVISOR_RUN_FILE")
-        if supervisor_run_file:
-            run_file = Path(supervisor_run_file)
+        for run_file_name in ("TTT_SUPERVISOR_RUN_FILE", "TTT_SUITE_RUN_FILE"):
+            run_file_value = os.environ.get(run_file_name)
+            if not run_file_value:
+                continue
+            run_file = Path(run_file_value)
             run_file_tmp = run_file.with_suffix(".tmp")
             run_file_tmp.write_text(str(Path(exp_dir).resolve()), encoding="utf-8")
             run_file_tmp.replace(run_file)
@@ -2305,6 +2328,8 @@ def _main(trainer_startup, run_resources):
         print(f"[denoising-report] using evaluation CPUs {list(denoising_report_cpus)}")
     if nibi_evaluator is not None:
         problem._nibi_evaluator = nibi_evaluator
+    if shared_evaluator is not None:
+        problem._shared_evaluator = shared_evaluator
     if saved_step_pool is not None:
         problem._saved_step_pool = saved_step_pool
     if getattr(problem, "problem_type", "") == "trimul":
@@ -2317,7 +2342,9 @@ def _main(trainer_startup, run_resources):
     # Dataset-specific seed metrics also resolve the automatic baseline target.
     # Replay uses the checkpoint archive and the saved prompts. Computing fresh
     # Tabula seeds here would unnecessarily run the MAGIC evaluator.
-    seeds = [] if local_replay else None
+    restored_shared_archive = (cfg.evaluation_backend == "shared" and
+                              (checkpoint_available or (resume_dir and restart_step >= cfg.num_steps)))
+    seeds = [] if local_replay or restored_shared_archive else None
     if cfg.problem == "denoising" and not local_replay:
         seeds = problem.seed_states()
     startup_log.begin_summary()
@@ -2345,6 +2372,10 @@ def _main(trainer_startup, run_resources):
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
     if local_replay:
         evaluation_mode = f"saved denoising results; {saved_step_pool.pending_count} missing evaluations"
+    elif cfg.evaluation_backend == "shared":
+        evaluation_mode = (f"shared FIFO, {shared_evaluator.capacity} total workers, "
+                           f"{cfg.eval_cpus} CPUs per evaluation" if shared_evaluator is not None
+                           else "shared FIFO; run already completed")
     elif cfg.evaluation_backend == "mixed":
         clusters = ", ".join(name.capitalize() for name in ("nibi", "vulcan") if cfg.evaluation[name])
         evaluation_mode = ("local CPU slots first; overflow to " if cfg.evaluation["local"] else "remote only: ") + clusters
@@ -2938,7 +2969,7 @@ def _main(trainer_startup, run_resources):
 
             pending_artifacts = None
 
-            if saved_step_pool is None and cfg.evaluation_backend in ("nibi", "vulcan", "mixed"):
+            if saved_step_pool is None and cfg.evaluation_backend in ("nibi", "vulcan", "mixed", "shared"):
                 from evaluation.nibi import partial_rollouts
                 pending_artifacts = partial_rollouts(exp_dir, step, cfg)
             # A newly initialized GPT-OSS LoRA has zero output. Resumed

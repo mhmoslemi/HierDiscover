@@ -165,9 +165,20 @@ def restart_from_checkpoint(run_dir, next_step, *, local_only):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise InfrastructureError("Another trainer is already resuming this run") from error
+        # A copied/stale checkpoint can lag behind completed step artifacts.
+        # Never classify those completed steps as unfinished or move them away.
+        steps = [path for path in run.glob("step[0-9]*")
+                 if path.name[4:].isdigit() and int(path.name[4:]) >= next_step]
+        for directory in sorted(steps):
+            summary = directory / f"{directory.name}.summary.json"
+            if summary.is_file() and read(summary).get("completed"):
+                raise InfrastructureError(
+                    f"Completed {directory.name} is newer than checkpoint next_step={next_step}; "
+                    "restore its matching training_state.pt and adapter before resuming. "
+                    "No step artifacts were moved.")
         with ExitStack() as controllers:
             directories = [run / name for name in ("evaluation_routes", "nibi_eval", "vulcan_eval")]
-            for directory in directories:
+            for directory in [*directories, run / "shared_eval"]:
                 if directory.exists():
                     handle = controllers.enter_context((directory / "controller.lock").open("a"))
                     try:
@@ -200,8 +211,7 @@ def restart_from_checkpoint(run_dir, next_step, *, local_only):
                     transport.close()
 
             paths = [*directories, run / ".remote_step_restart.json"]
-            paths.extend(path for path in run.glob("step[0-9]*")
-                         if path.name[4:].isdigit() and int(path.name[4:]) >= next_step)
+            paths.extend(steps)
             paths = [path for path in paths if path.exists()]
             if paths:
                 backup_root = run / "_restarted_steps"

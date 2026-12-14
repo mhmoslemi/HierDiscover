@@ -46,6 +46,17 @@ def _resume_command(command, run_dir):
     return [*cleaned, "--resume", str(run_dir)]
 
 
+def _uses_shared_evaluation(command):
+    """Match argparse's last explicit backend without importing the trainer."""
+    backend = None
+    for index, argument in enumerate(command):
+        if argument == "--evaluation-backend" and index + 1 < len(command):
+            backend = command[index + 1]
+        elif argument.startswith("--evaluation-backend="):
+            backend = argument.split("=", 1)[1]
+    return backend == "shared"
+
+
 def restart_training(run_dir, *, continue_step=True):
     """Replace a stopped trainer while retaining its unfinished rollout batch."""
     command = [sys.executable, str(Path(__file__).resolve().parents[1] / "orchestrator.py"),
@@ -107,12 +118,16 @@ def supervise(command, *, initial_delay=2.0, maximum_delay=60.0):
                 returncode = child.wait()
                 restart_requested = restart_file.is_file()
                 evaluation_requested = returncode == 0 and eval_file.is_file()
+                killed = returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
+                # Shared evaluations and their committed rollout inputs are
+                # durable. Reconnect after a killed trainer rather than moving
+                # its pending step aside and evaluating new stochastic code.
+                continue_shared = killed and _uses_shared_evaluation(active_command)
                 environment["TTT_SUPERVISOR_CONTINUE_STEP"] = (
-                    "1" if evaluation_requested or restart_requested else "0")
+                    "1" if evaluation_requested or restart_requested or continue_shared else "0")
                 if restart_requested and restart_file.read_text(encoding="utf-8").strip() == NEXT_STEP_RESTART:
                     command = [argument for argument in command if argument not in ("--finish-pending-step", "--resume-pending-evaluations")]
                     environment["TTT_SUPERVISOR_CONTINUE_STEP"] = "0"
-                killed = returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
                 if stopping or not (killed or restart_requested or evaluation_requested):
                     return returncode
                 try:

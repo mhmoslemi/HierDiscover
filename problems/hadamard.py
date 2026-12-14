@@ -138,13 +138,23 @@ class Hadamard(Problem):
                     f"```python\n{task.SEED_PROGRAM}\n```", ParentContext(),
                     float(self.cfg["sandbox_timeout_s"]))
 
-            # Same 16 evaluations and max reduction as SimpleTES. Bound local
-            # concurrency to the available CPUs; this does not change repeats.
-            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-            workers = max(1, min(task.INIT_EVAL_REPEATS, cpus // self.eval_cpus,
-                                 int(self.cfg.get("local_eval_workers", task.INIT_EVAL_REPEATS))))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                outcomes = list(pool.map(evaluate_seed, range(task.INIT_EVAL_REPEATS)))
+            # Startup candidates consume the same global slots as rollouts.
+            evaluator = getattr(self, "_shared_evaluator", None)
+            if evaluator is not None:
+                futures = [evaluator.submit(
+                    f"seed-{index}", f"```python\n{task.SEED_PROGRAM}\n```", ParentContext())
+                    for index in range(task.INIT_EVAL_REPEATS)]
+                try:
+                    outcomes = [future.result() for future in futures]
+                finally:
+                    evaluator.release(set(futures))
+            else:
+                # Same repeats and max reduction as SimpleTES in standalone mode.
+                cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+                workers = max(1, min(task.INIT_EVAL_REPEATS, cpus // self.eval_cpus,
+                                     int(self.cfg.get("local_eval_workers", task.INIT_EVAL_REPEATS))))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    outcomes = list(pool.map(evaluate_seed, range(task.INIT_EVAL_REPEATS)))
             measured = max(outcomes, key=lambda result: result.reward if result.valid else -float("inf"))
             if not measured.valid:
                 raise RuntimeError(f"Hadamard seed evaluation failed: {measured.msg}")

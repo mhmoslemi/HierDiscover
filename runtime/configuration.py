@@ -126,7 +126,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-circles", type=int, default=None)
     p.add_argument("--target", type=float, default=None)
     p.add_argument("--sandbox-timeout-s", type=float, default=None)
-    p.add_argument("--evaluation-backend", choices=("local", "nibi", "vulcan"), default=None)
+    p.add_argument("--evaluation-backend", choices=("local", "nibi", "vulcan", "shared"), default=None)
+    p.add_argument("--shared-eval-socket", default=None, metavar="PATH",
+                   help="Unix socket for --evaluation-backend shared. Launch-scoped; "
+                        "never inherited when resuming a standalone run.")
     p.add_argument("--nibi-host", default=None, help="SSH alias on the training host")
     p.add_argument("--nibi-python", default=None)
     p.add_argument("--nibi-root", default=None, help="Shared absolute scratch directory on the evaluation cluster")
@@ -651,7 +654,9 @@ def load_config():
     available_gpu_ids = parse_gpu_ids(inventory_value, field=inventory_source)
     roles = allocate_gpu_roles(
         available_gpu_ids, merged["problem"], merged.get("problem_type"))
-    os_scheduled_cpu_evaluation = not roles.gpu_problem and merged["hardware_profile"] == "H100"
+    os_scheduled_cpu_evaluation = (not roles.gpu_problem
+                                   and merged["hardware_profile"] == "H100"
+                                   and merged["evaluation_backend"] != "shared")
     if not roles.gpu_problem:
         if merged["problem"] == "ac1":
             if merged.get("eval_cpus") != 1:

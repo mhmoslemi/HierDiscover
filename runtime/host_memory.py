@@ -147,10 +147,19 @@ def automatic_activation_offload_budget_bytes(
         return 0
     total = max(1, int(info.get("total", 0)))
     available = max(0, int(info.get("available", total)))
-    return min(
+    budget = min(
         max(0, int(total * (1.0 - reserve_fraction))),
         max(0, available - free_reserve_bytes),
     )
+    # A multi-run launcher allocates a separate share to each trainer. Keep
+    # ordinary single-run automatic sizing unchanged when no cap is supplied.
+    override = os.environ.get("TTT_ACTIVATION_OFFLOAD_BUDGET_GIB")
+    if override is not None:
+        cap = float(override)
+        if not math.isfinite(cap) or cap <= 0:
+            raise ValueError("TTT_ACTIVATION_OFFLOAD_BUDGET_GIB must be finite and positive")
+        budget = min(budget, int(cap * GIB))
+    return budget
 
 
 def host_memory_reserve_bytes(info, hardware_profile="RTX6000"):

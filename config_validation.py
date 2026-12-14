@@ -14,6 +14,7 @@ ADVANTAGE_MODES = ("entropic", *HINGE_MODES)
 PARENT_SELECTION_MODES = ("puct", "uct")
 UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising", "hadamard"})
 ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber", "hadamard"})
+SHARED_EVALUATION_PROBLEMS = frozenset({"ac1", "ac2", "hadamard"})
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
 DEFAULT_RESET_THRESHOLD = 4e-4
 

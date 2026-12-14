@@ -1,19 +1,43 @@
 """Resolve YAML resource routing and the existing single-cluster CLI."""
 
 import math
+from pathlib import Path
 
-from config_validation import normalize_evaluation
+from config_validation import SHARED_EVALUATION_PROBLEMS, normalize_evaluation
 
 
 def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
     from evaluation.nibi import DEFAULT_JOBS
 
     for key in list(merged):
-        if key.startswith(("vulcan", "nibi")) or key == "evaluation_remotes":
+        if key.startswith(("vulcan", "nibi", "shared_eval_")) or key == "evaluation_remotes":
             merged.pop(key)
 
     # Explicit CLI selection wins; otherwise use the current YAML resources.
     backend = args.evaluation_backend
+    shared_socket = getattr(args, "shared_eval_socket", None)
+    if backend == "shared":
+        if merged["problem"] not in SHARED_EVALUATION_PROBLEMS:
+            raise ValueError(f"Shared evaluation supports {sorted(SHARED_EVALUATION_PROBLEMS)}")
+        problem_type = getattr(args, "problem_type", None) or merged.get("problem_type")
+        if merged["problem"] in {"ac1", "ac2"} and problem_type != merged["problem"]:
+            raise ValueError("Shared AC evaluation requires problem_type to match problem")
+        if not isinstance(shared_socket, str) or not shared_socket.strip():
+            raise ValueError("--evaluation-backend shared requires --shared-eval-socket PATH")
+        if getattr(args, "finish_pending_step", False):
+            raise ValueError("Shared evaluation does not support --finish-pending-step; use ordinary --resume")
+        # This launch explicitly delegates all evaluation to the service. The
+        # normal YAML resource schema remains unchanged for standalone runs.
+        merged["evaluation"] = {"local": False, "nibi": [], "vulcan": []}
+        merged["evaluation_backend"] = "shared"
+        merged["shared_eval_socket"] = str(Path(shared_socket).expanduser().resolve())
+        merged["eval_cpus"] = 2
+        merged["reward_workers"] = 1
+        merged["local_eval_workers"] = None
+        print("[config] shared evaluation: two CPUs per worker; local_eval_workers is ignored")
+        return
+    if shared_socket is not None:
+        raise ValueError("--shared-eval-socket requires --evaluation-backend shared")
     if (backend is None and "evaluation" not in yaml_config
             and saved.get("evaluation_backend") in ("nibi", "vulcan")):
         backend = saved["evaluation_backend"]
@@ -33,8 +57,12 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
                 jobs = DEFAULT_JOBS if backend == "nibi" else "2734895"
             resources[backend] = jobs.split(",")
     else:
-        resources = dict(yaml_config.get("evaluation", saved.get("evaluation", {
-            "local": True, "nibi": [], "vulcan": []})))
+        fallback = {"local": True, "nibi": [], "vulcan": []}
+        # A saved shared run has all ordinary resources disabled. It must not
+        # keep that launch-only choice when started without the service.
+        if saved.get("evaluation_backend") != "shared":
+            fallback = saved.get("evaluation", fallback)
+        resources = dict(yaml_config.get("evaluation", fallback))
         for name in ("nibi", "vulcan"):
             jobs = getattr(args, f"{name}_jobs", None)
             if jobs is not None:

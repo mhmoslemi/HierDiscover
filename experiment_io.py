@@ -290,7 +290,7 @@ def make_experiment_dir(cfg, root: str = "runs", resume_dir=None,
             path.mkdir(parents=True)
             break
         except FileExistsError:
-            if getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed"):
+            if getattr(cfg, "evaluation_backend", "local") in ("nibi", "vulcan", "mixed", "shared"):
                 suffix += 1
                 path = Path(root) / f"{name}-{suffix}"
                 continue
