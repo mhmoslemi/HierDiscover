@@ -84,11 +84,9 @@ def evaluate_batch(path):
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
         raise RuntimeError("TriMul evaluation coordinator requires an empty CUDA_VISIBLE_DEVICES")
 
-    from experiment_io import save_rollout
-    from generation.gen_workers import make_progress_bar
-    from problems.base import ParentContext, RewardResult
     from problems.gpu_mode import GpuMode
-    from runtime.trimul_reporting import evaluate_step_best, report_completed
+    from runtime.gpu_eval_guard import evaluation_gpu_guard
+    from runtime.trimul_reporting import report_completed
 
     path = Path(path)
     batch = json.loads(path.read_text(encoding="utf-8"))
@@ -99,6 +97,20 @@ def evaluate_batch(path):
     problem = GpuMode(batch["config"])
     if problem.problem_type != "trimul" or not problem.kernel_gpu_ids:
         raise ValueError("isolated evaluation requires TriMul and at least one evaluation GPU")
+    with evaluation_gpu_guard(batch["config"], problem.kernel_gpu_ids):
+        _evaluate_pending_batch(path, batch, problem)
+    # Do not let the supervisor restore models until protection is released.
+    batch["completed"] = True
+    _save_batch(path, batch)
+
+
+def _evaluate_pending_batch(path, batch, problem):
+    from experiment_io import save_rollout
+    from generation.gen_workers import make_progress_bar
+    from problems.base import ParentContext, RewardResult
+    from runtime.trimul_reporting import evaluate_step_best
+
+    root, step = path.parent.parent, int(batch["step"])
     problem.begin_evaluation_batch()
 
     def evaluate(row):
@@ -154,7 +166,6 @@ def evaluate_batch(path):
     reporting_begin = time.monotonic()
     evaluate_step_best(root, step, batch, problem)
     batch["reporting_seconds"] = time.monotonic() - reporting_begin
-    batch["completed"] = True
     _save_batch(path, batch)
 
 

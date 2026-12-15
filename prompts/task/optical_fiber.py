@@ -17,7 +17,7 @@ Your task is to write a Python program that generates a hollow-core anti-resonan
 
 {description}
 
-Geometry API and an example of the required program structure:
+Geometry API (the complete starting or parent program follows below):
 ```python
 {geometry_api}
 ```
@@ -30,6 +30,8 @@ We will validate your geometry and run a fixed full-vectorial finite-element mod
 {state_ctx}
 
 Reason about how you could improve this fiber. Consider:
+- Which measured wavelength and loss mechanism limits the parent? If it has no measurements yet, treat its performance as unknown.
+- Begin with a physically motivated change to wall thickness, tube size, nesting, or spacing. Keep glass contacts and surviving membranes intact.
 - Could a different tube arrangement, nesting pattern, or cross-sectional shape improve guidance at both wavelengths?
 - Could different wall thicknesses or gaps reduce the worst-wavelength loss?
 - Could you increase higher-order-mode suppression without sacrificing the weaker wavelength?
@@ -49,9 +51,15 @@ For each wavelength, the evaluator selects a core-guided fundamental mode and me
 
 HOMER is 10 * log10(higher-order-mode total loss / fundamental-mode total loss), using the evaluator's mode-selection rules. The surface-scattering contribution is 100 * (1550 / wavelength_nm)**2.5 * surface_overlap_um_inv, where the interface field is measured by the solver.
 
-The score takes the highest loss and the lowest HOMER across the two wavelengths independently. Loss below 0.1 dB/km and HOMER above 20 dB earn no further credit. The score can be negative; lower is always better. Chromatic dispersion is disabled and does not contribute to this task.
+The score takes the highest loss and the lowest HOMER across the two wavelengths independently. Loss below 0.1 dB/km and HOMER above 20 dB earn no further credit. The score can be negative; lower is always better. The target -19.9 is the mathematical score floor, not a measured literature result. Chromatic dispersion is disabled and does not contribute to this task.
+
+The evaluator reports mesh-convergence warnings when available. An unconverged or refinement-limited result can underestimate loss, especially for nested tubes. Preserve meshable features and avoid tiny accidental gaps; a low score alone does not establish numerical convergence.
 
 A geometry violation, a failed wavelength solve, or missing or nonfinite required metrics rejects the whole candidate. Successful results at only one wavelength are insufficient. The runner performs the validation and physical evaluation after your program constructs its geometry."""
+
+
+INITIAL_CONTEXT = """The starting program below is a five-group double-nested anti-resonant fiber (DNANF), reconstructed from the SEM image in Petrovich et al., Nature Photonics (2025), Fig. 1a (doi:10.1038/s41566-025-01747-5).
+It is the Fig. 1 calibration sample, with estimated circular walls and wall_scale=1.26; it is not the Fig. 2 record-loss fiber. Its geometry passes our structural checks, but its score under this benchmark has not been measured. Use it as a starting construction and return an improved complete program. Its constants and topology are editable; there is no requirement to preserve five groups or the original nesting."""
 
 
 GEOMETRY_API = '''import math
@@ -62,26 +70,13 @@ from hcf_geometry import Circle, HollowCoreFiber, Polygon, Ring, TopologyGenerat
 # Polygon(vertices=[(x, y), ...], material="air" or "glass")
 # Later elements overwrite earlier material where they overlap.
 # Unpainted space is glass, including the outer jacket.
-# This example shows a six-tube geometry; its physical score is not assumed.
-
-class DiscoveredTopology(TopologyGenerator):
-    def generate(self) -> HollowCoreFiber:
-        fiber = HollowCoreFiber(outer_radius=40.0)
-        fiber.add_element(Circle(0.0, 0.0, 34.75, material="air"))
-        for index in range(6):
-            angle = 2.0 * math.pi * index / 6
-            fiber.add_element(Ring(
-                24.58 * math.cos(angle), 24.58 * math.sin(angle),
-                9.8, 10.17, material="glass",
-            ))
-        return fiber
-
-    def to_params(self) -> dict:
-        return {}
-
-    @classmethod
-    def from_params(cls, params):
-        return cls(**params)
+# HollowCoreFiber(outer_radius=...) creates the glass disk.
+# fiber.add_element(...) paints a primitive onto it.
+# Define DiscoveredTopology(TopologyGenerator) with:
+#   generate(self) -> HollowCoreFiber
+#   to_params(self) -> dict
+#   @classmethod from_params(cls, params) -> DiscoveredTopology
+# DiscoveredTopology() must work with no arguments.
 '''
 
 

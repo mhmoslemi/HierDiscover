@@ -569,6 +569,11 @@ def append_step_result(exp_dir: Path, step: int, summary: dict):
         if report is not None:
             for field in ("n", "mean_us", "std_us", "ci95_low_us", "ci95_high_us"):
                 line += f"\t{prefix}_{field}={_number(report.get(field))}"
+    for label, metrics in (summary.get("optical_reporting") or {}).items():
+        line += f"\t{label}_optical_status={'measured' if metrics else 'unmeasured'}"
+        for field, value in metrics.items():
+            shown = str(value).lower() if isinstance(value, bool) else _number(value)
+            line += f"\t{label}_{field}={shown}"
     line += "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
@@ -578,7 +583,8 @@ def append_step_result(exp_dir: Path, step: int, summary: dict):
 
 
 def save_final_summary(exp_dir: Path, best_value, best_code, best_step,
-                       best_construction=None, best_raw_score=None, trimul_reporting=None):
+                       best_construction=None, best_raw_score=None, trimul_reporting=None,
+                       optical_metrics=None):
     """
     Write the end-of-run summary.
 
@@ -597,6 +603,9 @@ def save_final_summary(exp_dir: Path, best_value, best_code, best_step,
     }
     if trimul_reporting is not None:
         out["trimul_reporting"] = trimul_reporting
+    if optical_metrics is not None:
+        out["optical_metrics"] = optical_metrics
+        out["optical_status"] = "measured" if optical_metrics else "unmeasured"
     (exp_dir / "final.summary.json").write_text(json.dumps(out, indent=2))
     if best_code:
         (exp_dir / "best_code.py").write_text(best_code)

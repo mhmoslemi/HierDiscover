@@ -533,6 +533,9 @@ class GpuMode(Problem):
         if self.problem_type == "trimul" and cfg.get("evaluation_shares_generation"):
             from runtime.gpu_runtime import parse_gpu_ids
             self.kernel_gpu_ids = parse_gpu_ids(cfg["gpu_ids"], field="gpu_ids")
+        if self.problem_type == "trimul" and os.environ.get("CUDA_VISIBLE_DEVICES") != "":
+            from runtime.gpu_eval_guard import preflight_gpu_guard
+            preflight_gpu_guard(cfg, self.kernel_gpu_ids)
         self._kernel_gpu_slots = Queue()
         for gpu_id in self.kernel_gpu_ids:
             self._kernel_gpu_slots.put(gpu_id)

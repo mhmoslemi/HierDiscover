@@ -36,6 +36,7 @@ def source_bundle(backend="nibi"):
         "examples/hadamard/init_program.py", "examples/hadamard/hadamard_maximal_det_29.txt",
         "examples/hadamard/sources.json", "examples/hadamard/LICENSE",
         "problems/optical_fiber.py", "evaluation/optical_fiber.py",
+        "examples/optical_fiber/natphot2025_fig1.py",
         "requirements/requirements-optical.txt",
         "generation/__init__.py", "generation/output_validation.py",
         "examples/ac_inequalities/seeds.py",

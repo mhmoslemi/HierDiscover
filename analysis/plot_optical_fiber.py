@@ -116,16 +116,28 @@ def render_geometry(geometry, output, *, score=None, title="Best optical fiber",
         if metrics:
             fig.text(.065, .035, f"Outer diameter: {2 * radius:g} µm  |  Geometry elements: {len(fiber.elements)}",
                      fontsize=10.5, color=muted)
-            table_axis = fig.add_axes([.695, .17, .28, .135])
+            table_axis = fig.add_axes([.655, .17, .33, .135])
             table_axis.axis("off")
+            def component(label, name):
+                value = metrics.get(f"band_{label.split()[0]}_{name}")
+                return "—" if value is None else f"{value:.4g}"
             table = table_axis.table(
-                cellText=[[label, f"{loss:.6g}", f"{homer:.6g}"]
+                cellText=[[label, component(label, "confinement_loss_dB_km"),
+                           component(label, "surface_scattering_loss_dB_km"), f"{loss:.4g}", f"{homer:.4g}"]
                           for label, loss, homer in optical_metric_rows(metrics)],
-                colLabels=["Wavelength", "Loss (dB/km)", "HOMER (dB)"],
-                colWidths=[.29, .36, .35], cellLoc="right", bbox=[0, 0, 1, 1],
+                colLabels=["λ", "CL", "SSL", "Total", "HOMER"],
+                colWidths=[.24, .18, .18, .18, .22], cellLoc="right", bbox=[0, 0, 1, 1],
             )
             table.auto_set_font_size(False)
             table.set_fontsize(10)
+            fig.text(.655, .145, "CL + SSL = total loss (dB/km); HOMER in dB", fontsize=8, color=muted)
+            convergence = []
+            for band in ("1530", "1570"):
+                flag = metrics.get(f"band_{band}_adaptive_converged")
+                status = "unknown" if flag is None else ("yes" if flag else "no")
+                limited = metrics.get(f"band_{band}_mesh_budget_exhausted_at_iter0")
+                convergence.append(f"{band}: {status}" + (" (budget limited)" if limited else ""))
+            fig.text(.655, .025, "Mesh converged · " + " / ".join(convergence), fontsize=8, color=muted)
             for (row, column), cell in table.get_celld().items():
                 cell.set_edgecolor("#ced9df")
                 cell.get_text().set_color(ink)

@@ -1109,13 +1109,9 @@ def _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value):
         message = (f'[step {step_idx}] best-ever raw {problem.metric_name}: unavailable')
         print(f"\033[93m{message}\033[0m", flush=True)
     if getattr(problem, "name", None) == "optical_fiber":
-        from analysis.optical_metrics import read_optical_metrics, optical_metric_rows
-        metrics = read_optical_metrics(stdout=getattr(best_raw, "observation", ""))
-        if metrics:
-            for label, loss, homer in optical_metric_rows(metrics):
-                print(f"[step {step_idx}] best-ever optical {label}: loss={loss:.6g} dB/km; HOMER={homer:.6g} dB", flush=True)
-        else:
-            print(f"[step {step_idx}] best-ever optical loss/HOMER: unavailable", flush=True)
+        from analysis.optical_metrics import optical_state_metrics, optical_report_lines
+        for line in optical_report_lines(optical_state_metrics(best_raw)):
+            print(f"[step {step_idx}] best-ever optical {line}", flush=True)
     return best_seen_result
 
 
@@ -1323,7 +1319,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             raw_score=result.raw_score, construction=result.construction,
             observation=result.stdout, poisson=result.poisson,
             construction_length=construction_length,
-            metrics=result.metrics if problem.name == "hadamard" else None,
+            metrics=result.metrics if problem.name in {"hadamard", "optical_fiber"} else None,
         )
         return child
 
@@ -2088,6 +2084,14 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     if trimul_report is not None:
         step_stats["trimul_reporting"] = trimul_report
         step_stats["trimul_reporting_seconds"] = isolated_batch.get("reporting_seconds", 0.0)
+    if problem.name == "optical_fiber":
+        from analysis.optical_metrics import optical_state_metrics, optical_report_lines
+        step_stats["optical_reporting"] = {
+            "step_best": optical_state_metrics(step_best_result),
+            "best_seen": optical_state_metrics(best_seen_result),
+        }
+        for line in optical_report_lines(step_stats["optical_reporting"]["step_best"]):
+            print(f"[step {step_idx}] step-best optical {line}", flush=True)
     if hinge_mode:
         step_stats["hinge_frontier_before"] = hinge_frontier
         step_stats["hinge_frontier_after"] = hinge_frontier_after
@@ -2456,6 +2460,9 @@ def _main(trainer_startup, run_resources):
     if seeds is None:
         seeds = problem.seed_states()
     print(f"[init] problem produced {len(seeds)} seed state(s)")
+    if cfg.problem == "optical_fiber":
+        print("[optical] New runs start from the Fig. 1 DNANF construction; its score is unmeasured. "
+              "Resumes restore their saved archive.")
     setting_log_only("Settings: setting.log   |   Terminal: temirnal.log   |   Results: result.txt")
     print = console_print
     if restart_step == 0:
@@ -3133,6 +3140,10 @@ def _main(trainer_startup, run_resources):
         if ac1_ttt_rollouts or cfg.problem == "denoising":
             best_code = ttt_ac1_program(best_code) or best_code
         print(f"\n--- best code ---\n{best_code}\n--- end ---")
+        optical_final = None
+        if problem.name == "optical_fiber":
+            from analysis.optical_metrics import optical_state_metrics
+            optical_final = optical_state_metrics(best)
         save_final_summary(exp_dir, best.value, best_code, best.timestep,
                            best_construction=(_as_float_list(
                                getattr(best, "construction", None),
@@ -3142,7 +3153,7 @@ def _main(trainer_startup, run_resources):
                            best_raw_score=(float(best.raw_score) if best.raw_score is not None else None),
                            trimul_reporting=(
                                trimul_reporting.state_report(exp_dir, best)
-                               if is_trimul else None))
+                               if is_trimul else None), optical_metrics=optical_final)
     else:
         print("No valid solution was ever produced.")
         save_final_summary(exp_dir, None, None, None)

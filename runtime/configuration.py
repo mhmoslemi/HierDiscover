@@ -830,6 +830,10 @@ def load_config():
     # Resumes must keep the reward units stored in the archive and training state.
     from problems.base import TRIMUL_REWARD_POINTS
     reward_task = str(merged.get("problem_type", merged["problem"])).lower()
+    if reward_task == "trimul" and "trimul_gpu_guard" in ydict:
+        # Evaluation protection follows the launch YAML on resume, not the
+        # historical training/search configuration.
+        merged["trimul_gpu_guard"] = ydict["trimul_gpu_guard"]
     if reward_task == 'trimul' and (not saved) and True:
         merged["fail_score"] = 0.0
         if reward_task in {"trimul", "mla_decode_nvidia"}:

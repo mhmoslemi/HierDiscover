@@ -22,7 +22,11 @@ class OpticalFiber(Problem):
             raise ValueError("optical_fiber fail_score must be finite and <= 0")
 
     def build_prompt(self, parent: ParentContext):
-        context = render_state_context(self.metric_name, self.target, parent, maximize=False)
+        initial = bool(parent.code.strip()) and parent.raw_score is None
+        context = render_state_context(self.metric_name, self.target, parent, maximize=False,
+                                       starter_program=initial)
+        if initial:
+            context = task.INITIAL_CONTEXT + "\n\n" + context
         return [{"role": "user", "content": task.TASK_PROMPT.format(
             description=task.DESCRIPTION, geometry_api=task.GEOMETRY_API,
             evaluator=task.EVALUATOR, state_ctx=context, rules=task.RULES)}]
@@ -59,14 +63,37 @@ class OpticalFiber(Problem):
         }
         result.metrics["worst_loss_dB_km"] = max(result.metrics[f"band_{label}_loss_dB_km"] for label in ("1530", "1570"))
         result.metrics["worst_hom_extinction_ratio_dB"] = min(result.metrics[f"band_{label}_hom_extinction_ratio_dB"] for label in ("1530", "1570"))
+        for label in ("1530", "1570"):
+            for name in ("adaptive_converged", "adaptive_iterations", "final_dofs",
+                         "mesh_budget_exhausted_at_iter0", "hom_found", "core_fraction",
+                         "confinement_loss_dB_km", "surface_scattering_loss_dB_km"):
+                key = f"band_{label}_{name}"
+                if key in metrics:
+                    result.metrics[key] = metrics[key]
         # Valid rewards are positive, bounded by 1; invalid programs keep fail_score.
         result.reward = 1.0 / (1.0 + raw - evaluator.TARGET)
         result.msg = f"{evaluator.BENCHMARK_VERSION}; Final Validation Score: {raw:.9g}"
         feedback = [f"band_{label}: loss_dB_km={float(metrics[f'band_{label}_loss_dB_km']):.9g}, "
                     f"HOMER_dB={float(metrics[f'band_{label}_hom_extinction_ratio_dB']):.9g}"
                     for label in ("1530", "1570")]
+        for index, label in enumerate(("1530", "1570")):
+            for name, alias in (("confinement_loss_dB_km", "CL"),
+                                ("surface_scattering_loss_dB_km", "SSL"),
+                                ("final_dofs", "dofs")):
+                value = metrics.get(f"band_{label}_{name}")
+                if value is not None:
+                    feedback[index] += f"; {alias}={float(value):.6g}"
+            for name, alias in (("adaptive_converged", "converged"),
+                                ("mesh_budget_exhausted_at_iter0", "refinement_limited")):
+                value = metrics.get(f"band_{label}_{name}")
+                if isinstance(value, bool):
+                    feedback[index] += f"; {alias}={str(value).lower()}"
         result.stdout = "\n".join([stdout, *feedback, f"Final Validation Score: {raw:.9g}"]).strip()
         return result
 
     def seed_states(self):
-        return [SeedState(value=0.0, raw_score=None) for _ in range(self.num_seed_states)]
+        # The first generation improves the supplied Fig. 1 construction.
+        # It is not a measured archive optimum: only FEM can supply its score.
+        source = (evaluator.ROOT / "examples/optical_fiber/natphot2025_fig1.py").read_text()
+        return [SeedState(code=source, value=0.0, raw_score=None)
+                for _ in range(self.num_seed_states)]
