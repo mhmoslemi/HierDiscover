@@ -30,38 +30,33 @@ height_sequence_1 = np.array([5.200184997192447, 6.700330836938635, 7.7099318431
 
 # ---- model code below ----
 """
-Hybrid stochastic‑gradient search for the autoconvolution bound.
+Hybrid optimizer for the autoconvolution bound (≈1000 s budget).
 
-The search proceeds in several phases under the given time budget:
+Main ideas
+-----------
+* Phase‑0 – very fast random sampling of many analytic families (n≈1 k‑8 k)
+  and a few cheap permutations (including random shuffles).  Goal: beat the
+  initial construction quickly.
+* Phase‑1 – long simulated‑annealing on both permutation and the heights.
+  The move set includes swaps, block‑swaps, short reversals, insertions,
+  mass‑transfer and jitter.  Temperature follows a linear cooling schedule.
+* Phase‑2 – L‑BFGS‑B polishing of the current best using a smooth‑max surrogate.
+  Several independent restarts (up to a time limit) are performed.
+* Phase‑3 – final tiny greedy mass‑transfer refinement.
 
-1. **Broad random sampling** – generate many analytic families (exponential,
-   power‑law, beta, Gaussian, …) with random parameters, apply a handful of
-   cheap orderings and keep the best sequence.
+The heavy work (convolution, gradient) is done with FFT‑based
+implementations (`fast_score` / `smooth_max_objective`).  The code monitors
+elapsed time continuously and stops each phase as soon as the global deadline
+is reached.
 
-2. **Targeted family search** – concentrate on the most promising families
-   (extreme ordering of a random shape) for a longer period.
-
-3. **Smooth‑max gradient descent** – starting from jittered copies of the
-   current best, minimise a log‑sum‑exp surrogate of the maximum convolution.
-   The temperature is lowered geometrically; a simple gradient step with
-   non‑negativity projection and mean‑normalisation is used.  Several
-   independent restarts are performed.
-
-4. **Final greedy mass‑transfer refinement** – tiny transfers of mass between
-   two positions are attempted until no improvement is found.
-
-All heavy work (convolution, gradients) is performed with FFTs.  The routine
-keeps the best sequence found and returns it as a plain list of heights.
+The returned list is a plain Python list of non‑negative heights; the external
+evaluator will clip and renormalise it as required.
 """
 
 import time
 import numpy as np
 from scipy.fft import rfft, irfft, next_fast_len
-
-# ----------------------------------------------------------------------
-# Global limits
-# ----------------------------------------------------------------------
-MAX_POINTS = 600_000          # hard limit of the external evaluator
+from scipy.optimize import minimize, Bounds
 
 # ----------------------------------------------------------------------
 # Utility helpers
@@ -76,8 +71,7 @@ def scale_to_mean_one(arr):
 
 def fast_score(h):
     """
-    FFT‑based evaluation of 2·n·max(conv)/sum² – identical to
-    the external `evaluate_sequence`.
+    FFT‑based evaluation of 2·n·max(conv)/sum² – identical to evaluate_sequence.
     """
     h = np.asarray(h, dtype=np.float64)
     n = h.shape[0]
@@ -88,10 +82,10 @@ def fast_score(h):
 
 
 # ----------------------------------------------------------------------
-# Ordering heuristics
+# Ordering heuristics (cheap permutations)
 # ----------------------------------------------------------------------
 def extreme_ordering(arr):
-    """Place the largest values at the farthest positions from the centre."""
+    """Place the largest values at the ends (far from centre) – symmetric."""
     n = arr.shape[0]
     sorted_vals = np.sort(arr)[::-1]
     dist = np.abs(np.arange(n) - (n - 1) / 2)
@@ -102,7 +96,7 @@ def extreme_ordering(arr):
 
 
 def central_ordering(arr):
-    """Place larger values near the centre (opposite of extreme)."""
+    """Descend values, assign them to positions ordered by distance to centre."""
     n = arr.shape[0]
     sorted_vals = np.sort(arr)[::-1]
     positions = np.argsort(np.abs(np.arange(n) - (n - 1) / 2))
@@ -112,17 +106,17 @@ def central_ordering(arr):
 
 
 def descending_ordering(arr):
-    """Simple decreasing sort."""
+    """Simply sort in decreasing order."""
     return np.sort(arr)[::-1]
 
 
 def ascending_ordering(arr):
-    """Simple increasing sort."""
+    """Sort in increasing order."""
     return np.sort(arr)
 
 
 def alternating_ordering(arr):
-    """Largest, smallest, 2nd‑largest, 2nd‑smallest, …."""
+    """Largest, smallest, second‑largest, second‑smallest, …."""
     vals = np.sort(arr)[::-1]          # descending
     n = vals.shape[0]
     out = np.empty_like(vals)
@@ -287,10 +281,10 @@ def triangular_shape(n):
 
 
 # ----------------------------------------------------------------------
-# Random shape factories
+# Random shape factory (occasionally mixed)
 # ----------------------------------------------------------------------
 def draw_random_shape(rng, n):
-    """Pick a single analytic family uniformly and instantiate it."""
+    """Uniformly pick one analytic family and instantiate it."""
     fam = rng.integers(0, 16)  # 0‑15 families
     if fam == 0:   # exponential decay
         lam = rng.uniform(0.0005, 0.02) * n
@@ -338,8 +332,8 @@ def draw_random_shape(rng, n):
 
 def draw_extended_random_shape(rng, n):
     """
-    Occasionally mix two independent families (or a triangular shape)
-    and renormalise.
+    Random shape; 25 % of the time it is mixed with a second independent
+    family (or a triangular shape) and then renormalised.
     """
     base = draw_random_shape(rng, n)
     if rng.random() < 0.25:
@@ -353,21 +347,22 @@ def draw_extended_random_shape(rng, n):
 
 
 # ----------------------------------------------------------------------
-# Smooth‑max surrogate (gradient for optimisation)
+# Smooth‑max surrogate (used inside L‑BFGS polishing)
 # ----------------------------------------------------------------------
-def smooth_max_and_grad(h, T):
+def smooth_max_objective(h, ctx):
     """
     Log‑sum‑exp approximation of max(conv) together with its gradient.
-    Returns (loss, grad) where loss ≈ max(conv) for small T.
+    Updates the global best stored in ``ctx``.
     """
+    if time.monotonic() >= ctx["deadline"]:
+        raise RuntimeError("deadline")
     h = np.asarray(h, dtype=np.float64)
     n = h.shape[0]
     mass = h.sum()
     if mass <= 0.0:
-        # degenerate case – return a huge loss and zero gradient
-        return 1e12, np.zeros_like(h)
+        return 1e12, np.full_like(h, -1e12)
 
-    fft_len = next_fast_len(2 * n - 1)
+    fft_len = ctx["nfft"]
     spec = rfft(h, fft_len)
     conv = irfft(spec * spec, fft_len)[: 2 * n - 1]
 
@@ -375,68 +370,210 @@ def smooth_max_and_grad(h, T):
     ratios = scale * conv
     peak = ratios.max()
 
-    # weights for the smooth max
+    # update global best
+    if peak < ctx["best_score"]:
+        ctx["best_score"] = peak
+        ctx["best_seq"] = h.copy()
+
+    T = ctx["temp"]
     w = np.exp((ratios - peak) / T)
     w_sum = w.sum()
-    if w_sum == 0.0:
-        w = np.zeros_like(w)
-    else:
-        w /= w_sum
+    w = w / w_sum if w_sum != 0.0 else np.zeros_like(w)
 
     loss = peak + T * np.log(w_sum)
 
-    # gradient computation
-    w_spec = rfft(w, fft_len)
-    corr = irfft(w_spec * spec.conj(), fft_len)[:n]
-
-    avg_ratio = (w * ratios).sum()
-    grad = 2.0 * scale * corr - 2.0 * avg_ratio / mass
+    # gradient: 2*scale*corr - 2*(w·ratios)/mass
+    corr = irfft(rfft(w, fft_len) * spec.conj(), fft_len)[:n]
+    grad = 2.0 * scale * corr - 2.0 * np.dot(w, ratios) / mass
     return float(loss), grad
 
 
-# ----------------------------------------------------------------------
-# Gradient‑based optimisation (smooth‑max descent)
-# ----------------------------------------------------------------------
-def gradient_optimize(start_seq, deadline):
+def polish_sequence(seq, deadline, fine=True):
     """
-    Refine `start_seq` by minimising the smooth‑max surrogate.
-    Returns (best_seq, exact_score).
+    Cascade of L‑BFGS‑B refinements with a decreasing temperature ladder.
+    Returns the best sequence encountered and its (exact) score.
     """
-    h = np.maximum(start_seq, 0.0)
-    if h.mean() == 0.0:
-        h = np.ones_like(h)
-    h = h / h.mean()                     # enforce mean = 1
+    x = scale_to_mean_one(seq)
 
-    # geometric temperature schedule from 5e‑2 down to 1e‑12 (≈30 steps)
-    Ts = np.logspace(np.log10(5e-2), np.log10(1e-12), num=30)
+    ctx = {
+        "deadline": deadline,
+        "nfft": next_fast_len(2 * len(x) - 1),
+        "best_seq": x.copy(),
+        "best_score": fast_score(x),
+        "temp": 0.1,
+    }
 
-    for T in Ts:
-        # a modest number of inner gradient steps for each temperature
-        for _ in range(250):
-            if time.monotonic() >= deadline:
-                return h, fast_score(h)
+    # a reasonably fine ladder; can be shortened if time is scarce
+    if fine:
+        temps = (
+            5e-2, 2e-2, 1e-2, 5e-3, 2e-3, 1e-3, 5e-4, 2e-4, 1e-4,
+            5e-5, 2e-5, 1e-5, 5e-6, 2e-6, 1e-6, 5e-7, 2e-7, 1e-7,
+            5e-8, 2e-8, 1e-8, 5e-9, 2e-9, 1e-9,
+        )
+    else:
+        temps = (5e-2, 2e-2, 1e-2, 5e-3, 2e-3, 1e-3, 5e-4, 2e-4, 1e-4)
 
-            loss, grad = smooth_max_and_grad(h, T)
+    for T in temps:
+        if time.monotonic() >= deadline:
+            break
+        ctx["temp"] = T
+        try:
+            res = minimize(
+                smooth_max_objective,
+                x,
+                args=(ctx,),
+                jac=True,
+                method="L-BFGS-B",
+                bounds=Bounds(0.0, np.inf),
+                options={"maxiter": 1500,
+                         "ftol": 1e-12,
+                         "gtol": 1e-9,
+                         "maxcor": 12,
+                         "maxls": 20},
+            )
+        except RuntimeError:
+            break
 
-            # step size tied to temperature (smaller T → smaller steps)
-            step = 0.4 * T
-            # simple back‑tracking line search
-            for _ in range(5):
-                new_h = h - step * grad
-                new_h = np.maximum(new_h, 0.0)
-                if new_h.mean() == 0.0:
-                    new_h = np.ones_like(new_h)
-                new_h = new_h / new_h.mean()
-                new_loss, _ = smooth_max_and_grad(new_h, T)
-                if new_loss < loss:
-                    h, loss = new_h, new_loss
-                    break
-                step *= 0.5
+        if np.isfinite(res.x).all() and res.x.max() > 0.0:
+            x = res.x / np.mean(res.x)   # keep mean = 1
+
+    best = scale_to_mean_one(ctx["best_seq"])
+    return best, ctx["best_score"]
+
+
+def restart_polish(seq, deadline, max_restarts=80):
+    """Perform several independent polishing runs starting from jittered clones."""
+    best = seq.copy()
+    best_sc = fast_score(best)
+    rng = np.random.default_rng()
+    tries = 0
+    while time.monotonic() < deadline and tries < max_restarts:
+        pert = best * np.exp(rng.normal(0.0, 0.07, size=best.shape))
+        pert = pert / pert.mean()
+        cand_seq, cand_sc = polish_sequence(pert, deadline, fine=False)
+        if cand_sc < best_sc:
+            best, best_sc = cand_seq, cand_sc
+            print(f"[restart {tries}] improved score = {cand_sc:.12f}", flush=True)
+        tries += 1
+    return best, best_sc
+
+
+# ----------------------------------------------------------------------
+# Simulated annealing with an extended move set
+# ----------------------------------------------------------------------
+def anneal_with_block_swap(seq, deadline):
+    """
+    Simulated annealing on the permutation and values of ``seq``.
+    Move set:
+        - pairwise swap
+        - mass transfer (preserve total sum)
+        - block‑swap (two disjoint intervals of equal length)
+        - short reversal
+        - insertion
+        - jitter (multiplicative noise)
+    """
+    cur = seq.copy()
+    cur_sc = fast_score(cur)
+    best = cur.copy()
+    best_sc = cur_sc
+    n = cur.shape[0]
+    rng = np.random.default_rng()
+    start = time.monotonic()
+    total = max(1e-9, deadline - start)
+
+    T0 = best_sc * 0.3   # a bit hotter start
+    Tmin = 1e-12
+    iter_cnt = 0
+
+    while time.monotonic() < deadline:
+        elapsed = time.monotonic() - start
+        T = max(Tmin, T0 * (1.0 - elapsed / total))
+
+        move_type = rng.random()
+        # ----- swap -------------------------------------------------
+        if move_type < 0.30:
+            i, j = rng.integers(0, n, size=2)
+            if i == j:
+                continue
+            cand = cur.copy()
+            cand[i], cand[j] = cand[j], cand[i]
+
+        # ----- mass transfer ---------------------------------------
+        elif move_type < 0.45:
+            i_src, i_dst = rng.integers(0, n, size=2)
+            if i_src == i_dst:
+                continue
+            frac = np.exp(rng.normal(np.log(0.02), 0.4))
+            frac = np.clip(frac, 1e-6, 0.5)
+            delta = cur[i_src] * frac
+            cand = cur.copy()
+            cand[i_src] -= delta
+            cand[i_dst] += delta
+            if cand[i_src] < 0.0:
+                continue
+            cand /= cand.mean()
+
+        # ----- block swap -----------------------------------------
+        elif move_type < 0.55:
+            max_block = max(2, n // 50)
+            b = rng.integers(2, max_block + 1)
+            i = rng.integers(0, n - b + 1)
+            j = rng.integers(0, n - b + 1)
+            if abs(i - j) < b:
+                continue
+            cand = cur.copy()
+            tmp = cand[i:i + b].copy()
+            cand[i:i + b] = cand[j:j + b]
+            cand[j:j + b] = tmp
+
+        # ----- short reversal -------------------------------------
+        elif move_type < 0.70:
+            if n < 2:
+                continue
+            start_idx = rng.integers(0, n - 1)
+            max_len = min(30, n - start_idx)
+            if max_len < 2:
+                continue
+            length = rng.integers(2, max_len + 1)
+            end_idx = start_idx + length
+            cand = cur.copy()
+            cand[start_idx:end_idx] = cand[start_idx:end_idx][::-1]
+
+        # ----- insertion -------------------------------------------
+        elif move_type < 0.85:
+            i, j = rng.integers(0, n, size=2)
+            if i == j:
+                continue
+            cand = cur.copy()
+            val = cand[i]
+            if i < j:
+                cand[i:j] = cand[i + 1:j + 1]
+                cand[j] = val
             else:
-                # no improvement – go to the next temperature
-                break
+                cand[j + 1:i + 1] = cand[j:i]
+                cand[j] = val
 
-    return h, fast_score(h)
+        # ----- jitter ---------------------------------------------
+        else:
+            cand = cur * np.exp(rng.normal(0.0, 0.03, size=n))
+            cand = cand / cand.mean()
+
+        sc = fast_score(cand)
+
+        if sc < cur_sc or rng.random() < np.exp(-(sc - cur_sc) / T):
+            cur, cur_sc = cand, sc
+            if sc < best_sc:
+                best, best_sc = cand.copy(), sc
+
+        iter_cnt += 1
+
+        # occasional restart from a jittered version of the current best
+        if iter_cnt % 8000 == 0 and time.monotonic() < deadline:
+            pert = best * np.exp(rng.normal(0.0, 0.07, size=n))
+            pert = pert / pert.mean()
+            cur, cur_sc = pert, fast_score(pert)
+
+    return best, best_sc
 
 
 # ----------------------------------------------------------------------
@@ -445,26 +582,26 @@ def gradient_optimize(start_seq, deadline):
 def propose_candidate(budget_s=1000.0, seed=42, **_unused):
     """
     Search for a non‑negative step‑function that minimises the
-    autoconvolution bound under the given time budget.
-    Returns a plain Python list of heights.
+    autoconvolution bound under a 1000 s budget. Returns a plain Python
+    list of heights (the external evaluator will clip and renormalise).
     """
     start = time.monotonic()
     budget = float(budget_s)
 
-    # reserve a few seconds for a clean exit
+    # keep a few seconds for a clean exit
     safety = min(5.0, max(0.1, 0.03 * budget))
     deadline = start + max(0.0, budget - safety)
 
     rng = np.random.default_rng(seed)
 
     # ------------------------------------------------------------------
-    # Warm start from a previously stored construction, if any.
+    # Warm start from any previously stored construction.
     # ------------------------------------------------------------------
     parent = np.asarray(
         globals().get("height_sequence_1", np.ones(128)),
         dtype=np.float64,
     )
-    if parent.ndim != 1 or not (1 <= len(parent) <= MAX_POINTS):
+    if parent.ndim != 1 or not (1 <= len(parent) <= 600_000):
         parent = np.ones(128, dtype=np.float64)
 
     best_seq = scale_to_mean_one(parent)
@@ -472,83 +609,72 @@ def propose_candidate(budget_s=1000.0, seed=42, **_unused):
     print("[init] start score =", best_score, flush=True)
 
     # ------------------------------------------------------------------
-    # Phase 0 – quick random sampling of many families (≈12 % of budget)
+    # Phase 0 – intensive random sampling (≈30 % of total budget)
     # ------------------------------------------------------------------
-    phase0_end = start + 0.12 * (deadline - start)
-    rand_trials = 0
+    phase0_end = start + 0.30 * (deadline - start)
+    attempts = 0
     while time.monotonic() < phase0_end:
-        n = int(rng.integers(8000, 30001))
+        n = int(rng.integers(1500, 8000))   # moderate size, cheap evals
         cand = draw_extended_random_shape(rng, n)
 
+        # try all deterministic orderings
         for ordering in ORDERING_FUNCS:
             version = ordering(cand)
             sc = fast_score(version)
             if sc < best_score:
                 best_seq, best_score = version, sc
-                print(f"[rand {rand_trials}] n={n} ord={ordering.__name__} new best {sc:.12f}",
+                print(f"[rand {attempts}] n={n} ord={ordering.__name__} → {sc:.12f}",
                       flush=True)
-        rand_trials += 1
 
-    # ------------------------------------------------------------------
-    # Phase 1 – focused family search (≈20 % of remaining time)
-    # ------------------------------------------------------------------
-    remaining = deadline - time.monotonic()
-    if remaining > 30.0:
-        phase1_end = time.monotonic() + 0.20 * remaining
-        while time.monotonic() < phase1_end:
-            n = int(rng.integers(12000, 30001))
-            seq = draw_random_shape(rng, n)
-            # extreme ordering tends to be the most effective for a given shape
-            seq = extreme_ordering(seq)
-            sc = fast_score(seq)
+        # additionally a plain random shuffle (occasionally)
+        if rng.random() < 0.15:
+            perm = cand.copy()
+            rng.shuffle(perm)
+            sc = fast_score(perm)
             if sc < best_score:
-                best_seq, best_score = seq, sc
-                print(f"[family] n={n} new best {sc:.12f}", flush=True)
+                best_seq, best_score = perm, sc
+                print(f"[rand {attempts}] n={n} random shuffle → {sc:.12f}",
+                      flush=True)
+
+        attempts += 1
+
+    print("[phase0] best score after random search =", best_score, flush=True)
 
     # ------------------------------------------------------------------
-    # Phase 2 – smooth‑max gradient descent with several restarts
+    # Phase 1 – simulated annealing (≈40 % of remaining time)
     # ------------------------------------------------------------------
     remaining = deadline - time.monotonic()
     if remaining > 30.0:
-        max_restarts = 12
-        for restart in range(max_restarts):
-            if time.monotonic() >= deadline:
-                break
-            # jitter the current best to obtain a new start point
-            jitter = best_seq * np.exp(rng.normal(0.0, 0.07, size=best_seq.shape))
-            jitter = jitter / jitter.mean()
-            opt_seq, opt_sc = gradient_optimize(jitter, deadline)
-
-            # try all simple orderings on the refined sequence
-            for ordering in ORDERING_FUNCS:
-                cand = ordering(opt_seq)
-                sc = fast_score(cand)
-                if sc < best_score:
-                    best_seq, best_score = cand, sc
-                    print(f"[opt restart {restart}] {ordering.__name__} improved to {sc:.12f}",
-                          flush=True)
-
-            if opt_sc < best_score:
-                best_seq, best_score = opt_seq, opt_sc
-                print(f"[opt restart {restart}] raw improvement to {opt_sc:.12f}", flush=True)
+        anneal_deadline = time.monotonic() + 0.40 * remaining
+        best_seq, best_score = anneal_with_block_swap(best_seq, anneal_deadline)
+        print("[phase1 anneal] after anneal score =", best_score, flush=True)
 
     # ------------------------------------------------------------------
-    # Phase 3 – tiny greedy mass‑transfer refinement
+    # Phase 2 – L‑BFGS‑B polishing with many restarts (≈25 % of remaining time)
+    # ------------------------------------------------------------------
+    remaining = deadline - time.monotonic()
+    if remaining > 15.0:
+        polish_deadline = time.monotonic() + 0.90 * remaining
+        best_seq, best_score = restart_polish(best_seq, polish_deadline,
+                                              max_restarts=120)
+        print("[phase2 polish] after restarts score =", best_score, flush=True)
+
+    # ------------------------------------------------------------------
+    # Phase 3 – final greedy refinement (tiny mass transfers)
     # ------------------------------------------------------------------
     remaining = deadline - time.monotonic()
     if remaining > 5.0:
         cur = best_seq.copy()
         cur_sc = best_score
         n = cur.shape[0]
-        rng_local = np.random.default_rng()
-        # multiplicative step factors (large → tiny)
+        rng = np.random.default_rng()
         step_factors = np.geomspace(0.02, 5e-5, num=30)
 
         while time.monotonic() < deadline:
             improved = False
             for sf in step_factors:
-                i_src = rng_local.integers(0, n)
-                i_dst = rng_local.integers(0, n)
+                i_src = rng.integers(0, n)
+                i_dst = rng.integers(0, n)
                 if i_src == i_dst:
                     continue
                 delta = cur[i_src] * sf
@@ -557,7 +683,7 @@ def propose_candidate(budget_s=1000.0, seed=42, **_unused):
                 cand[i_dst] += delta
                 if cand[i_src] < 0.0:
                     continue
-                cand = cand / cand.mean()
+                cand /= cand.mean()
                 sc = fast_score(cand)
                 if sc < cur_sc:
                     cur, cur_sc = cand, sc
@@ -573,5 +699,5 @@ def propose_candidate(budget_s=1000.0, seed=42, **_unused):
           "score =", best_score,
           "elapsed =", total_time, flush=True)
 
-    # Return plain list – the external evaluator will clip and renormalise if needed
+    # Return plain list – external evaluator will apply its own clipping.
     return best_seq.tolist()

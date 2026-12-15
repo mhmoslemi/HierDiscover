@@ -6,14 +6,14 @@ import traceback
 import importlib.util
 import multiprocessing as mp
 
-STDOUT_PATH = "/home/mhm/HierDiscover/runs/b300-suite-20261215-051233-6cfef833/evaluation-tmp/ttt-sandbox-aih9tw17/program.py.stdout"
-STDERR_PATH = "/home/mhm/HierDiscover/runs/b300-suite-20261215-051233-6cfef833/evaluation-tmp/ttt-sandbox-aih9tw17/program.py.stderr"
+STDOUT_PATH = "/home/mhm/HierDiscover/runs/b300-suite-20261215-051233-6cfef833/evaluation-tmp/ttt-sandbox-exet5lqo/program.py.stdout"
+STDERR_PATH = "/home/mhm/HierDiscover/runs/b300-suite-20261215-051233-6cfef833/evaluation-tmp/ttt-sandbox-exet5lqo/program.py.stderr"
 CAPTURE_LIMIT_BYTES = int(os.environ.pop(
     "TTT_SANDBOX_CAPTURE_LIMIT_BYTES", "262144"))
 MAX_CPUS = 2
-PROGRAM_PATH = "/home/mhm/HierDiscover/runs/b300-suite-20261215-051233-6cfef833/evaluation-tmp/ttt-sandbox-aih9tw17/program.py"
+PROGRAM_PATH = "/home/mhm/HierDiscover/runs/b300-suite-20261215-051233-6cfef833/evaluation-tmp/ttt-sandbox-exet5lqo/program.py"
 FUNCTION_NAME = "propose_candidate"
-RESULTS_PATH = "/home/mhm/HierDiscover/runs/b300-suite-20261215-051233-6cfef833/evaluation-tmp/ttt-sandbox-aih9tw17/program.py.pkl"
+RESULTS_PATH = "/home/mhm/HierDiscover/runs/b300-suite-20261215-051233-6cfef833/evaluation-tmp/ttt-sandbox-exet5lqo/program.py.pkl"
 
 sys.path.insert(0, os.path.dirname(PROGRAM_PATH))
 
