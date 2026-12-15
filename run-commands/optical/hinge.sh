@@ -4,9 +4,9 @@ set -eu
 # Resolve project paths from the repository root.
 CDPATH= cd -- "$(dirname -- "$0")/../.."
 config_path="${TTT_CONFIG:-configs/optical_fiber.yaml}"
-export AVAILABLE_GPUS="${AVAILABLE_GPUS:-6,7}"
+export AVAILABLE_GPUS=6,7
 export TTT_LAUNCH_ADVANTAGE_DEFAULT=hinge
-export TRIOUT=101  # Directory label only.
+export TRIOUT=1  # Directory label only.
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
@@ -36,4 +36,4 @@ mkdir -p "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" \
     "$FLASHINFER_WORKSPACE_BASE" "$MPLCONFIGDIR"
 
 exec python3 runtime/run_supervisor.py -- python3 orchestrator.py \
-    --config "$config_path" --eval-python /root/nas/Mohammad/unsloth_optical/bin/python --fused-long-attention "$@"
+    --config "$config_path" --fused-long-attention "$@"
