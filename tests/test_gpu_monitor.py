@@ -65,6 +65,22 @@ def test_preflight_checks_nvml_without_reserving_and_phase_locks_release_on_erro
         assert devices.events == ["start", "stop", "start", "stop"]
 
 
+def test_preflight_and_phase_accept_missing_python_pidfd_wrappers(devices, monkeypatch):
+    monkeypatch.delattr(gpu_cleanup.os, "pidfd_open", raising=False)
+    monkeypatch.delattr(gpu_cleanup.signal, "pidfd_send_signal", raising=False)
+    monkeypatch.setattr(gpu_cleanup, "_libc_pidfd_functions", lambda: None)
+    cfg = dict(MONITORED, trimul_gpu_guard_terminate_after_checks=10,
+               trimul_gpu_guard_owned_roots=["/root/nas/Mohammad"])
+    gpu_eval_guard.preflight_gpu_guard(cfg, [6, 7])
+    with gpu_eval_guard.evaluation_gpu_guard(cfg, [6, 7]) as monitors:
+        assert monitors[6].cleanup is monitors[7].cleanup
+        assert monitors[6].cleanup.signals.name == "psutil-identity"
+        assert monitors[6].cleanup.checks == 10
+        assert monitors[6].wait_for_idle() < 1
+        assert monitors[7].wait_for_idle() < 1
+    assert devices.events == ["start", "stop", "start", "stop"]
+
+
 def test_idle_wait_outlasts_old_30_second_abort_and_respects_memory_and_utilization(devices, monkeypatch):
     with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6]) as monitors:
         clock = [0.]

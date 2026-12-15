@@ -48,11 +48,18 @@ under an ownership root identify a job. The interpreter path alone does not
 count as ownership evidence. An attributable launcher can identify
 a child working in a temporary directory. Directory matching supplements the
 shared root UID. Change the root list if your personal projects live elsewhere.
-Cleanup uses Linux pidfds to prevent PID reuse from redirecting a signal. It
-sends individual process signals and never signals an entire process group.
+Cleanup prefers Linux pidfds, using the C library when Python's build omits
+the wrappers. If pidfds are unavailable, it uses ordinary process signals
+through `psutil`, retaining the original PID and creation time and checking
+them again before each signal. This fallback has a small race between the
+identity check and signal delivery. The selected mechanism is printed when
+evaluation starts. Missing Python pidfd wrappers do not block startup or
+disable the ten-check cleanup policy. No Python upgrade is required for this fix.
+Cleanup sends individual process signals and never signals an entire process group.
 It only operates on this phase's evaluation GPUs, currently 6 and 7 in
-`hinge.sh`, and stops with the evaluation phase. Startup preflight sends no
-signals. Setting the check count to `0` restores monitoring with indefinite
+`hinge.sh`, and stops with the evaluation phase. Startup preflight only probes
+its own process handle using signal 0, which delivers no signal. Setting the
+check count to `0` restores monitoring with indefinite
 waiting and no interference termination. The settings are ignored outside
 monitor mode.
 

@@ -1,7 +1,11 @@
-"""Exercise cleanup without signalling any real process or requiring a GPU."""
+"""Exercise cleanup with fake GPU jobs and an explicitly spawned local test child."""
 
+import ctypes
+import errno
 import os
 import signal
+import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -56,6 +60,9 @@ def processes(monkeypatch):
         def status(self):
             return "running"
 
+        def send_signal(self, sig):
+            deliver(self, sig)
+
     Process(1, parent=0, cwd="/", name="init")
     Process(8, cwd="/owner/job", name="bash", command=["bash"])
     Process(9, parent=8, name="python", command=["python", "run_supervisor.py"])
@@ -72,10 +79,11 @@ def processes(monkeypatch):
         descriptors[descriptor] = get_process(pid)
         return descriptor
 
-    def send(descriptor, sig):
-        process = descriptors[descriptor]
+    def deliver(process, sig):
         if not process.is_running():
-            raise ProcessLookupError
+            raise psutil.NoSuchProcess(process.pid)
+        if sig == 0:
+            return
         signals.append((process.pid, sig))
         if ((sig == signal.SIGTERM and not process.ignore_term)
                 or (sig == signal.SIGKILL and not process.ignore_kill)):
@@ -83,6 +91,9 @@ def processes(monkeypatch):
             for pids in gpu_pids.values():
                 if process.pid in pids:
                     pids.remove(process.pid)
+
+    def send(descriptor, sig):
+        deliver(descriptors[descriptor], sig)
 
     def wait_procs(procs, timeout):
         assert timeout == 3
@@ -235,7 +246,7 @@ def test_pid_replaced_during_pidfd_open_is_never_signalled(processes, monkeypatc
         processes.create(pid, born=2)
         return descriptor
 
-    monkeypatch.setattr(gpu_cleanup.os, "pidfd_open", replace)
+    monkeypatch.setattr(processes.cleanup.signals, "open_pidfd", replace)
     assert observe(processes, times=10) == (0, 0)
     assert processes.signals == []
     assert set(processes.closed) == set(processes.descriptors)
@@ -263,7 +274,7 @@ def test_permission_failure_or_surviving_sigkill_blocks_scoring(processes, monke
     def denied(descriptor, sig):
         raise PermissionError
 
-    monkeypatch.setattr(gpu_cleanup.signal, "pidfd_send_signal", denied)
+    monkeypatch.setattr(processes.cleanup.signals, "send_pidfd", denied)
     with pytest.raises(GPUNotIdle, match="insufficient permission"):
         observe(processes)
     assert set(processes.closed) == set(processes.descriptors)
@@ -281,3 +292,158 @@ def test_permission_failure_or_surviving_sigkill_blocks_scoring(processes, monke
 def test_cleanup_config_rejects_invalid_or_missing_ownership(cfg):
     with pytest.raises(ValueError, match="trimul_gpu_guard"):
         gpu_cleanup.cleanup_settings(cfg)
+
+
+@pytest.mark.parametrize("missing", ["open", "send", "both"])
+def test_missing_python_wrapper_uses_libc_and_still_terminates_after_ten_checks(
+        processes, monkeypatch, missing):
+    functions = (gpu_cleanup.os.pidfd_open, gpu_cleanup.signal.pidfd_send_signal)
+    monkeypatch.setattr(gpu_cleanup, "_libc_pidfd_functions", lambda: functions)
+    if missing in {"open", "both"}:
+        monkeypatch.delattr(gpu_cleanup.os, "pidfd_open")
+    if missing in {"send", "both"}:
+        monkeypatch.delattr(gpu_cleanup.signal, "pidfd_send_signal")
+    processes.cleanup = gpu_cleanup.InterferenceCleanup([6, 7], 10, ["/owner"], threading.Event())
+    assert processes.cleanup.signals.name == "libc-pidfd"
+    assert processes.signals == []  # Preflight only queried its own handle.
+    processes.create(100, ignore_term=True)
+    processes.pids[6] = [100]
+    observe(processes, times=9)
+    assert processes.signals == []
+    assert observe(processes) == (1, 0)
+    assert processes.signals == [(100, signal.SIGTERM), (100, signal.SIGKILL)]
+    assert set(processes.closed) == set(processes.descriptors)
+
+
+def use_psutil(processes, monkeypatch):
+    monkeypatch.delattr(gpu_cleanup.os, "pidfd_open")
+    monkeypatch.delattr(gpu_cleanup.signal, "pidfd_send_signal")
+    monkeypatch.setattr(gpu_cleanup, "_libc_pidfd_functions", lambda: None)
+    processes.cleanup = gpu_cleanup.InterferenceCleanup([6, 7], 10, ["/owner"], threading.Event())
+    assert processes.cleanup.signals.name == "psutil-identity"
+
+
+def test_no_pidfd_interface_still_terminates_workers_and_respawning_launcher(processes, monkeypatch):
+    use_psutil(processes, monkeypatch)
+    processes.create(90, parent=8)
+    processes.create(100, parent=90, ignore_term=True)
+    processes.pids[6] = [100]
+    assert observe(processes, times=9) == (0, 0)
+    assert processes.signals == []
+    assert observe(processes) == (1, 0)
+    processes.create(101, parent=90)
+    processes.pids[6] = [101]
+    assert observe(processes, times=10) == (2, 1)
+    assert processes.signals == [(100, signal.SIGTERM), (100, signal.SIGKILL),
+                                (90, signal.SIGTERM), (101, signal.SIGTERM)]
+
+
+def test_psutil_fallback_does_not_kill_reused_pid_after_term(processes, monkeypatch):
+    use_psutil(processes, monkeypatch)
+    processes.create(100, ignore_term=True)
+    processes.pids[6] = [100]
+    wait = gpu_cleanup.psutil.wait_procs
+
+    def replace(procs, timeout):
+        result = wait(procs, timeout)
+        if (100, signal.SIGTERM) in processes.signals:
+            processes.create(100, born=2)
+        return result
+
+    monkeypatch.setattr(gpu_cleanup.psutil, "wait_procs", replace)
+    assert observe(processes, times=10) == (1, 0)
+    assert processes.signals == [(100, signal.SIGTERM)]
+    assert processes.table[100].is_running()
+
+
+@pytest.mark.parametrize("stage", ["open", "send"])
+@pytest.mark.parametrize("error", [errno.ENOSYS, errno.EPERM])
+def test_unavailable_pidfd_syscall_uses_fallback_and_closes_any_handle(
+        processes, monkeypatch, stage, error):
+    def unavailable(*args):
+        raise OSError(error, "test syscall unavailable")
+
+    monkeypatch.setattr(gpu_cleanup, "_libc_pidfd_functions", lambda: None)
+    if stage == "open":
+        monkeypatch.setattr(gpu_cleanup.os, "pidfd_open", unavailable)
+    else:
+        monkeypatch.setattr(gpu_cleanup.signal, "pidfd_send_signal", unavailable)
+    backend = gpu_cleanup.check_cleanup_support()
+    assert backend.name == "psutil-identity"
+    assert processes.signals == []
+    assert set(processes.closed) == set(processes.descriptors)
+
+
+def test_resource_exhaustion_is_reported_instead_of_silently_ignored(processes, monkeypatch):
+    def exhausted(pid):
+        raise OSError(errno.EMFILE, "test too many open files")
+
+    monkeypatch.setattr(gpu_cleanup.os, "pidfd_open", exhausted)
+    with pytest.raises(OSError) as error:
+        gpu_cleanup.check_cleanup_support()
+    assert error.value.errno == errno.EMFILE
+
+
+def test_libc_binding_passes_zero_flags_null_siginfo_and_preserves_errno(monkeypatch):
+    calls = []
+
+    class Function:
+        def __init__(self, name, result):
+            self.name, self.result = name, result
+
+        def __call__(self, *args):
+            calls.append((self.name, args))
+            return self.result
+
+    library = SimpleNamespace(pidfd_open=Function("open", 42), pidfd_send_signal=Function("send", 0))
+    monkeypatch.setattr(gpu_cleanup.sys, "platform", "linux")
+    monkeypatch.setattr(gpu_cleanup.ctypes, "CDLL", lambda name, use_errno: library)
+    open_handle, send_signal = gpu_cleanup._libc_pidfd_functions()
+    assert open_handle(100) == 42
+    send_signal(42, signal.SIGTERM)
+    assert calls == [("open", (100, 0)), ("send", (42, signal.SIGTERM, None, 0))]
+    assert library.pidfd_open.argtypes == (ctypes.c_int, ctypes.c_uint)
+    assert library.pidfd_send_signal.argtypes == (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+    previous_errno = ctypes.get_errno()
+    try:
+        library.pidfd_send_signal.result = -1
+        ctypes.set_errno(errno.ESRCH)
+        with pytest.raises(ProcessLookupError):
+            send_signal(42, signal.SIGTERM)
+    finally:
+        ctypes.set_errno(previous_errno)
+
+
+@pytest.mark.parametrize("mode", ["missing_symbol", "missing_library"])
+def test_unavailable_libc_returns_no_binding(monkeypatch, mode):
+    def load(*args, **kwargs):
+        if mode == "missing_library":
+            raise OSError("test libc unavailable")
+        return SimpleNamespace()
+
+    monkeypatch.setattr(gpu_cleanup.sys, "platform", "linux")
+    monkeypatch.setattr(gpu_cleanup.ctypes, "CDLL", load)
+    assert gpu_cleanup._libc_pidfd_functions() is None
+
+
+def test_fallback_signals_only_an_explicitly_spawned_local_test_child(monkeypatch):
+    # Exercise real psutil signalling on macOS too. This subprocess has no GPU
+    # access, and no GPU discovery or other process enumeration takes place.
+    monkeypatch.delattr(gpu_cleanup.os, "pidfd_open", raising=False)
+    monkeypatch.delattr(gpu_cleanup.signal, "pidfd_send_signal", raising=False)
+    monkeypatch.setattr(gpu_cleanup, "_libc_pidfd_functions", lambda: None)
+    backend = gpu_cleanup.check_cleanup_support()
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                          start_new_session=True) as child:
+        try:
+            process = psutil.Process(child.pid)
+            handle = backend.open(process)
+            assert handle is None and backend.name == "psutil-identity"
+            backend.send(process, handle, signal.SIGTERM)
+            assert child.wait(timeout=5) == -signal.SIGTERM
+            with pytest.raises(psutil.NoSuchProcess):
+                backend.send(process, handle, signal.SIGKILL)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)

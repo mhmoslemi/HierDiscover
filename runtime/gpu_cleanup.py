@@ -1,14 +1,18 @@
 """Terminate persistent GPU interference from the configured owner's jobs.
 
-Only the model-free evaluation coordinator creates this object. Signals target
-individual Linux pidfds, so PID reuse cannot redirect them to a new process.
+Only the model-free evaluation coordinator creates this object. Linux pidfds
+are preferred, including through libc when Python omits their wrappers. A
+psutil fallback rechecks process identity before each ordinary signal.
 Shared UIDs require a project directory as additional ownership evidence.
 """
 
 from contextlib import ExitStack
+import ctypes
+import errno
 import os
 from pathlib import Path
 import signal
+import sys
 import threading
 
 import psutil
@@ -38,13 +42,85 @@ def cleanup_settings(cfg):
     return checks, roots
 
 
+class _ProcessSignals:
+    def __init__(self, name, open_pidfd=None, send_pidfd=None):
+        self.name = name
+        self.open_pidfd = open_pidfd
+        self.send_pidfd = send_pidfd
+
+    def open(self, process):
+        return self.open_pidfd(process.pid) if self.open_pidfd is not None else None
+
+    def send(self, process, descriptor, signum):
+        if self.send_pidfd is not None:
+            self.send_pidfd(descriptor, signum)
+            return
+        # Preserve the original psutil.Process object and its creation time
+        # across TERM and KILL. Reconstructing it here would trust a reused PID.
+        if not process.is_running():
+            raise psutil.NoSuchProcess(process.pid)
+        process.send_signal(signum)
+
+
+def _libc_pidfd_functions():
+    if sys.platform != "linux":
+        return None
+    try:
+        library = ctypes.CDLL(None, use_errno=True)
+        open_pidfd = library.pidfd_open
+        send_pidfd = library.pidfd_send_signal
+    except (AttributeError, OSError):
+        return None
+    open_pidfd.argtypes = (ctypes.c_int, ctypes.c_uint)
+    open_pidfd.restype = ctypes.c_int
+    send_pidfd.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+    send_pidfd.restype = ctypes.c_int
+
+    def checked(result):
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return result
+
+    def open_handle(pid):
+        return checked(open_pidfd(pid, 0))
+
+    def send_signal(descriptor, signum):
+        checked(send_pidfd(descriptor, signum, None, 0))
+
+    return open_handle, send_signal
+
+
 def check_cleanup_support():
-    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-        raise RuntimeError("TriMul GPU cleanup requires Linux pidfds and Python 3.9 or newer")
-    # Check kernel support before loading models. This opens no GPU context and
-    # sends no signal, including during preflight.
-    descriptor = os.pidfd_open(os.getpid())
-    os.close(descriptor)
+    """Select usable process signals without requiring optional Python APIs."""
+    native_open = getattr(os, "pidfd_open", None)
+    native_send = getattr(signal, "pidfd_send_signal", None)
+
+    def candidates():
+        if callable(native_open) and callable(native_send):
+            yield _ProcessSignals("python-pidfd", native_open, native_send)
+        # Resolve libc lazily, after trying the Python interface.
+        functions = _libc_pidfd_functions()
+        if functions:
+            yield _ProcessSignals("libc-pidfd", *functions)
+
+    for backend in candidates():
+        try:
+            descriptor = backend.open_pidfd(os.getpid())
+            try:
+                # Signal 0 checks the interface and permissions without
+                # delivering a signal or altering any process.
+                backend.send_pidfd(descriptor, 0)
+            finally:
+                os.close(descriptor)
+            return backend
+        except NotImplementedError:
+            continue
+        except OSError as exc:
+            if exc.errno not in {errno.ENOSYS, errno.ENOTSUP, errno.EINVAL,
+                                 errno.EPERM, errno.EACCES}:
+                raise
+    return _ProcessSignals("psutil-identity")
 
 
 def _identity(process):
@@ -68,7 +144,8 @@ def _boundary(process):
 
 class InterferenceCleanup:
     def __init__(self, gpu_ids, checks, owned_roots, cancelled):
-        check_cleanup_support()
+        self.signals = check_cleanup_support()
+        print(f"[gpu-guard] process cleanup signalling uses {self.signals.name}", flush=True)
         self.gpu_ids = frozenset(gpu_ids)
         self.checks = checks
         self.roots = tuple(Path(root).resolve() for root in owned_roots)
@@ -126,12 +203,13 @@ class InterferenceCleanup:
             handles = []
             for target in targets:
                 try:
-                    descriptor = os.pidfd_open(target.pid)
-                    stack.callback(os.close, descriptor)
+                    descriptor = self.signals.open(target)
+                    if descriptor is not None:
+                        stack.callback(os.close, descriptor)
                     if not target.is_running() or target.status() == psutil.STATUS_ZOMBIE:
                         continue
-                    # Recheck ownership and lineage after opening the stable
-                    # handle and immediately before any signals are sent.
+                    # Recheck ownership and lineage after selecting the target
+                    # and immediately before any signals are sent.
                     live_chain = self._owned_chain(process)
                     if _identity(target) not in {_identity(p) for p in live_chain}:
                         continue
@@ -146,7 +224,7 @@ class InterferenceCleanup:
                     kind = "respawning launcher" if target is launcher else "GPU process"
                     print(f"[gpu-guard] GPU {gpu_id}: SIGTERM {kind} PID {target.pid} "
                           f"({target.name()}) after {self.checks} occupied checks", flush=True)
-                    signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                    self.signals.send(target, descriptor, signal.SIGTERM)
                     signalled.append(target)
                 except (ProcessLookupError, psutil.NoSuchProcess):
                     pass
@@ -157,8 +235,8 @@ class InterferenceCleanup:
                 try:
                     print(f"[gpu-guard] GPU {gpu_id}: SIGKILL PID {target.pid} "
                           "did not exit after SIGTERM", flush=True)
-                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                except ProcessLookupError:
+                    self.signals.send(target, descriptor, signal.SIGKILL)
+                except (ProcessLookupError, psutil.NoSuchProcess):
                     pass
             _, alive = psutil.wait_procs(alive, timeout=TERMINATE_GRACE_SECONDS)
             if alive:
