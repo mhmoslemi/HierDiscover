@@ -219,6 +219,102 @@ def test_candidate_count_does_not_multiply_cpu_pool():
         pool_layout([0], 140, 2, 160)
 
 
+@pytest.mark.parametrize("allocation", ["accepted", "clipped", "denied"])
+def test_startup_restores_reserved_cpus_before_preflight(monkeypatch, tmp_path, allocation):
+    from evaluation import ahc_worker
+
+    requested = {2, 3, 4, 5}
+    current = {0}  # Inherited trainer mask, narrower than the launch allocation.
+    events = []
+
+    def assign(pid, cpus):
+        nonlocal current
+        assert pid == 0 and cpus == requested
+        events.append("assign")
+        if allocation == "denied":
+            raise PermissionError("CPU allocation denied by OS")
+        current = requested if allocation == "accepted" else {2, 3}
+
+    def preflight(problem):
+        assert current == requested
+        events.append("preflight")
+        raise RuntimeError("stop before Ray startup")
+
+    monkeypatch.setattr(os, "sched_setaffinity", assign, raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: current, raising=False)
+    monkeypatch.setattr(ahc_worker, "require_environment", preflight)
+    monkeypatch.setattr(ahc_worker.sys, "stdin", SimpleNamespace(fileno=lambda: 0))
+    monkeypatch.setenv("TTT_AHC_OWNER", "startup-test")
+    monkeypatch.setenv("ALE_BENCH_CACHE", str(tmp_path))
+    monkeypatch.setattr(ahc_worker.threading, "Thread", lambda **kwargs: SimpleNamespace(
+        start=lambda: events.append("watcher")))
+    error, message = {
+        "accepted": (RuntimeError, "stop before Ray startup"),
+        "clipped": (RuntimeError, "requested.*allowed"),
+        "denied": (PermissionError, "CPU allocation denied by OS"),
+    }[allocation]
+    with pytest.raises(error, match=message):
+        ahc_worker.serve({"cpu_ids": sorted(requested), "eval_cpus": 2,
+                          "problem": "ahc039", "cache": str(tmp_path), "directory": str(tmp_path)})
+    assert events == (["assign", "watcher", "preflight"] if allocation == "accepted" else ["assign"])
+
+
+def test_startup_failure_exits_cleanly_with_parent_pipe_open():
+    # Exercise actual Python shutdown while the watcher is blocked on stdin.
+    # No Ray, compiler, socket, or server is started by this child.
+    script = """
+import os
+import threading
+from evaluation import ahc_worker as worker
+read_started = threading.Event()
+read = os.read
+def observed_read(fd, size):
+    read_started.set()
+    return read(fd, size)
+def fail_preflight(problem):
+    assert read_started.wait(5), 'parent watcher did not start'
+    raise RuntimeError('intentional preflight failure')
+os.read = observed_read
+os.sched_setaffinity = lambda pid, cpus: None
+os.sched_getaffinity = lambda pid: {2, 3}
+os.environ['TTT_AHC_OWNER'] = 'startup-failure-test'
+worker.require_environment = fail_preflight
+worker.serve({'cpu_ids': [2, 3], 'eval_cpus': 2, 'problem': 'ahc039', 'cache': '.'})
+"""
+    process = subprocess.Popen([sys.executable, "-B", "-c", script], cwd=ROOT,
+                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, text=True)
+    try:
+        # communicate() would close stdin and hide the reported failure.
+        assert process.wait(timeout=10) == 1
+        error = process.stderr.read()
+        assert "intentional preflight failure" in error
+        assert "Fatal Python error" not in error
+        assert "_enter_buffered_busy" not in error
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        process.stdin.close()
+        process.stderr.close()
+
+
+def test_parent_eof_still_cleans_owned_processes_and_exits(tmp_path):
+    marker = tmp_path / "cleanup.json"
+    script = """
+import json
+import sys
+from pathlib import Path
+from evaluation import ahc_worker as worker
+worker.stop_owned_processes = lambda key, owner: Path(sys.argv[1]).write_text(json.dumps([key, owner]))
+worker._watch_parent(sys.stdin.fileno(), 'parent-eof-test')
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script, str(marker)], cwd=ROOT,
+                            input="unexpected pipe data\n", capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(marker.read_text()) == ["TTT_AHC_OWNER", "parent-eof-test"]
+
+
 @pytest.mark.parametrize("name", ["ahc039", "ahc058"])
 def test_custom_budget_target_reasoning_and_failure_reward(name):
     cfg = {**load_config(name), "budget_s": 10, "target": 123, "eval_cpus": 4,

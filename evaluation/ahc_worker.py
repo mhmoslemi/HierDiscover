@@ -14,6 +14,7 @@ import uuid
 
 from evaluation.ahc_assets import ROOT, cache_directory, require_environment
 from evaluation.ahc_processes import stop_owned_processes
+from evaluation.sandbox import initialize_worker_cpu_affinity
 from evaluation.shared_service import receive, send
 
 
@@ -76,19 +77,26 @@ def run_job(request, address, directory, identity):
             process.wait(timeout=10)
 
 
-def serve(settings):
-    def watch_parent():
-        # The pipe closes on a trainer crash or exec-based restart as well as
-        # normal exit. A Ray pool must never survive its owning trainer.
-        sys.stdin.buffer.read()
-        stop_owned_processes("TTT_AHC_OWNER", os.environ["TTT_AHC_OWNER"])
+def _watch_parent(fd, owner):
+    # The pipe closes on trainer exit or exec. Read the descriptor directly:
+    # a daemon holding stdin's buffered-reader lock can abort Python shutdown.
+    try:
+        while os.read(fd, 4096):
+            pass
+    finally:
+        stop_owned_processes("TTT_AHC_OWNER", owner)
         os._exit(0)
 
-    threading.Thread(target=watch_parent, daemon=True).start()
+
+def serve(settings):
     ids = set(settings["cpu_ids"])
-    if len(ids) < settings.get("eval_cpus", 2) or not ids <= os.sched_getaffinity(0):
-        raise ValueError("AHC CPU pool lies outside the available CPU allocation")
-    os.sched_setaffinity(0, ids)
+    if len(ids) < settings.get("eval_cpus", 2):
+        raise ValueError("AHC CPU pool is smaller than eval_cpus")
+    # Match the other CPU evaluators: restore the launch-reserved CPUs, then
+    # verify the OS accepted them. The inherited trainer mask may be narrower.
+    initialize_worker_cpu_affinity(ids)
+    threading.Thread(target=_watch_parent,
+                     args=(sys.stdin.fileno(), os.environ["TTT_AHC_OWNER"]), daemon=True).start()
     os.environ["ALE_BENCH_CACHE"] = settings["cache"]
     identity = require_environment(settings["problem"])
     directory = Path(settings["directory"])
