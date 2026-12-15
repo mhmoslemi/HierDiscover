@@ -13,7 +13,28 @@ ROOT = Path(__file__).resolve().parents[1]
 OPTICAL_PATH = Path("requirements/optical")
 # Saturation bound of the fixed objective, not a measured literature record.
 TARGET = -19.9
-BENCHMARK_VERSION = "localfem-1530-1570-center-ssl-v1"
+BENCHMARK_VERSION = "localfem-1530-1570-center-ssl-converged-v2"
+# Fixed, bounded numerical budget; adaptive refinement stops early on convergence.
+FEM_MAX_ITERS = 6
+FEM_MAX_DOFS = 1_600_000
+EVALUATION_RAM_GIB = 32
+
+
+def convergence_issue(metrics):
+    """Require convergence for the mode whose loss is actually reported."""
+    issues = []
+    for label in ("1530", "1570"):
+        prefix = f"band_{label}_"
+        if metrics.get(prefix + "adaptive_converged") is not True:
+            note = metrics.get(prefix + "adaptive_note") or "mesh convergence not established"
+            issues.append(f"{label} nm: {note}")
+        elif metrics.get(prefix + "mesh_budget_exhausted_at_iter0") is not False:
+            issues.append(f"{label} nm: refinement budget not verified")
+        elif (metrics.get(prefix + "mode_index") is None
+              or metrics.get(prefix + "tracked_mode_index") is None
+              or metrics[prefix + "mode_index"] != metrics[prefix + "tracked_mode_index"]):
+            issues.append(f"{label} nm: reported mode differs from the convergence-tracked mode")
+    return "; ".join(issues)
 
 
 def source_files():
@@ -154,6 +175,8 @@ def evaluate_program(source, timeout_s):
         "HCF_DISP_N_POINTS": "1", "HCF_COMSOL_SSL": "1",
         "HCF_COMSOL_SSL_ETA0": "100", "HCF_COMSOL_SSL_REFERENCE_NM": "1550",
         "HCF_COMSOL_SSL_EXPONENT": "2.5", "HCF_COMSOL_WAVELENGTH_JOBS": "1",
+        "HCF_COMSOL_BAND_JOBS": "1",
+        "HCF_FEM_MAX_ITERS": str(FEM_MAX_ITERS), "HCF_FEM_MAX_DOFS": str(FEM_MAX_DOFS),
         "HCF_FEM_THREADS": "1", "HCF_DEDUP": "0",
         "HCF_EVAL_TIMEOUT_S": str(max(1, math.ceil(timeout_s))),
     })

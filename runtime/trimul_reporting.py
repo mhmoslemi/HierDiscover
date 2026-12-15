@@ -153,8 +153,10 @@ def print_statistics(step, label, candidate):
 def _evaluate_trials(reporters, candidate, code, timeout_s, step, key, path, report):
     """Keep one trial per GPU in flight; persist completions on this thread."""
     from problems.base import ParentContext
+    from runtime.gpu_monitor import cancel_on_error
 
     gpu_ids = list(reporters)
+    monitors = reporters[gpu_ids[0]].gpu_monitors
     completed = {trial["trial"] for trial in candidate["trials"]}
     if (len(completed) != len(candidate["trials"])
             or not completed <= set(range(1, TRIALS + 1))):
@@ -180,10 +182,11 @@ def _evaluate_trials(reporters, candidate, code, timeout_s, step, key, path, rep
             "runtime_us": float(raw) if valid else None,
             "failure_kind": result.failure_kind, "msg": result.msg,
             "elapsed_s": time.monotonic() - started,
+            **{k: v for k, v in result.metrics.items() if k.startswith("gpu_guard_")},
         }
 
     error = None
-    with ThreadPoolExecutor(max_workers=len(gpu_ids)) as pool:
+    with ThreadPoolExecutor(max_workers=len(gpu_ids)) as pool, cancel_on_error(monitors):
         futures = {}
 
         def submit_next(gpu_id):
@@ -205,6 +208,9 @@ def _evaluate_trials(reporters, candidate, code, timeout_s, step, key, path, rep
                 except BaseException as exc:
                     if error is None:
                         error = exc
+                        # In monitor mode an idle wait can be unbounded.
+                        for monitor in (monitors or {}).values():
+                            monitor.cancelled.set()
                 else:
                     candidate["trials"].append(result)
                     candidate["trials"].sort(key=lambda trial: trial["trial"])
@@ -314,6 +320,7 @@ def evaluate_step_best(root, step, batch, problem):
             for gpu_id in gpu_ids:
                 reporter = GpuMode(dict(problem.cfg, evaluation_shares_generation=False,
                                        kernel_gpu_id=gpu_id))
+                reporter.gpu_monitors = getattr(problem, "gpu_monitors", None)
                 reporter.begin_evaluation_batch()
                 reporters[gpu_id] = reporter
         _evaluate_trials(reporters, candidate, code, batch["timeout_s"], step, key, path, report)

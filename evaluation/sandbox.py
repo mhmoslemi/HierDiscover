@@ -40,6 +40,24 @@ _CAPTURE_LIMIT_BYTES = 256 * 1024
 _SANDBOX_LAUNCH_LOCK = threading.Lock()
 
 
+def initialize_worker_cpu_affinity(cpu_ids):
+    """Restore the launch-reserved evaluator CPUs in this worker thread only.
+
+    Linux threads inherit their creator's mask, which model libraries can narrow
+    after the supervisor captured the allocation. Child sandboxes are still
+    pinned individually by run_code. Never widen to CPUs outside the allocation.
+    """
+    expected = set(cpu_ids)
+    if not expected:
+        raise ValueError("Evaluation worker requires a nonempty CPU allocation")
+    os.sched_setaffinity(0, expected)
+    actual = set(os.sched_getaffinity(0))
+    if actual != expected:
+        raise RuntimeError(
+            f"Evaluation CPU allocation changed: requested {sorted(expected)}, "
+            f"allowed {sorted(actual)}")
+
+
 # Placeholders __PROGRAM_PATH__ / __FUNCTION_NAME__ / __RESULTS_PATH__
 # are substituted before launch.
 RUNNER_TEMPLATE = r'''

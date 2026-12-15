@@ -94,7 +94,7 @@ PROBLEM_OPTIONAL_KEYS = {
     "denoising": frozenset({"eval_python", "dataset"}),
     "gpu_mode": frozenset({
         "kernel_lib_dir", "kernel_python", "mla_seed_runtime_us", "score_scale",
-        "trimul_gpu_guard",
+        "trimul_gpu_guard", "trimul_gpu_guard_terminate_after_checks", "trimul_gpu_guard_owned_roots",
     }),
 }
 
@@ -126,6 +126,8 @@ EXCLUSIVE_KEY_OWNERS = {
     "kernel_log_chars": frozenset({"gpu_mode"}),
     "kernel_timeout_s": frozenset({"gpu_mode"}),
     "trimul_gpu_guard": frozenset({"gpu_mode"}),
+    "trimul_gpu_guard_terminate_after_checks": frozenset({"gpu_mode"}),
+    "trimul_gpu_guard_owned_roots": frozenset({"gpu_mode"}),
     "seed_from_reference": frozenset({"gpu_mode"}),
     "mla_seed_runtime_us": frozenset({"gpu_mode"}),
 }
@@ -240,8 +242,14 @@ def validate_problem_config(
             f"{_label(source)}: {problem} requires problem_type={problem}"
         )
     if "trimul_gpu_guard" in data and (
-            data.get("problem_type") != "trimul" or not isinstance(data["trimul_gpu_guard"], bool)):
-        raise ValueError(f"{_label(source)}: trimul_gpu_guard must be true/false and is only valid for trimul")
+            data.get("problem_type") != "trimul" or
+            (not isinstance(data["trimul_gpu_guard"], bool) and data["trimul_gpu_guard"] != "monitor")):
+        raise ValueError(f"{_label(source)}: trimul_gpu_guard must be true, false or monitor for trimul")
+    if any(key in data for key in ("trimul_gpu_guard_terminate_after_checks", "trimul_gpu_guard_owned_roots")):
+        from runtime.gpu_cleanup import cleanup_settings
+        if data.get("problem_type") != "trimul":
+            raise ValueError(f"{_label(source)}: trimul_gpu_guard cleanup settings require trimul")
+        cleanup_settings(data)
     if problem == "gpu_mode" and data.get("problem_type") not in {
         "trimul", "mla_decode_nvidia",
     }:

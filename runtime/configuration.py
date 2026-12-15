@@ -87,6 +87,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel-gpu-id", type=int, default=None,
                    help="Physical device the kernel benchmark owns, exclusively.")
     p.add_argument("--kernel-timeout-s", type=float, default=None)
+    p.add_argument("--trimul-gpu-guard", choices=("monitor", "exclusive"), default=None,
+                   help="Select NVML contention retries or require NVIDIA exclusive mode for this launch.")
     p.add_argument("--kernel-python", default=None,
                    help="Python executable for the GPU benchmark evaluator.")
     p.add_argument("--eval-python", default=None,
@@ -513,7 +515,7 @@ def load_config():
         "erdos": "-erdos-evaluator",
         "ac2": "-ac2-seeds",
         "circle_packing": "-circle-packing",
-        "optical_fiber": "-optical-localfem-1530-1570-v1",
+        "optical_fiber": "-optical-localfem-1530-1570-converged-v2",
     }.get(merged["problem"], "")
     if merged["problem"] in UPSTREAM_ARCHIVE_PROBLEMS:
         merged["max_buffer_size"] = ydict.get("max_buffer_size", 1000)
@@ -522,6 +524,11 @@ def load_config():
             f"-archive-puct-{merged['max_buffer_size']}-{merged['topk_children_per_parent']}"
         )
     merged["rollout_prompt_revision"] = UPSTREAM_COMMIT + task_revision
+    if (merged["problem"] == "optical_fiber" and saved
+            and saved.get("rollout_prompt_revision") != merged["rollout_prompt_revision"]):
+        raise ValueError(
+            "Optical convergence requirements changed. Start a fresh run; "
+            "old scores cannot be reused without evaluation under the new benchmark.")
     if merged["problem"] == "hadamard":
         from prompts.task.hadamard import PROMPT_REVISION
         merged["rollout_prompt_revision"] = PROMPT_REVISION + task_revision
@@ -830,10 +837,19 @@ def load_config():
     # Resumes must keep the reward units stored in the archive and training state.
     from problems.base import TRIMUL_REWARD_POINTS
     reward_task = str(merged.get("problem_type", merged["problem"])).lower()
-    if reward_task == "trimul" and "trimul_gpu_guard" in ydict:
+    if args.trimul_gpu_guard is not None:
+        if reward_task != "trimul":
+            parser.error("--trimul-gpu-guard requires a TriMul run")
+        merged["trimul_gpu_guard"] = True if args.trimul_gpu_guard == "exclusive" else "monitor"
+    elif reward_task == "trimul" and "trimul_gpu_guard" in ydict:
         # Evaluation protection follows the launch YAML on resume, not the
         # historical training/search configuration.
         merged["trimul_gpu_guard"] = ydict["trimul_gpu_guard"]
+    if reward_task == "trimul":
+        from runtime.gpu_cleanup import GUARD_CONFIG_KEYS
+        for key in GUARD_CONFIG_KEYS[1:]:
+            if key in ydict:
+                merged[key] = ydict[key]
     if reward_task == 'trimul' and (not saved) and True:
         merged["fail_score"] = 0.0
         if reward_task in {"trimul", "mla_decode_nvidia"}:

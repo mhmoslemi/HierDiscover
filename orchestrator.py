@@ -837,7 +837,8 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
             import multiprocessing
             host_admission = HostMemoryAdmission(
                 multiprocessing.get_context("spawn"), hardware_profile=getattr(cfg, "hardware_profile", "RTX6000"))
-        reservation_gib = 8 if cfg.problem == "optical_fiber" else 1
+        from evaluation.optical_fiber import EVALUATION_RAM_GIB
+        reservation_gib = EVALUATION_RAM_GIB if cfg.problem == "optical_fiber" else 1
         reserve_evaluator_ram = partial(host_admission.reservation, reservation_gib * GIB)
         ram_policy = ("live RAM admission is shared with model transfers and activation offload; "
                       f"RAM reservation={reservation_gib:.2f} GiB/process")
@@ -866,8 +867,11 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         if os.sched_getaffinity(0) != pair:
             raise RuntimeError(f"{cfg.problem} could not pin the evaluation worker to CPUs {sorted(pair)}")
 
+    from evaluation.sandbox import initialize_worker_cpu_affinity
     reward_pool = ThreadPoolExecutor(
-        max_workers=n_reward_workers, initializer=pin_worker_to_pair if paired else None)
+        max_workers=n_reward_workers,
+        initializer=(pin_worker_to_pair if paired else
+                     partial(initialize_worker_cpu_affinity, allocations)))
 
     def evaluate(text, parent_ctx, **answer_options):
         with reserve_evaluator_ram():
@@ -1357,6 +1361,17 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     artifacts_already_saved=True,
                 )
                 rollout_io_futures.append(save_future)
+            elif record is not None:
+                # Preserve infrastructure failures without turning them into bad
+                # candidate rewards. future.result() will still stop training.
+                error = (RuntimeError("Evaluation cancelled") if _future.cancelled()
+                         else _future.exception())
+                failed_meta = dict(record["_pending_meta"], status="evaluation_failed",
+                                   failure_kind="infrastructure",
+                                   exception_type=type(error).__name__, msg=str(error))
+                save_rollout(exp_dir, step_idx, int(record["group_id"]),
+                             int(record["rollout_index"]), record["text"], failed_meta,
+                             artifacts_already_saved=True)
             eval_progress_completed += 1
             try:
                 if eval_bar is not None:
@@ -2270,7 +2285,7 @@ def _main(trainer_startup, run_resources):
     if is_trimul and resume_dir and restart_step < cfg.num_steps:
         from runtime.run_supervisor import request_evaluation
         try:
-            trimul_evaluation.completed_batch(exp_dir, restart_step)
+            trimul_evaluation.completed_batch(exp_dir, restart_step, config=merged)
         except trimul_evaluation.EvaluationHandoff as handoff:
             request_evaluation(handoff.path)
             return

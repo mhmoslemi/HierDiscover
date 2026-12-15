@@ -176,6 +176,18 @@ def restart_from_checkpoint(run_dir, next_step, *, local_only):
                     f"Completed {directory.name} is newer than checkpoint next_step={next_step}; "
                     "restore its matching training_state.pt and adapter before resuming. "
                     "No step artifacts were moved.")
+        # TriMul commits the full generated batch before exiting its trainer.
+        # A failed guard/evaluator must resume that handoff, not archive it and
+        # generate different stochastic candidates on an ordinary --resume.
+        batch_path = run / f"step{next_step:02d}" / "trimul_evaluation.json"
+        if batch_path.is_file():
+            batch = read(batch_path)
+            if (batch.get("step") != next_step
+                    or batch.get("config", {}).get("problem_type") != "trimul"):
+                raise InfrastructureError(f"Invalid saved TriMul evaluation handoff: {batch_path}")
+            print(f"[resume] preserving saved TriMul step {next_step} for evaluation/training", flush=True)
+            yield
+            return
         with ExitStack() as controllers:
             directories = [run / name for name in ("evaluation_routes", "nibi_eval", "vulcan_eval")]
             for directory in [*directories, run / "shared_eval"]:

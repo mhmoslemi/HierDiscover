@@ -22,7 +22,34 @@ from xml.etree import ElementTree
 POLICY = Path("/etc/hierdiscover/gpu-guard.json")
 STATE_DIR = Path("/run/lock/hierdiscover-gpu-guard")
 NVIDIA_SMI = "/usr/bin/nvidia-smi"
+PROCESS_STATUS = Path("/proc/self/status")
+PROTOCOL_VERSION = 2
+CAP_SYS_ADMIN = 1 << 21
 MODES = {"default": 0, "exclusive thread": 1, "prohibited": 2, "exclusive process": 3}
+
+
+def require_compute_mode_permission():
+    """Container UID 0 alone cannot authorize NVIDIA compute-mode changes.
+
+    Check the helper's capabilities without touching any GPU. This also runs
+    during installation and startup, before spending time generating a batch.
+    The driver still validates permissions on every actual mode change.
+    """
+    try:
+        fields = dict(line.split(":", 1) for line in PROCESS_STATUS.read_text().splitlines()
+                      if ":" in line)
+        effective = int(fields["CapEff"].strip(), 16)
+        bounding = int(fields["CapBnd"].strip(), 16)
+    except (OSError, KeyError, ValueError) as exc:
+        raise PermissionError("Cannot verify Linux CAP_SYS_ADMIN for the GPU guard") from exc
+    if not effective & CAP_SYS_ADMIN:
+        detail = (" It is also absent from the container's capability bounding set; "
+                  "sudo/root and the application key cannot grant it."
+                  if not bounding & CAP_SYS_ADMIN else "")
+        raise PermissionError(
+            "GPU guard cannot change NVIDIA compute modes: CAP_SYS_ADMIN is missing."
+            + detail + " The host/container administrator must provide this capability "
+            "to the helper before trimul_gpu_guard: true can work. No GPU modes were changed.")
 
 
 def key_digest(key, salt):
@@ -144,6 +171,7 @@ def wait_idle(devices):
 
 def protect(devices, action, wait_release, ready, owner=None):
     """Rollback every changed GPU, including partial acquisition failures."""
+    require_compute_mode_permission()
     with ExitStack() as stack:
         for _index, uuid in sorted(devices, key=lambda device: device[1]):
             lock_device(stack, uuid)
@@ -179,7 +207,7 @@ def protect(devices, action, wait_release, ready, owner=None):
 
 
 def reply(**values):
-    print(json.dumps(values), flush=True)
+    print(json.dumps({"protocol": PROTOCOL_VERSION, **values}), flush=True)
 
 
 def main():

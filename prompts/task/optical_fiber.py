@@ -29,6 +29,13 @@ We will validate your geometry and run a fixed full-vectorial finite-element mod
 
 {state_ctx}
 
+Refinement workflow for this runner:
+- Each response submits one complete design. The runner validates and simulates it after submission; you cannot run the evaluator inside this response.
+- When a measured parent is supplied, use its actual per-wavelength results to identify the limiting loss mechanism or HOMER, then propose a focused change with a physical reason. Preserve useful features of that parent unless your hypothesis requires changing them.
+- When the starting design is unmeasured, begin with a modest, explicit parameter change to the supplied construction. Do not assume replacing the entire topology improves it.
+- Check the proposed contacts, jacket thickness, lumen survival, and wall thickness analytically before returning code. Address any supplied failure feedback before pursuing further optimization.
+- Later generations receive a selected parent and its evaluation feedback. Do not invent an intermediate evaluation or claim that your proposed change has improved the score.
+
 Reason about how you could improve this fiber. Consider:
 - Which measured wavelength and loss mechanism limits the parent? If it has no measurements yet, treat its performance as unknown.
 - Begin with a physically motivated change to wall thickness, tube size, nesting, or spacing. Keep glass contacts and surviving membranes intact.
@@ -53,7 +60,7 @@ HOMER is 10 * log10(higher-order-mode total loss / fundamental-mode total loss),
 
 The score takes the highest loss and the lowest HOMER across the two wavelengths independently. Loss below 0.1 dB/km and HOMER above 20 dB earn no further credit. The score can be negative; lower is always better. The target -19.9 is the mathematical score floor, not a measured literature result. Chromatic dispersion is disabled and does not contribute to this task.
 
-The evaluator reports mesh-convergence warnings when available. An unconverged or refinement-limited result can underestimate loss, especially for nested tubes. Preserve meshable features and avoid tiny accidental gaps; a low score alone does not establish numerical convergence.
+Both wavelengths must pass mesh-convergence validation for the reported fundamental mode. The solver allows up to six refinement rounds and 1.6 million unknowns per wavelength, stopping early when its tracked loss changes by less than 5% for two consecutive rounds. Unconverged results, missing convergence evidence, or a reported mode different from the tracked mode receive no valid score. Preserve meshable features and avoid tiny accidental gaps. Failure feedback includes the numerical stopping reason when available.
 
 A geometry violation, a failed wavelength solve, or missing or nonfinite required metrics rejects the whole candidate. Successful results at only one wavelength are insufficient. The runner performs the validation and physical evaluation after your program constructs its geometry."""
 

@@ -25,7 +25,7 @@ def _save_batch(path, batch):
     _atomic_write_text(path, json.dumps(batch, allow_nan=False))
 
 
-def completed_batch(root, step):
+def completed_batch(root, step, *, config=None):
     from runtime.trimul_reporting import report_completed
 
     path = batch_path(root, step)
@@ -33,6 +33,15 @@ def completed_batch(root, step):
         return None
     batch = json.loads(path.read_text(encoding="utf-8"))
     if not batch["completed"] or not report_completed(root, step):
+        # Protection is an operational launch setting. Keep the saved kernels,
+        # rewards, and benchmark configuration intact when resuming a handoff.
+        if config is not None:
+            from runtime.gpu_cleanup import GUARD_CONFIG_KEYS
+            updates = {key: config[key] for key in GUARD_CONFIG_KEYS
+                       if key in config and batch["config"].get(key) != config[key]}
+            if updates:
+                batch["config"].update(updates)
+                _save_batch(path, batch)
         raise EvaluationHandoff(path)
     return batch
 
@@ -77,6 +86,7 @@ def load_result(path, text, final_answer):
         parsed=meta["parsed"], ran=meta["ran"], msg=meta["msg"],
         stdout=meta["sandbox_stdout"], code=code, failure_kind=meta["failure_kind"],
         construction=[] if meta["valid"] else None, poisson=meta.get("poisson"),
+        metrics={k: v for k, v in meta.items() if k.startswith("gpu_guard_")},
     )
 
 
@@ -97,7 +107,8 @@ def evaluate_batch(path):
     problem = GpuMode(batch["config"])
     if problem.problem_type != "trimul" or not problem.kernel_gpu_ids:
         raise ValueError("isolated evaluation requires TriMul and at least one evaluation GPU")
-    with evaluation_gpu_guard(batch["config"], problem.kernel_gpu_ids):
+    with evaluation_gpu_guard(batch["config"], problem.kernel_gpu_ids) as monitors:
+        problem.gpu_monitors = monitors
         _evaluate_pending_batch(path, batch, problem)
     # Do not let the supervisor restore models until protection is released.
     batch["completed"] = True
@@ -108,6 +119,7 @@ def _evaluate_pending_batch(path, batch, problem):
     from experiment_io import save_rollout
     from generation.gen_workers import make_progress_bar
     from problems.base import ParentContext, RewardResult
+    from runtime.gpu_monitor import cancel_on_error
     from runtime.trimul_reporting import evaluate_step_best
 
     root, step = path.parent.parent, int(batch["step"])
@@ -129,6 +141,7 @@ def _evaluate_pending_batch(path, batch, problem):
         outcome = asdict(result)
         outcome.pop("code")
         outcome.pop("construction")
+        outcome.update(outcome.pop("metrics"))
         outcome["sandbox_stdout"] = outcome.pop("stdout")
         metadata.update(outcome, status="evaluated", trimul_isolated_evaluation=True)
         save_rollout(root, step, row["group"], row["rollout"], response, metadata,
@@ -139,7 +152,8 @@ def _evaluate_pending_batch(path, batch, problem):
     best = batch["scoring"].get("previous_best_raw")
     bar = None
     try:
-        with ThreadPoolExecutor(max_workers=len(problem.kernel_gpu_ids)) as pool:
+        with (ThreadPoolExecutor(max_workers=len(problem.kernel_gpu_ids)) as pool,
+              cancel_on_error(problem.gpu_monitors)):
             futures = [pool.submit(evaluate, row) for row in batch["candidates"]]
             try:
                 for future in as_completed(futures):

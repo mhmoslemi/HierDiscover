@@ -209,6 +209,56 @@ def test_evaluation_handoff_completes_only_after_all_reporting_workers_exit(repo
     assert case.state.calls == {4: 5, 7: 5}
 
 
+@pytest.mark.parametrize("guard_enabled", [True, False, "monitor"])
+def test_pending_handoff_uses_launch_guard_setting_without_changing_saved_work(reporting_case, guard_enabled):
+    case = reporting_case
+    case.batch["config"]["trimul_gpu_guard"] = guard_enabled is not True
+    case.batch_path.write_text(json.dumps(case.batch))
+    original_source = case.rollout.read_bytes()
+    original_metadata = case.rollout.with_suffix(".meta.json").read_bytes()
+    protection = {"trimul_gpu_guard": guard_enabled,
+                  "trimul_gpu_guard_terminate_after_checks": 10,
+                  "trimul_gpu_guard_owned_roots": ["/root/nas/Mohammad"]}
+    with pytest.raises(trimul_evaluation.EvaluationHandoff):
+        trimul_evaluation.completed_batch(case.root, 0, config={
+            **protection, "gpu_ids": [0], "kernel_timeout_s": 1})
+    saved = json.loads(case.batch_path.read_text())
+    expected = {**case.batch, "config": {**case.batch["config"], **protection}}
+    assert saved == expected
+    assert case.rollout.read_bytes() == original_source
+    assert case.rollout.with_suffix(".meta.json").read_bytes() == original_metadata
+
+
+@pytest.mark.parametrize("evaluated", [False, True])
+def test_manual_resume_preserves_trimul_batch_and_holds_resume_lock(reporting_case, evaluated):
+    from evaluation.resume import restart_from_checkpoint
+    from evaluation.nibi_worker import InfrastructureError
+
+    case = reporting_case
+    case.batch["completed"] = evaluated
+    case.batch_path.write_text(json.dumps(case.batch))
+    original = {p: p.read_bytes() for p in case.rollout.parent.iterdir()}
+    with restart_from_checkpoint(case.root, 0, local_only=True):
+        assert {p: p.read_bytes() for p in case.rollout.parent.iterdir()} == original
+        assert not (case.root / "_restarted_steps").exists()
+        with pytest.raises(InfrastructureError, match="already resuming"):
+            with restart_from_checkpoint(case.root, 0, local_only=True):
+                pytest.fail("second resume must not start")
+    assert case.batch_path.is_file()
+
+
+def test_resume_still_rejects_checkpoint_older_than_completed_trimul_step(reporting_case):
+    from evaluation.resume import restart_from_checkpoint
+    from evaluation.nibi_worker import InfrastructureError
+
+    case = reporting_case
+    (case.rollout.parent / "step00.summary.json").write_text(json.dumps({"completed": True}))
+    with pytest.raises(InfrastructureError, match="newer than checkpoint"):
+        with restart_from_checkpoint(case.root, 0, local_only=True):
+            pytest.fail("stale checkpoint must not resume")
+    assert case.batch_path.is_file()
+
+
 @pytest.mark.parametrize("release_fails", [False, True])
 def test_guard_covers_reporting_and_must_release_before_batch_completion(reporting_case, monkeypatch, release_fails):
     from runtime import gpu_eval_guard

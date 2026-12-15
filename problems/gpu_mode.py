@@ -23,6 +23,7 @@ Evaluation diagnostics and isolation:
 """
 
 from __future__ import annotations
+from contextlib import nullcontext
 from dataclasses import replace
 import math
 import multiprocessing as mp
@@ -426,7 +427,7 @@ def run_eval_with_timeout(code: str, lib_dir: str, task_yaml: str,
                           timeout_s: Optional[float], gpu_id: Optional[int] = None,
                           expected_gpu: str = "",
                           expected_triton: str = "",
-                          kernel_python: str = "") -> Dict:
+                          kernel_python: str = "", *, monitor=None) -> Dict:
     """
     Spawn, wait, and kill on timeout.
 
@@ -438,7 +439,7 @@ def run_eval_with_timeout(code: str, lib_dir: str, task_yaml: str,
     parent_conn, child_conn = ctx.Pipe(duplex=False)
     proc = ctx.Process(target=_eval_child,
                        args=(child_conn, code, lib_dir, task_yaml,
-                             problem_type, log_chars, gpu_id,
+                             problem_type, log_chars, monitor.uuid if monitor else gpu_id,
                              expected_gpu, expected_triton, kernel_python,
                              os.getpid()),
                        daemon=True)
@@ -447,11 +448,15 @@ def run_eval_with_timeout(code: str, lib_dir: str, task_yaml: str,
 
     out = None
     try:
-        try:
-            if parent_conn.poll(timeout_s):
+        # Never turn a telemetry failure or a foreign GPU session into a code
+        # failure. The finally block only tears down our own evaluator.
+        ready = (monitor.wait_for_result(parent_conn, proc.pid, timeout_s)
+                 if monitor else parent_conn.poll(timeout_s))
+        if ready:
+            try:
                 out = parent_conn.recv()
-        except Exception:
-            out = None
+            except (EOFError, OSError):
+                out = None
     finally:
         parent_conn.close()
         if proc.is_alive() or _eval_process_group_exists(proc.pid):
@@ -540,6 +545,7 @@ class GpuMode(Problem):
         for gpu_id in self.kernel_gpu_ids:
             self._kernel_gpu_slots.put(gpu_id)
         self.gpu_lease_timeout_s = float(cfg.get("gpu_lease_timeout_s", 0.0))
+        self.gpu_monitors = None
         self._gpu_lease_error = None
         # entrypoint is implicit (custom_kernel inside submission.py)
         self.entrypoint = "custom_kernel"
@@ -548,6 +554,12 @@ class GpuMode(Problem):
         """Check that each TriMul device is idle before evaluating a batch."""
         self._gpu_lease_error = None
         if self.problem_type == "trimul":
+            if self.cfg.get("trimul_gpu_guard") == "monitor":
+                if not self.gpu_monitors or not set(self.kernel_gpu_ids) <= self.gpu_monitors.keys():
+                    raise GPUNotIdle("TriMul monitoring requires the coordinator's phase leases")
+                # Each GPU checks idle at the start of every attempt. Never
+                # block the other worker or try to clean up another job.
+                return
             removed = _reap_orphaned_kernel_evaluators(self.kernel_gpu_ids)
             if removed:
                 print(f"[gpu-eval] removed {removed} orphaned evaluator tree(s)",
@@ -667,15 +679,22 @@ class GpuMode(Problem):
             raise GPUNotIdle(self._gpu_lease_error)
         gpu_id = self._kernel_gpu_slots.get()
         try:
-            with gpu_lease(gpu_id, self.gpu_lease_timeout_s,
-                           purpose=f"gpu_mode:{self.problem_type}"):
+            monitor = self.gpu_monitors[gpu_id] if self.gpu_monitors is not None else None
+            if self.cfg.get("trimul_gpu_guard") == "monitor" and monitor is None:
+                raise GPUNotIdle("Cannot evaluate without an active TriMul monitor")
+            lease = nullcontext() if monitor else gpu_lease(
+                gpu_id, self.gpu_lease_timeout_s, purpose=f"gpu_mode:{self.problem_type}")
+            with lease:
                 if self.problem_type == "trimul" or timeout > 0 or len(self.kernel_gpu_ids) > 1:
-                    out = run_eval_with_timeout(
-                        code, self.lib_dir, self.task_yaml,
-                        self.problem_type, self.log_chars,
-                        timeout if timeout > 0 else None, gpu_id,
-                        self.gpu_type, self.triton_version,
-                        self.kernel_python)
+                    def attempt():
+                        return run_eval_with_timeout(
+                            code, self.lib_dir, self.task_yaml,
+                            self.problem_type, self.log_chars,
+                            timeout if timeout > 0 else None, gpu_id,
+                            self.gpu_type, self.triton_version,
+                            self.kernel_python, monitor=monitor)
+
+                    out = monitor.evaluate(attempt) if monitor else attempt()
                 else:
                     # timeout disabled: run inline, the original behaviour
                     class _Sink:
@@ -698,6 +717,8 @@ class GpuMode(Problem):
         finally:
             self._kernel_gpu_slots.put(gpu_id)
 
+        # Rollout files store scalar metrics, including across trainer restart.
+        guard_metrics = {f"gpu_guard_{key}": value for key, value in out.get("gpu_guard", {}).items()}
         if not out.get("ok"):
             msg = str(out.get("msg", "run failed"))
             msg_lower = msg.lower()
@@ -712,10 +733,13 @@ class GpuMode(Problem):
                 kind = "infrastructure"
             else:
                 kind = "code"
-            return self._fail(msg, out.get("logs", ""), failure_kind=kind)
+            result = self._fail(msg, out.get("logs", ""), failure_kind=kind)
+            result.metrics.update(guard_metrics)
+            return result
 
         score_us = float(out["score_us"])
         res = RewardResult()
+        res.metrics.update(guard_metrics)
         res.valid = True
         res.parsed = True
         res.ran = True

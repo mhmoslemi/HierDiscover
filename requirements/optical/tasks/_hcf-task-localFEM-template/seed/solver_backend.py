@@ -256,6 +256,8 @@ def metrics_from_center(center_result, ssl_config=None):
         'hom_loss_dB_km': hom.get('loss_dB_km') if hom else None,
         'adaptive_iterations': adaptive.get('iterations'),
         'adaptive_converged': adaptive.get('converged'),
+        'adaptive_note': adaptive.get('note'),
+        'dofs_trajectory': adaptive.get('dofs_trajectory'),
         'final_dofs': adaptive.get('final_dofs'),
         'loss_trajectory_dB_km': adaptive.get('loss_trajectory_dB_km'),
         'mesh_budget_exhausted_at_iter0': adaptive.get('mesh_budget_exhausted_at_iter0'),
@@ -474,6 +476,7 @@ def _merge_band_metrics(merged, metrics, fundamental, hom, center, log_lines,
         "hom_surface_overlap_um_inv", "hom_surface_scattering_loss_dB_km",
         "adaptive_iterations", "adaptive_converged", "final_dofs",
         "loss_trajectory_dB_km", "mesh_budget_exhausted_at_iter0",
+        "adaptive_note", "dofs_trajectory",
     ):
         if name in metrics:
             merged[band_metrics.band_key(center, name)] = metrics[name]

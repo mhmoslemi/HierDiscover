@@ -53,26 +53,24 @@ class OpticalFiber(Problem):
             result.failure_kind = "constraint"
             result.msg = f"Incomplete or invalid optical metrics: {error}"
             return result
-        result.valid = True
         result.geometry = output.get("geometry")
-        result.raw_score = raw
         result.metrics = {
             f"band_{label}_{name}": float(metrics[f"band_{label}_{name}"])
             for label in ("1530", "1570")
             for name in ("loss_dB_km", "hom_extinction_ratio_dB")
         }
+        result.metrics["benchmark_version"] = evaluator.BENCHMARK_VERSION
         result.metrics["worst_loss_dB_km"] = max(result.metrics[f"band_{label}_loss_dB_km"] for label in ("1530", "1570"))
         result.metrics["worst_hom_extinction_ratio_dB"] = min(result.metrics[f"band_{label}_hom_extinction_ratio_dB"] for label in ("1530", "1570"))
         for label in ("1530", "1570"):
             for name in ("adaptive_converged", "adaptive_iterations", "final_dofs",
                          "mesh_budget_exhausted_at_iter0", "hom_found", "core_fraction",
-                         "confinement_loss_dB_km", "surface_scattering_loss_dB_km"):
+                         "confinement_loss_dB_km", "surface_scattering_loss_dB_km",
+                         "adaptive_note", "loss_trajectory_dB_km", "dofs_trajectory",
+                         "mode_index", "tracked_mode_index"):
                 key = f"band_{label}_{name}"
                 if key in metrics:
                     result.metrics[key] = metrics[key]
-        # Valid rewards are positive, bounded by 1; invalid programs keep fail_score.
-        result.reward = 1.0 / (1.0 + raw - evaluator.TARGET)
-        result.msg = f"{evaluator.BENCHMARK_VERSION}; Final Validation Score: {raw:.9g}"
         feedback = [f"band_{label}: loss_dB_km={float(metrics[f'band_{label}_loss_dB_km']):.9g}, "
                     f"HOMER_dB={float(metrics[f'band_{label}_hom_extinction_ratio_dB']):.9g}"
                     for label in ("1530", "1570")]
@@ -88,6 +86,17 @@ class OpticalFiber(Problem):
                 value = metrics.get(f"band_{label}_{name}")
                 if isinstance(value, bool):
                     feedback[index] += f"; {alias}={str(value).lower()}"
+        issue = evaluator.convergence_issue(metrics)
+        if issue:
+            result.failure_kind = "numerical"
+            result.msg = f"Numerical validation failed: {issue}"
+            result.stdout = "\n".join([stdout, *feedback, result.msg]).strip()
+            return result
+        result.valid = True
+        result.raw_score = raw
+        # Valid rewards are positive, bounded by 1; invalid programs keep fail_score.
+        result.reward = 1.0 / (1.0 + raw - evaluator.TARGET)
+        result.msg = f"{evaluator.BENCHMARK_VERSION}; Final Validation Score: {raw:.9g}"
         result.stdout = "\n".join([stdout, *feedback, f"Final Validation Score: {raw:.9g}"]).strip()
         return result
 

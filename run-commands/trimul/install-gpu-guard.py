@@ -47,6 +47,10 @@ def main():
     spec = importlib.util.spec_from_file_location("guard_installer_source", source)
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
+    try:
+        guard.require_compute_mode_permission()
+    except PermissionError as exc:
+        parser.error(str(exc))
     devices = {str(index): guard.snapshot(index)["uuid"] for index in indices}
     if any(not re.fullmatch(r"GPU-[0-9a-fA-F-]+", uuid or "") for uuid in devices.values()):
         parser.error("could not resolve physical GPU UUIDs")

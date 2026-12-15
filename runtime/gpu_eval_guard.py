@@ -1,4 +1,4 @@
-"""Authenticated, phase-scoped NVIDIA compute-mode protection.
+"""TriMul evaluation guards. Monitoring is an explicit alternative to exclusive mode.
 
 The installed root helper changes only its allowlisted GPUs. No sudo password
 or authorization key is saved in run configs, logs, or child environments.
@@ -17,6 +17,7 @@ import subprocess
 
 HELPER = Path("/usr/local/libexec/hierdiscover-gpu-guard")
 KEY_FILE = Path("~/.config/hierdiscover/gpu-guard.key")
+PROTOCOL_VERSION = 2
 
 
 def _credentials():
@@ -52,6 +53,10 @@ def _reply(process, timeout=90):
         raise RuntimeError("TriMul GPU guard exited without confirming GPU protection") from exc
     if not response.get("ok"):
         raise RuntimeError(f"TriMul GPU guard: {response.get('error', 'request rejected')}")
+    if response.get("protocol") != PROTOCOL_VERSION:
+        raise RuntimeError(
+            "TriMul GPU guard helper is outdated and has not verified compute-mode permissions. "
+            "Re-run run-commands/trimul/install-gpu-guard.py with --replace for the run's Unix user.")
     return response
 
 
@@ -75,6 +80,12 @@ def _start(gpu_ids, action):
 
 def preflight_gpu_guard(cfg, gpu_ids):
     """Check authorization and recover stale modes before loading any models."""
+    if cfg.get("trimul_gpu_guard") == "monitor":
+        from runtime.gpu_cleanup import cleanup_settings
+        from runtime.gpu_monitor import monitored_gpus
+        checks, roots = cleanup_settings(cfg)
+        with monitored_gpus(gpu_ids, terminate_after_checks=checks, owned_roots=roots):
+            return
     if not cfg.get("trimul_gpu_guard", HELPER.is_file()):
         return
     process = _start(gpu_ids, "check")
@@ -98,6 +109,15 @@ def evaluation_gpu_guard(cfg, gpu_ids):
         return
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
         raise RuntimeError("TriMul GPU guard requires the model-free evaluation coordinator")
+    if cfg.get("trimul_gpu_guard") == "monitor":
+        from runtime.gpu_cleanup import cleanup_settings
+        from runtime.gpu_monitor import monitored_gpus
+        checks, roots = cleanup_settings(cfg)
+        with monitored_gpus(gpu_ids, reserve=True,
+                            lease_timeout_s=cfg.get("gpu_lease_timeout_s", 0),
+                            terminate_after_checks=checks, owned_roots=roots) as monitors:
+            yield monitors
+        return
     process = _start(gpu_ids, "hold")
     acquired = False
     try:

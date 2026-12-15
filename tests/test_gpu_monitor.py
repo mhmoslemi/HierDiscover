@@ -1,0 +1,193 @@
+"""A competing CUDA session must not change training rewards or trial counts."""
+
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from problems import gpu_mode
+from runtime import gpu_cleanup, gpu_eval_guard, gpu_monitor, trimul_evaluation, trimul_reporting
+from runtime.gpu_lease import GPUNotIdle, gpu_lease
+
+
+@pytest.fixture
+def devices(monkeypatch, tmp_path):
+    gpu_pids = {6: [], 7: []}
+    usage = {i: SimpleNamespace(gpu=0, memory=0) for i in gpu_pids}
+    # nvmlMemory_v2 separates firmware reservations from application allocations.
+    memory = {i: SimpleNamespace(total=1024 << 20, free=289 << 20, reserved=735 << 20)
+              for i in gpu_pids}
+    events = []
+    nvml = SimpleNamespace(
+        nvmlInit=lambda: events.append("start"), nvmlShutdown=lambda: events.append("stop"),
+        NVML_COMPUTEMODE_DEFAULT=0, nvmlMemory_v2=2,
+        nvmlDeviceGetHandleByIndex=lambda gpu: gpu,
+        nvmlDeviceGetUUID=lambda gpu: f"GPU-{gpu}",
+        nvmlDeviceGetComputeMode=lambda gpu: 0,
+        nvmlDeviceGetComputeRunningProcesses=lambda gpu: [
+            SimpleNamespace(pid=pid) for pid in gpu_pids[gpu]],
+        nvmlDeviceGetGraphicsRunningProcesses=lambda gpu: [],
+        nvmlDeviceGetMPSComputeRunningProcesses=lambda gpu: [],
+        nvmlDeviceGetMemoryInfo=lambda gpu, version: memory[gpu],
+        nvmlDeviceGetUtilizationRates=lambda gpu: usage[gpu],
+    )
+    def session(pid):
+        if pid == 999:
+            raise ProcessLookupError
+        return pid // 10
+
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    monkeypatch.setattr(gpu_monitor, "os", SimpleNamespace(getsid=session))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("TTT_GPU_LEASE_DIR", str(tmp_path / "leases"))
+    monkeypatch.setattr(gpu_eval_guard, "_credentials", lambda: pytest.fail("no helper in monitor mode"))
+    return SimpleNamespace(nvml=nvml, pids=gpu_pids, usage=usage, memory=memory, events=events)
+
+
+MONITORED = {"trimul_gpu_guard": "monitor", "gpu_lease_timeout_s": .1}
+READY = SimpleNamespace(poll=lambda timeout: True)
+
+
+def test_preflight_checks_nvml_without_reserving_and_phase_locks_release_on_error(devices):
+    with gpu_lease(6):
+        gpu_eval_guard.preflight_gpu_guard(MONITORED, [6, 7])
+    with pytest.raises(ValueError, match="stopped"):
+        with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6, 7]) as monitors:
+            for gpu in monitors:
+                with pytest.raises(TimeoutError):
+                    with gpu_lease(gpu, .01):
+                        pytest.fail("another benchmark acquired a protected GPU")
+            raise ValueError("stopped")
+    with gpu_lease(6, .01), gpu_lease(7, .01):
+        assert devices.events == ["start", "stop", "start", "stop"]
+
+
+def test_idle_wait_outlasts_old_30_second_abort_and_respects_memory_and_utilization(devices, monkeypatch):
+    with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6]) as monitors:
+        clock = [0.]
+        devices.pids[6] = [321]
+        def tick(seconds):
+            clock[0] += seconds
+            if clock[0] >= 31:
+                devices.pids[6] = []
+                devices.memory[6].free = (280 if clock[0] < 32 else 289) << 20
+                devices.usage[6].memory = int(32 <= clock[0] < 33)
+        monkeypatch.setattr(gpu_monitor, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        monkeypatch.setattr(monitors[6].cancelled, "wait", tick)
+        assert monitors[6].wait_for_idle() == 33
+
+
+def test_callback_failure_wakes_other_worker_waiting_on_busy_gpu(devices):
+    devices.pids[6] = [543]
+    with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6, 7]) as monitors:
+        with ThreadPoolExecutor(1) as pool:
+            with pytest.raises(RuntimeError, match="device lost"):
+                with gpu_monitor.cancel_on_error(monitors):
+                    blocked = pool.submit(monitors[6].wait_for_idle)
+                    assert monitors[7].wait_for_idle() < 1
+                    raise RuntimeError("device lost")
+            with pytest.raises(GPUNotIdle, match="cancelled"):
+                blocked.result(timeout=2)
+
+
+def test_cannot_accept_a_timing_without_observing_the_evaluator_or_with_broken_telemetry(devices):
+    with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6]) as monitors:
+        m = monitors[6]
+        with pytest.raises(GPUNotIdle, match="unverified timing"):
+            m.evaluate(lambda: {"ok": True, "score_us": 100})
+        def broken(_):
+            raise RuntimeError("NVML unavailable")
+        devices.nvml.nvmlDeviceGetComputeRunningProcesses = broken
+        with pytest.raises(RuntimeError, match="NVML unavailable"):
+            m.evaluate(lambda: pytest.fail("must not start without telemetry"))
+
+
+def test_cleanup_is_eval_only_shared_by_both_gpus_and_counts_are_reported(devices, monkeypatch):
+    cleanups = []
+
+    class Cleanup:
+        def __init__(self, ids, checks, roots, cancelled):
+            assert ids == [6, 7] and checks == 10 and roots == ["/owner"]
+            self.checks, self.count = checks, 0
+            cleanups.append(self)
+
+        def observe(self, gpu, pids, current_pids):
+            if pids:
+                self.count += 1
+                assert gpu == 6 and current_pids() == {321}
+                if self.count == 10:
+                    devices.pids[6] = []
+                    return 1, 0
+            return 0, 0
+
+    monkeypatch.setattr(gpu_cleanup, "check_cleanup_support", lambda: None)
+    monkeypatch.setattr(gpu_cleanup, "InterferenceCleanup", Cleanup)
+    cfg = dict(MONITORED, trimul_gpu_guard_terminate_after_checks=10,
+               trimul_gpu_guard_owned_roots=["/owner"])
+    devices.pids[6] = [321]
+    gpu_eval_guard.preflight_gpu_guard(cfg, [6, 7])
+    assert cleanups == [] and devices.pids[6] == [321]
+    with gpu_eval_guard.evaluation_gpu_guard(cfg, [6, 7]) as monitors:
+        assert monitors[6].cleanup is monitors[7].cleanup
+        monkeypatch.setattr(monitors[6].cancelled, "wait", lambda seconds: None)
+
+        def attempt():
+            assert devices.pids[6] == []
+            devices.pids[6] = [61]
+            try:
+                assert monitors[6].wait_for_result(READY, 6, 75)
+                return {"ok": True, "score_us": 1500.0}
+            finally:
+                devices.pids[6] = []
+
+        result = monitors[6].evaluate(attempt)
+        assert result["gpu_guard"]["terminated_processes"] == 1
+        assert result["gpu_guard"]["terminated_launchers"] == 0
+        assert result["gpu_guard"]["terminate_after_checks"] == 10
+        assert result["score_us"] == 1500.0 and cleanups[0].count == 10
+
+
+@pytest.mark.parametrize("unexpected_pid", [810, 999])
+def test_rollout_and_ten_trials_discard_only_overlaps_on_their_own_gpu(
+        devices, tmp_path, monkeypatch, unexpected_pid):
+    cfg = dict(MONITORED, problem_type="trimul", evaluation_shares_generation=True,
+               gpu_ids="6,7", kernel_gpu_id=7, gpu_type="B200", score_scale=1500.,
+               trimul_reward_points=None, triton_version="3.3.1", kernel_timeout_s=75)
+    row = {"group": 0, "rollout": 0, "format_issue": None, "final_answer": None}
+    batch = {"step": 0, "config": cfg, "timeout_s": 75, "candidates": [row],
+             "scoring": {}, "completed": False}
+    rollout = trimul_evaluation.rollout_path(tmp_path, 0, row)
+    rollout.parent.mkdir()
+    rollout.write_text("```python\n@triton.jit\ndef kernel():\n    pass\n```")
+    rollout.with_suffix(".meta.json").write_text("{}")
+    path = trimul_evaluation.batch_path(tmp_path, 0)
+    path.write_text(json.dumps(batch))
+    calls = Counter()
+    programs = set()
+    def run(code, lib, task, problem, logs, timeout, gpu, *args, monitor):
+        assert monitor.gpu_id == gpu and timeout == 75
+        programs.add(code)
+        calls[gpu] += 1
+        overlap = calls[gpu] == 1  # First rollout on 6, first report trial on 7.
+        devices.pids[gpu] = [gpu * 10 + 1, gpu * 10 + 2] + ([unexpected_pid] if overlap else [])
+        try:
+            monitor.wait_for_result(READY, gpu, timeout)
+            return {"ok": True, "score_us": 1.0 if overlap else 1500., "msg": "", "logs": ""}
+        finally:
+            devices.pids[gpu] = []
+
+    monkeypatch.setattr(gpu_mode, "run_eval_with_timeout", run)
+    trimul_evaluation.evaluate_batch(path)
+    result = trimul_evaluation.load_result(rollout, rollout.read_text(), None)
+    assert result.raw_score == 1500 and result.reward == 1
+    assert result.metrics["gpu_guard_retries"] == 1
+    report = json.loads(trimul_reporting.report_path(tmp_path, 0).read_text())["step_best"]
+    assert report["n"] == 10 and report["mean_us"] == 1500 and report["std_us"] == 0
+    assert Counter(r["gpu_id"] for r in report["trials"]) == {6: 5, 7: 5}
+    assert sum(r["gpu_guard_retries"] for r in report["trials"]) == 1
+    assert calls == {6: 7, 7: 6} and len(programs) == 1
+    assert devices.events == ["start", "stop"]
+    assert trimul_evaluation.completed_batch(tmp_path, 0)["completed"]
