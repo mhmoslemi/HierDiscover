@@ -86,18 +86,32 @@ class DeviceMonitor:
     def wait_for_result(self, connection, session_id, timeout_s):
         """Sample up to and including completion, before accepting any result."""
         deadline = time.monotonic() + timeout_s if timeout_s is not None else None
+        verified = set()
         while True:
             remaining = deadline - time.monotonic() if deadline is not None else POLL_SECONDS
             ready = connection.poll(max(0, min(remaining, POLL_SECONDS)))
             if self.cancelled.is_set():
                 raise GPUNotIdle("TriMul evaluation cancelled during monitoring")
-            for pid in self.pids():
+            pids = self.pids()
+            # Remember ownership only while this NVML entry remains present in
+            # this attempt. A PID that disappears and reappears must be verified
+            # again, and every live PID is still checked on every sample.
+            verified.intersection_update(pids)
+            for pid in pids:
                 try:
                     owner = os.getsid(pid) if pid > 0 else None
-                except (ProcessLookupError, PermissionError):
-                    owner = None
+                except ProcessLookupError:
+                    # NVML can briefly retain our worker's PID after it exits,
+                    # or it can exit between the NVML query and getsid().
+                    if pid in verified:
+                        continue
+                    raise _Overlap(f"unverified PID {pid} exited before its session lookup") from None
+                except PermissionError:
+                    raise _Overlap(f"cannot verify GPU PID {pid}: session lookup denied") from None
                 if owner != session_id:
-                    raise _Overlap(f"foreign or unverified PID {pid}")
+                    raise _Overlap(f"foreign PID {pid} in session {owner}, "
+                                   f"expected evaluator session {session_id}")
+                verified.add(pid)
                 self.saw_evaluator = True
             if ready or (deadline is not None and time.monotonic() >= deadline):
                 return ready

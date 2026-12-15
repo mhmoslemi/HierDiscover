@@ -3,6 +3,8 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -49,6 +51,93 @@ def devices(monkeypatch, tmp_path):
 
 MONITORED = {"trimul_gpu_guard": "monitor", "gpu_lease_timeout_s": .1}
 READY = SimpleNamespace(poll=lambda timeout: True)
+
+
+def sample_frames(devices, monkeypatch, monitor, frames, session_id):
+    """Simulate a worker exiting between an NVML sample and getsid()."""
+    frames = iter(frames)
+    current = {}
+
+    def poll(timeout):
+        nonlocal current
+        ready, current = next(frames)
+        devices.pids[monitor.gpu_id] = list(current)
+        return ready
+
+    def session(pid):
+        value = current[pid]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(gpu_monitor.os, "getsid", session)
+    return monitor.wait_for_result(SimpleNamespace(poll=poll), session_id, 75)
+
+
+@pytest.mark.parametrize("ready_when_worker_exits", [True, False])
+def test_verified_worker_exiting_does_not_discard_result(devices, monkeypatch, ready_when_worker_exits):
+    with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6]) as monitors:
+        frames = [(False, {61: 6}), (ready_when_worker_exits, {61: ProcessLookupError()})]
+        if not ready_when_worker_exits:
+            frames.append((True, {61: ProcessLookupError()}))
+        assert sample_frames(devices, monkeypatch, monitors[6], frames, 6)
+        assert monitors[6].saw_evaluator
+
+
+def test_real_local_worker_exit_is_accepted_with_stale_nvml_entry(devices, monkeypatch):
+    # Only this test's child is launched. It exits naturally when stdin closes,
+    # while fake NVML retains its PID to reproduce the observed exit race.
+    monkeypatch.setattr(gpu_monitor.os, "getsid", os.getsid)
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.readline()"],
+                          stdin=subprocess.PIPE, start_new_session=True) as child:
+        try:
+            with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6]) as monitors:
+                devices.pids[6] = [child.pid]
+                samples = 0
+
+                def poll(timeout):
+                    nonlocal samples
+                    samples += 1
+                    if samples == 1:
+                        return False
+                    assert samples == 2
+                    child.stdin.close()
+                    assert child.wait(timeout=5) == 0
+                    return True
+
+                assert monitors[6].wait_for_result(SimpleNamespace(poll=poll), child.pid, 75)
+                assert monitors[6].saw_evaluator and samples == 2
+        finally:
+            child.stdin.close()
+            child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("sessions", [
+    {61: PermissionError()},
+    {61: 81},  # Same PID now belongs to a different session.
+    {61: ProcessLookupError(), 810: 81},
+    {61: ProcessLookupError(), 999: ProcessLookupError()},
+])
+def test_verified_exit_does_not_hide_foreign_or_unverified_process(devices, monkeypatch, sessions):
+    with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6]) as monitors:
+        with pytest.raises(gpu_monitor._Overlap):
+            sample_frames(devices, monkeypatch, monitors[6], [(False, {61: 6}), (True, sessions)], 6)
+
+
+def test_pid_removed_from_nvml_is_no_longer_trusted_if_it_reappears_exited(devices, monkeypatch):
+    with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6]) as monitors:
+        with pytest.raises(gpu_monitor._Overlap):
+            sample_frames(devices, monkeypatch, monitors[6], [
+                (False, {61: 6}), (False, {}), (True, {61: ProcessLookupError()})], 6)
+
+
+@pytest.mark.parametrize("next_gpu", [6, 7])
+def test_verified_pids_do_not_carry_into_another_attempt_or_gpu(devices, monkeypatch, next_gpu):
+    with gpu_eval_guard.evaluation_gpu_guard(MONITORED, [6, 7]) as monitors:
+        assert sample_frames(devices, monkeypatch, monitors[6], [(True, {61: 6})], 6)
+        with pytest.raises(gpu_monitor._Overlap):
+            sample_frames(devices, monkeypatch, monitors[next_gpu],
+                          [(True, {61: ProcessLookupError()})], next_gpu)
 
 
 def test_preflight_checks_nvml_without_reserving_and_phase_locks_release_on_error(devices):
@@ -183,18 +272,39 @@ def test_rollout_and_ten_trials_discard_only_overlaps_on_their_own_gpu(
     path.write_text(json.dumps(batch))
     calls = Counter()
     programs = set()
+    exited = {}
+    original_session = gpu_monitor.os.getsid
+
+    def session(pid):
+        if pid in (62, 72) and exited.get(pid // 10):
+            raise ProcessLookupError
+        return original_session(pid)
+
     def run(code, lib, task, problem, logs, timeout, gpu, *args, monitor):
         assert monitor.gpu_id == gpu and timeout == 75
         programs.add(code)
         calls[gpu] += 1
+        assert calls[gpu] <= 7, "exited evaluator workers must not trigger additional retries"
         overlap = calls[gpu] == 1  # First rollout on 6, first report trial on 7.
         devices.pids[gpu] = [gpu * 10 + 1, gpu * 10 + 2] + ([unexpected_pid] if overlap else [])
+        exited[gpu] = False
+        sampled = False
+
+        def poll(timeout):
+            nonlocal sampled
+            # On every successful attempt, NVML briefly retains a worker PID
+            # after the worker exits, including at the final result check.
+            exited[gpu] = sampled
+            sampled = True
+            return exited[gpu]
+
         try:
-            monitor.wait_for_result(READY, gpu, timeout)
+            monitor.wait_for_result(SimpleNamespace(poll=poll), gpu, timeout)
             return {"ok": True, "score_us": 1.0 if overlap else 1500., "msg": "", "logs": ""}
         finally:
             devices.pids[gpu] = []
 
+    monkeypatch.setattr(gpu_monitor.os, "getsid", session)
     monkeypatch.setattr(gpu_mode, "run_eval_with_timeout", run)
     trimul_evaluation.evaluate_batch(path)
     result = trimul_evaluation.load_result(rollout, rollout.read_text(), None)

@@ -73,6 +73,13 @@ The coordinator samples NVIDIA compute, graphics and MPS processes every
 its subprocesses by Linux session ID and pins them to the monitored GPU UUID.
 A foreign or unidentifiable GPU process causes the coordinator to stop only
 its own evaluator, discard that attempt and retry the same program on that GPU.
+An evaluator PID already verified during this attempt may remain briefly in
+NVML after its process exits. That normal exit preserves the result. Every
+live PID still has its session checked on every sample. Verification history
+is cleared when a PID leaves NVML's list and at the end of each attempt.
+A process that exits before its first successful ownership check still causes
+a retry. Permission failures and live processes in a different session also
+cause retries, with distinct log messages identifying the reason.
 An unavailable monitor blocks scoring. The guard never retries based on how
 fast a kernel ran. Ordinary code failures and timeouts retain their original
 meaning. Both rollout scores and the ten reporting trials follow these rules.
