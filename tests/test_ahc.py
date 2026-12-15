@@ -498,6 +498,55 @@ def test_client_json_transport(tmp_path):
                              "budget_s": 10, "eval_cpus": 4}]
 
 
+@pytest.mark.skipif(os.environ.get("TTT_TEST_AHC_RAY") != "1", reason="starts a local two-CPU Ray pool")
+def test_ray_pool_accepts_separate_candidate_driver(monkeypatch):
+    import tempfile
+    import uuid
+    import ray
+    from ray._private import ray_constants
+    from evaluation import ahc_worker
+
+    assert not ray.is_initialized()
+    # Exercise Linux's address resolution on macOS too: otherwise Ray keeps
+    # loopback addresses there and silently hides the production failure.
+    monkeypatch.setenv("RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER", "1")
+    monkeypatch.setattr(ray_constants, "ENABLE_RAY_CLUSTER", True)
+    monkeypatch.setenv("RAY_ADDRESS", "127.0.0.1:1")  # Must not attach elsewhere.
+    monkeypatch.setenv("TTT_AHC_OWNER", uuid.uuid4().hex)
+    monkeypatch.setenv("ALE_BENCH_CACHE", str(ROOT / ".runtime" / "ahc" / "cache"))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    # This regression needs real Ray processes, not the Linux-only C++ tools.
+    monkeypatch.setattr(ahc_worker, "initialize_worker_cpu_affinity", lambda ids: None)
+    monkeypatch.setattr(ahc_worker, "_watch_parent", lambda *args: None)
+    monkeypatch.setattr(ahc_worker.sys, "stdin", SimpleNamespace(fileno=lambda: 0))
+    identity = {"benchmark": {"problem": "ahc039"}}
+    monkeypatch.setattr(ahc_worker, "require_environment", lambda problem: identity)
+
+    def exercise_candidate(server):
+        # Use the real handler, subprocess driver and advertised GCS address.
+        # Empty source returns before compilation, but only after ray.init.
+        client, connection = socket.socketpair()
+        with client, connection:
+            client.settimeout(60)
+            send(client, {"problem": "ahc039", "code": "", "timeout_s": 45})
+            server.RequestHandlerClass(connection, None, server)
+            response = receive(client)
+        assert "result" in response, response
+        assert response["result"]["msg"] == "Invalid code: empty or missing"
+        assert response["result"]["identity"] == identity
+        # Confirm that the pool can also schedule work on a separate process.
+        task = ray.remote(num_cpus=1)(lambda: os.getpid())
+        assert ray.get(task.remote(), timeout=20) != os.getpid()
+
+    monkeypatch.setattr(ahc_worker.socketserver.ThreadingUnixStreamServer,
+                        "serve_forever", exercise_candidate)
+    with tempfile.TemporaryDirectory(prefix="ahc-ray-test-", dir="/tmp") as directory:
+        ahc_worker.serve({"cpu_ids": [0, 1], "eval_cpus": 2, "workers": 1,
+                          "problem": "ahc039", "cache": os.environ["ALE_BENCH_CACHE"],
+                          "directory": directory})
+    assert not ray.is_initialized()
+
+
 @pytest.mark.skipif(os.environ.get("TTT_TEST_AHC_LINUX") != "1", reason="requires provisioned Linux x86_64 evaluator")
 @pytest.mark.parametrize("name", ["ahc039", "ahc058"])
 def test_real_linux_compiler_and_150_cases(name):

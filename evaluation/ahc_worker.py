@@ -102,9 +102,11 @@ def serve(settings):
     directory = Path(settings["directory"])
     import ray
 
-    context = ray.init(num_cpus=len(ids), num_gpus=0, include_dashboard=False,
+    # Ray rewrites loopback bootstrap addresses to the detected node IP in new
+    # drivers. Let the head bind that same IP, and always start our own pool.
+    context = ray.init(address="local", num_cpus=len(ids), num_gpus=0, include_dashboard=False,
                        object_store_memory=256 * 1024 * 1024, log_to_driver=False,
-                       _temp_dir=str(directory / "ray"), _node_ip_address="127.0.0.1")
+                       _temp_dir=str(directory / "ray"))
     address = context.address_info["gcs_address"]
     slots = threading.BoundedSemaphore(settings["workers"])
 
