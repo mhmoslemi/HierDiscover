@@ -155,6 +155,7 @@ def run_cases_remote(
         skip_local_visualization=True,
         num_workers=150,
         base_dir=base_dir,  # Use NFS directory for temp files
+        num_cpus_per_task=problem_data.get("num_cpus_per_task", 2),
     )
 
     # Write results to file
@@ -182,6 +183,7 @@ def run_ale_bench_task(
     lite_version: bool = True,
     log_dir: str | None = None,
     num_cpus_per_task: int = 2,
+    time_limit: float | None = None,
 ) -> dict[str, Any]:
     # Get problem_id from parameter or environment variable
     if problem_id is None:
@@ -260,7 +262,8 @@ def run_ale_bench_task(
 
         # Write problem data to NFS file (pickled)
         problem_data = {
-            "time_limit": problem.constraints.time_limit,
+            "time_limit": problem.constraints.time_limit if time_limit is None else time_limit,
+            "num_cpus_per_task": num_cpus_per_task,
             "memory_limit": problem.constraints.memory_limit,
             "problem_id": problem_id,
             "problem_type": problem.metadata.problem_type,

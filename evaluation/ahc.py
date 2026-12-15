@@ -19,14 +19,16 @@ from evaluation.shared_service import receive, send
 
 def pool_layout(cpu_ids, local_eval_workers, eval_cpus, rollout_count):
     ids = sorted(set(int(cpu) for cpu in cpu_ids))
-    if eval_cpus != 2 or len(ids) < 2:
-        raise ValueError("AHC requires at least two available logical CPUs and eval_cpus=2")
-    workers = min(int(local_eval_workers or len(ids) // 2), len(ids) // 2, int(rollout_count))
+    if isinstance(eval_cpus, bool) or not isinstance(eval_cpus, int) or eval_cpus < 1:
+        raise ValueError("AHC eval_cpus must be a positive integer")
+    if len(ids) < eval_cpus:
+        raise ValueError(f"AHC eval_cpus={eval_cpus} exceeds the {len(ids)} available logical CPUs")
+    workers = min(int(local_eval_workers or len(ids) // eval_cpus), len(ids) // eval_cpus, int(rollout_count))
     if workers < 1:
         raise ValueError("AHC needs at least one candidate worker")
     # Workers retain their candidate-level meaning. Ray case tasks share these
     # CPUs; there is no independent 150-way pool for every candidate.
-    return {"workers": workers, "cpu_ids": ids[:min(len(ids) // 2, workers) * 2]}
+    return {"workers": workers, "cpu_ids": ids[:workers * eval_cpus]}
 
 
 def check_environment(python, problem):
@@ -51,8 +53,10 @@ def record_identity(directory, identity):
 
 
 class AHCEvaluator:
-    def __init__(self, python, problem, cpu_ids, workers):
+    def __init__(self, python, problem, cpu_ids, workers, *, budget_s=2, eval_cpus=2):
         self.python = resolve_evaluation_python(python)
+        self.budget_s = budget_s
+        self.eval_cpus = eval_cpus
         self.owner = uuid.uuid4().hex
         # Ray appends session/socket names; launchers may set a very long TMPDIR.
         self.temporary = tempfile.TemporaryDirectory(prefix="hier-ahc-", dir="/tmp")
@@ -60,7 +64,7 @@ class AHCEvaluator:
         self.socket_path = self.directory / "worker.sock"
         self.log_path = ROOT / ".runtime" / "ahc" / f"worker-{self.owner}.log"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        settings = {"problem": problem, "cpu_ids": list(cpu_ids), "workers": workers,
+        settings = {"problem": problem, "cpu_ids": list(cpu_ids), "workers": workers, "eval_cpus": eval_cpus,
                     "directory": str(self.directory), "cache": str(cache_directory())}
         settings_path = self.directory / "settings.json"
         settings_path.write_text(json.dumps(settings))
@@ -92,7 +96,8 @@ class AHCEvaluator:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(float(timeout_s) + 120)
             connection.connect(str(self.socket_path))
-            send(connection, {"problem": problem, "code": code, "timeout_s": timeout_s})
+            send(connection, {"problem": problem, "code": code, "timeout_s": timeout_s,
+                              "budget_s": self.budget_s, "eval_cpus": self.eval_cpus})
             response = receive(connection)
         if response.get("timeout"):
             raise TimeoutError(response["error"])
@@ -121,18 +126,21 @@ _lock = threading.Lock()
 
 
 def get_evaluator(cfg, *, cpu_ids=None, cpu_id=None, workers=None):
+    eval_cpus = int(cfg.get("eval_cpus", 2))
+    budget_s = float(cfg.get("budget_s", 2))
     if cpu_ids is None:
         if not hasattr(os, "sched_getaffinity"):
             raise RuntimeError("AHC evaluation requires Linux CPU affinity")
         cpu_ids = sorted(os.sched_getaffinity(0)) if cpu_id is None else [cpu_id]
-        layout = pool_layout(cpu_ids, cfg.get("local_eval_workers"), cfg.get("eval_cpus", 2),
-                             cfg.get("local_eval_workers") or max(1, len(cpu_ids) // 2))
+        layout = pool_layout(cpu_ids, cfg.get("local_eval_workers"), eval_cpus,
+                             cfg.get("local_eval_workers") or max(1, len(cpu_ids) // eval_cpus))
         cpu_ids, workers = layout["cpu_ids"], layout["workers"]
     python = resolve_evaluation_python(cfg.get("eval_python", "../env_cpp/bin/python3"))
     problem = cfg.get("problem_type") or cfg["problem"]
-    key = (os.getpid(), python, problem, tuple(cpu_ids), workers, str(cache_directory()))
+    key = (os.getpid(), python, problem, tuple(cpu_ids), workers, budget_s, eval_cpus, str(cache_directory()))
     with _lock:
         evaluator = _evaluators.get(key)
         if evaluator is None or evaluator.closed:
-            evaluator = _evaluators[key] = AHCEvaluator(python, problem, cpu_ids, workers)
+            evaluator = _evaluators[key] = AHCEvaluator(python, problem, cpu_ids, workers,
+                                                       budget_s=budget_s, eval_cpus=eval_cpus)
         return evaluator

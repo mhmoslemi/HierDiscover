@@ -31,7 +31,9 @@ def evaluate_file(request_path, result_path, address):
     try:
         from examples.ahc.lib.eval_task import run_ale_bench_task
         raw = run_ale_bench_task(request["code"], problem_id=request["problem"], lite_version=False,
-                                 log_dir=str(Path(request_path).parent), num_cpus_per_task=2)
+                                 log_dir=str(Path(request_path).parent),
+                                 num_cpus_per_task=request.get("eval_cpus", 2),
+                                 time_limit=request.get("budget_s", 2))
         if "case_results" in raw:
             raw["case_results"] = [case.model_dump(mode="json", exclude={"input_str", "output_str", "error_str"})
                                    for case in raw["case_results"]]
@@ -84,7 +86,7 @@ def serve(settings):
 
     threading.Thread(target=watch_parent, daemon=True).start()
     ids = set(settings["cpu_ids"])
-    if len(ids) < 2 or not ids <= os.sched_getaffinity(0):
+    if len(ids) < settings.get("eval_cpus", 2) or not ids <= os.sched_getaffinity(0):
         raise ValueError("AHC CPU pool lies outside the available CPU allocation")
     os.sched_setaffinity(0, ids)
     os.environ["ALE_BENCH_CACHE"] = settings["cache"]

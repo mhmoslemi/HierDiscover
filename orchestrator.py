@@ -1288,7 +1288,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     coder_effort = getattr(cfg, "coder_reasoning_effort", None)
     if cfg.problem in {"ahc039", "ahc058"}:
         from prompts.task.ahc import render_chat
-        render_prompt = render_chat
+        render_prompt = lambda messages: render_chat(messages, reasoning_effort=coder_effort or "high")
     else:
         render_prompt = lambda messages: render_chat_prompt(tokenizer, messages, reasoning_effort=coder_effort)
 

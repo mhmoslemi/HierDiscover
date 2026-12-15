@@ -1,8 +1,8 @@
 # AHC039 and AHC058
 
-These are two separate discovery tasks. Both presets copy the shared settings
-from `configs/ac2.yaml`, including 8 groups, 20 rollouts per group, 50 steps,
-140 candidate workers, `eval_cpus: 2`, and `reward_workers: 1`.
+These are two separate discovery tasks. Both presets use the shared YAML
+settings from `configs/ac2.yaml` for training, generation, search, and workers.
+The AHC settings can be changed independently in each YAML.
 Their evaluator interpreter is `../env_cpp/bin/python3`, relative to this checkout.
 
 ## Prepare the evaluator
@@ -42,18 +42,20 @@ AVAILABLE_GPUS=6,7 bash run-commands/ahc058/hinge.sh
 
 The ordinary YAML/CLI controls for training, generation, parent selection,
 `--local-eval-workers`, `--eval-python`, and `--resume` still apply. The default
-presets retain AC2's generation budget (`context_short: false`); they reproduce
-the AHC prompt/initial state/evaluation, not the entire TTT training recipe.
+presets use `context_short: true` (32768 total context, 26000 first-phase tokens).
+They use the AHC initial states and evaluator, not the entire TTT training recipe.
 AHC currently uses the local evaluation backend; nonempty Nibi/Vulcan routes
 and the shared AC queue are rejected rather than silently using a wrong interpreter.
 
 ## Evaluation contract
 
 - Source: TTT-Discover commit `6c40e82dab9d5de7416ac873ad5cd3106084aaed`.
-  `examples/ahc/sources.json` hashes all unchanged vendored sources. The adjacent
+  `examples/ahc/sources.json` retains the upstream hashes and records two local
+  extensions for configurable case time limits and CPU reservations. The adjacent
   `cache_manifest.json` pins the official download, inputs, and testers.
-- Exact task text, raw/unfenced parent code, raw mean score, targets, and
-  GPT-OSS high-reasoning wrapper. The wrapper's date changes daily, as upstream;
+- Exact upstream task text and raw/unfenced parent code. The prompt uses the
+  configured `target`, `budget_s`, and `coder_reasoning_effort`; their upstream
+  values reproduce the original prompt. The wrapper's date changes daily, as upstream;
   rendered prompts are saved with the ordinary rollout artifacts.
 - AHC039 starts from the complete official C++ program with raw value 3755.4;
   AHC058 starts with empty code and raw value 0. Seeds are duplicated into the
@@ -65,16 +67,19 @@ and the shared AC queue are rejected rather than silently using a wrong interpre
 - Preserve upstream early stopping, placeholders, and positive partial-failure
   reward. Only all-accepted candidates enter the archive. Per-case diagnostics
   are saved in rollout metrics, not inserted into subsequent prompts.
-- `budget_s: 2` is the fixed allowance **per case**. Compilation has 60 seconds;
-  upstream checks 2 seconds CPU and 2.5 seconds elapsed, with a 4.5-second shell
-  timeout wrapper and 1 GiB judged RSS (2 GiB address-space guard).
-- `sandbox_timeout_s: 8000` is a whole-candidate infrastructure watchdog, aligned
-  with upstream's outer environment timeout. Upstream's `eval_timeout=530` is
-  ignored by its AHC evaluator. Our watchdog also cleans up owned processes.
+- `budget_s` controls the CPU allowance **per case**, including all 150 inputs.
+  The elapsed allowance is `budget_s + 0.5`; the shell timeout is
+  `ceil(budget_s + 0.1) + 1.5`. Upstream uses `budget_s: 2`.
+  Compilation has 60 seconds, with 1 GiB judged RSS (2 GiB address-space guard).
+- `sandbox_timeout_s` is an independently configurable whole-candidate watchdog.
+  Upstream's outer wait is 8000 seconds; its `eval_timeout=530` is ignored.
+  Our watchdog also cleans up owned processes, even when set below 60 seconds.
 - `local_eval_workers` caps concurrent candidates, further limited by the
-  available CPU pairs. Their 150-case jobs share one
-  Ray cluster bounded by available evaluation CPUs, with two reserved CPUs per
-  case. It never multiplies the CPU allocation by 150. Candidate Ray jobs and
+  available CPU groups of size `eval_cpus`. Their 150-case jobs share one
+  Ray cluster bounded by available evaluation CPUs, with `eval_cpus` reserved per
+  case (upstream: 2). `reward_workers` is accepted for shared-config compatibility;
+  `local_eval_workers` controls AHC candidate concurrency. The pool never multiplies
+  the CPU allocation by 150. Candidate Ray jobs and
   native descendants are reaped separately; the pool exits when its trainer exits
   or replaces itself during a restart.
 - Resume verifies evaluator/input/toolchain identity. Best source exports as

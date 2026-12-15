@@ -18,18 +18,14 @@ class AHC(Problem):
         self.name = self.problem_type = self.cfg.get("problem_type", self.cfg.get("problem"))
         if self.name not in TARGETS:
             raise ValueError("AHC requires problem_type=ahc039 or ahc058")
-        self.target = TARGETS[self.name]
+        self.target = self.cfg.get("target", TARGETS[self.name])
+        self.budget_s = float(self.cfg.get("budget_s", 2))
         self.divisor = 1500.0 if self.name == "ahc039" else 3_000_000.0
-        if self.cfg.get("target", self.target) != self.target:
-            raise ValueError("AHC prompt targets are fixed by the upstream benchmark")
-        if self.fail_score != 0:
-            raise ValueError("AHC requires fail_score=0")
-        if float(self.cfg.get("budget_s", 2)) != 2 or self.eval_cpus != 2:
-            raise ValueError("AHC requires budget_s=2 per case and eval_cpus=2")
         self._evaluator = None
 
     def build_prompt(self, parent):
-        return [{"role": "user", "content": question(self.name, parent)}]
+        return [{"role": "user", "content": question(
+            self.name, parent, target=self.target, budget_s=self.budget_s)}]
 
     def seed_states(self):
         from examples.ahc.prompt import AHC039_BEST_CODE, AHC039_BEST_CODE_VALUE
@@ -47,7 +43,7 @@ class AHC(Problem):
         if not isinstance(output, dict) or "case_results" not in output:
             msg = str((output or {}).get("msg", "Missing AHC case results"))
             kind = "code" if msg.startswith("Invalid code:") else "infrastructure"
-            return RewardResult(raw_score=0.0, msg=msg, failure_kind=kind)
+            return RewardResult(reward=self.fail_score, raw_score=0.0, msg=msg, failure_kind=kind)
         cases = output["case_results"]
         if len(cases) != 150:
             raise RuntimeError(f"AHC requires 150 results, received {len(cases)}")
@@ -62,7 +58,7 @@ class AHC(Problem):
                 else "timeout" if "TIME_LIMIT_EXCEEDED" in failures
                 else "constraint")
         return RewardResult(
-            reward=raw / self.divisor, raw_score=raw, valid=valid,
+            reward=raw / self.divisor if valid or raw else self.fail_score, raw_score=raw, valid=valid,
             msg=(f"Evaluated on {len(cases)} public test cases. "
                  f"Passed: {accepted}/{len(cases)}. Raw_score: {raw:.4f}"),
             construction=[], stdout="", failure_kind=kind,
@@ -76,9 +72,9 @@ class AHC(Problem):
         text = response_text if final_answer_text is None else final_answer_text
         code = ttt_cpp_program(text)
         if not code:
-            return RewardResult(raw_score=0.0, msg="missing cpp block", failure_kind="code")
+            return RewardResult(reward=self.fail_score, raw_score=0.0, msg="missing cpp block", failure_kind="code")
         if "int main" not in code.lower() and "void main" not in code.lower():
-            return RewardResult(parsed=True, code=code, raw_score=0.0,
+            return RewardResult(reward=self.fail_score, parsed=True, code=code, raw_score=0.0,
                                 msg="Invalid code: missing main function", failure_kind="code")
         from evaluation.ahc import get_evaluator
 
@@ -89,7 +85,8 @@ class AHC(Problem):
         try:
             output = evaluator.evaluate(self.name, code, timeout_s)
         except TimeoutError as error:
-            return RewardResult(parsed=True, code=code, raw_score=0.0, msg=str(error), failure_kind="timeout")
+            return RewardResult(reward=self.fail_score, parsed=True, code=code, raw_score=0.0,
+                                msg=str(error), failure_kind="timeout")
         finally:
             if on_sandbox_deadline is not None:
                 on_sandbox_deadline(None)

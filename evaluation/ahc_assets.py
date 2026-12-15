@@ -39,6 +39,7 @@ def verify_sources():
     if manifest["commit"] != REVISION:
         raise RuntimeError("AHC source revision differs from the pinned benchmark")
     for relative, expected in manifest["files"].items():
+        expected = manifest.get("local_patches", {}).get(relative, {}).get("sha256", expected)
         if sha256(SOURCE / relative) != expected:
             raise RuntimeError(f"Vendored AHC source changed: {relative}")
     return sha256(SOURCE / "sources.json")

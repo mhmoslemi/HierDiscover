@@ -4,20 +4,29 @@ The source prompt and starter are vendored unchanged in examples/ahc/prompt.py.
 Parent source is deliberately unfenced, and values are problem-native means.
 """
 
-from examples.ahc.prompt import AHC039_PROMPT, AHC058_PROMPT
+import warnings
+
+
+# Preserve the pinned source and its exact string values. Its LaTeX escapes
+# warn at import time (DeprecationWarning before Python 3.12, SyntaxWarning
+# afterward); silence only those warnings while importing this module.
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message="invalid escape sequence", category=SyntaxWarning)
+    warnings.filterwarnings("ignore", message="invalid escape sequence", category=DeprecationWarning)
+    from examples.ahc.prompt import AHC039_PROMPT, AHC058_PROMPT
 
 
 TARGETS = {"ahc039": 5000, "ahc058": 6_500_000}
 
 
-def render_chat(messages, *, current_date=None):
+def render_chat(messages, *, current_date=None, reasoning_effort="high"):
     """The upstream gpt_oss_high_reasoning wrapper, including its date field."""
     from datetime import datetime
 
     date = current_date or datetime.now().strftime("%Y-%m-%d")
     system = (
         "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n"
-        f"Knowledge cutoff: 2024-06\nCurrent date: {date}\n\nReasoning: high\n\n"
+        f"Knowledge cutoff: 2024-06\nCurrent date: {date}\n\nReasoning: {reasoning_effort}\n\n"
         "# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|>"
     )
     if len(messages) != 1 or messages[0]["role"] != "user":
@@ -25,8 +34,8 @@ def render_chat(messages, *, current_date=None):
     return system + "<|start|>user<|message|>" + messages[0]["content"] + "<|end|><|start|>assistant"
 
 
-def question(problem, parent):
-    target = TARGETS[problem]
+def question(problem, parent, *, target=None, budget_s=2):
+    target = TARGETS[problem] if target is None else target
     prompt = AHC039_PROMPT if problem == "ahc039" else AHC058_PROMPT
     state_ctx = "You are iteratively optimizing performance."
     if parent.code and parent.code.strip():
@@ -52,5 +61,5 @@ Rules:
 - Define all of your code in one final ```cpp ``` block.
 - In your final response, you should only output the code of your program. Do not include any other text.
 
-Try diverse approaches to solve the problem. The best solution will make efficient use of the entire 2 second time limit without exceeding it. Think outside the box.
+Try diverse approaches to solve the problem. The best solution will make efficient use of the entire {budget_s:g} second time limit without exceeding it. Think outside the box.
 '''

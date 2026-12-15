@@ -1545,6 +1545,7 @@ def run_cases(
     skip_local_visualization: bool,
     num_workers: int,
     base_dir: Path | None = None,
+    num_cpus_per_task: int = 2,
 ) -> list[CaseResult]:
     """Run the cases for the given inputs and code.
 
@@ -1562,6 +1563,7 @@ def run_cases(
         skip_local_visualization (bool): Whether to skip local visualization.
         num_workers (int): The number of workers for running cases.
         base_dir (Path | None): Base directory on NFS for temp files. If None, uses system temp.
+        num_cpus_per_task (int): Ray CPU reservation per case; upstream defaults to 2.
 
     Returns:
         list[CaseResult]: The list of case results.
@@ -1652,7 +1654,7 @@ def run_cases(
         else:
             # Multiple cases - use Ray workers launched via ThreadPoolExecutor
             # Create Ray remote function for single case execution
-            _case_exec_fn = ray.remote(num_cpus=2, max_calls=0)(run_single_case_remote)
+            _case_exec_fn = ray.remote(num_cpus=num_cpus_per_task, max_calls=0)(run_single_case_remote)
             
             case_results = [
                 CaseResult(

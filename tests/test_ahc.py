@@ -66,7 +66,8 @@ def reference_environment():
 
 @pytest.mark.parametrize("problem", ["ahc039", "ahc058"])
 def test_prompt_and_seed_match_official_environment(problem):
-    cfg = load_config(problem)
+    cfg = {**load_config(problem), "budget_s": 2,
+           "target": 5000 if problem == "ahc039" else 6500000}
     actual = get_problem(problem, cfg)
     reference = reference_environment()
     initial = reference.create_initial_state(problem)
@@ -187,20 +188,20 @@ def test_compute_reward_preserves_score_contract_and_remote_capture(monkeypatch)
     assert not problem.compute_reward("```python\npass\n```", ParentContext(), 8000).parsed
 
 
-def test_presets_share_ac2_settings_and_fixed_benchmark_values():
-    base = load_config("ac2")
+def test_presets_validate_and_ahc_settings_can_be_changed():
     for name in ("ac2", "ahc039", "ahc058"):
         cfg = load_config(name)
         validate_problem_config(cfg)
         if name == "ac2":
             continue
-        differences = {key for key in set(base) | set(cfg) if base.get(key) != cfg.get(key)}
-        assert differences == {"problem", "problem_type", "target", "target_print", "budget_s", "sandbox_timeout_s", "eval_python"}
         assert cfg["eval_python"] == "../env_cpp/bin/python3"
-        for field, value in [("budget_s", 3), ("eval_cpus", 1), ("target", 99), ("reward_workers", 2)]:
-            with pytest.raises(ValueError):
-                validate_problem_config({**cfg, field: value})
-        for watchdog in (None, "8000", True, 2, float("inf"), float("nan")):
+        for field, value in [("budget_s", 10), ("eval_cpus", 1), ("target", 99),
+                             ("reward_workers", 2), ("fail_score", -1),
+                             ("coder_reasoning_effort", "low"), ("sandbox_timeout_s", 2)]:
+            changed = {**cfg, field: value}
+            validate_problem_config(changed)
+            get_problem(name, changed)
+        for watchdog in (None, "8000", True, 0):
             with pytest.raises(ValueError):
                 validate_problem_config({**cfg, "sandbox_timeout_s": watchdog})
         with pytest.raises(ValueError):
@@ -212,11 +213,87 @@ def test_candidate_count_does_not_multiply_cpu_pool():
     assert layout == {"workers": 32, "cpu_ids": list(range(64))}
     assert pool_layout(range(64), 3, 2, 160) == {"workers": 3, "cpu_ids": list(range(6))}
     assert pool_layout(range(63), None, 2, 160)["workers"] == 31
+    assert pool_layout([0], 140, 1, 160) == {"workers": 1, "cpu_ids": [0]}
+    assert pool_layout(range(64), 3, 4, 160) == {"workers": 3, "cpu_ids": list(range(12))}
     with pytest.raises(ValueError):
         pool_layout([0], 140, 2, 160)
 
 
-def test_upstream_sources_and_compile_command_unchanged():
+@pytest.mark.parametrize("name", ["ahc039", "ahc058"])
+def test_custom_budget_target_reasoning_and_failure_reward(name):
+    cfg = {**load_config(name), "budget_s": 10, "target": 123, "eval_cpus": 4,
+           "fail_score": -7, "coder_reasoning_effort": "low", "sandbox_timeout_s": 30}
+    validate_problem_config(cfg)
+    problem = get_problem(name, cfg)
+    messages = problem.build_prompt(ParentContext())
+    assert "Target performance: 123" in messages[0]["content"]
+    assert "entire 10 second time limit" in messages[0]["content"]
+    assert "Reasoning: low" in render_chat(messages, reasoning_effort=cfg["coder_reasoning_effort"])
+    assert problem.compute_reward("no code", ParentContext(), 30).reward == -7
+    assert problem.score({"msg": "Invalid code: missing main function"}).reward == -7
+
+
+@pytest.mark.parametrize("name", ["ahc039", "ahc058"])
+@pytest.mark.parametrize("budget,cpus", [(2, 2), (10, 4), (3.5, 1)])
+def test_configured_limits_reach_all_cases_without_ray_server(monkeypatch, tmp_path, name, budget, cpus):
+    import time
+    import ray
+    # Upstream utils initializes Ray during import; intercept before loading it.
+    monkeypatch.setattr(ray, "init", lambda **kwargs: None)
+    monkeypatch.setattr(ray, "shutdown", lambda: None)
+    from evaluation.ahc_worker import evaluate_file
+    from examples.ahc.lib import eval_task
+    from examples.ahc.lib.result import CaseResult, JudgeResult
+    from examples.ahc.lib.tool_wrappers import case_runner
+
+    reservations, cases = [], []
+
+    class ImmediateTask:
+        def __init__(self, function):
+            self.function = function
+
+        def options(self, **options):
+            return self
+
+        def remote(self, *args, **kwargs):
+            return self.function(*args, **kwargs)
+
+    def remote(**options):
+        reservations.append(options["num_cpus"])
+        return ImmediateTask
+
+    def run_case(*args, **kwargs):
+        cases.append((args[4], args[5], args[8]))  # problem, time limit, case index
+        return CaseResult(judge_result=JudgeResult.ACCEPTED, message="",
+                          absolute_score=100, execution_time=0.01, memory_usage=1024)
+
+    monkeypatch.setattr(ray, "remote", remote)
+    monkeypatch.setattr(ray, "get", lambda result: result)
+    monkeypatch.setattr(eval_task, "_exec_fn", None)
+    monkeypatch.setattr(eval_task, "load_cached_public_inputs", lambda **kwargs: ["input"] * 150)
+    cache = tmp_path / "cache"
+    (cache / "tester_binaries").mkdir(parents=True)
+    (cache / "tester_binaries" / f"{name}_tester").touch()
+    monkeypatch.setenv("ALE_BENCH_CACHE", str(cache))
+    monkeypatch.setenv("TTT_AHC_JOB_TOKEN", "local-test")
+    monkeypatch.setenv("TTT_AHC_OWNER", "local-test")
+    monkeypatch.setattr(case_runner, "run_compile_container", lambda *args, **kwargs: None)
+    monkeypatch.setattr(case_runner, "run_single_case_remote", run_case)
+    monkeypatch.setattr(case_runner, "time", SimpleNamespace(perf_counter=time.perf_counter, sleep=lambda _: None))
+
+    request = tmp_path / "request.json"
+    result = tmp_path / "result.json"
+    request.write_text(json.dumps({"problem": name, "code": "int main(){}",
+                                   "budget_s": budget, "eval_cpus": cpus}))
+    evaluate_file(request, result, "mocked-no-server")
+    output = json.loads(result.read_text())
+    assert len(output["case_results"]) == 150
+    assert all(case["judge_result"] == "ACCEPTED" for case in output["case_results"])
+    assert reservations == [cpus, cpus]  # outer task and per-case task
+    assert sorted(cases) == [(name, budget, i) for i in range(150)]
+
+
+def test_documented_sources_and_compile_command_verified():
     verify_sources()
     from enum import Enum
     namespace = execute(reference_nodes("lib/code_language.py", "CodeLanguage", "JudgeVersion", "get_compile_command"), {"Enum": Enum})
@@ -317,9 +394,12 @@ def test_client_json_transport(tmp_path):
             client.closed = False
             client.process = SimpleNamespace(poll=lambda: None)
             client.socket_path = path
+            client.budget_s = 10
+            client.eval_cpus = 4
             assert client.evaluate("ahc039", "int main(){}", 10) == {"case_results": []}
             thread.join(timeout=5)
-            assert seen == [{"problem": "ahc039", "code": "int main(){}", "timeout_s": 10}]
+            assert seen == [{"problem": "ahc039", "code": "int main(){}", "timeout_s": 10,
+                             "budget_s": 10, "eval_cpus": 4}]
 
 
 @pytest.mark.skipif(os.environ.get("TTT_TEST_AHC_LINUX") != "1", reason="requires provisioned Linux x86_64 evaluator")

@@ -246,19 +246,6 @@ def validate_problem_config(
         raise ValueError(
             f"{_label(source)}: {problem} requires problem_type={problem}"
         )
-    if problem in AHC_PROBLEMS:
-        expected = {"budget_s": 2, "eval_cpus": 2, "reward_workers": 1,
-                    "target": 5000 if problem == "ahc039" else 6500000,
-                    "fail_score": 0.0}
-        for key, value in expected.items():
-            if key in data and (isinstance(data[key], bool) or data[key] != value):
-                raise ValueError(f"{problem} requires {key}={value} for upstream benchmark parity")
-        if data.get("coder_reasoning_effort", "high") != "high":
-            raise ValueError("AHC uses the official high-reasoning system prompt")
-        watchdog = data.get("sandbox_timeout_s", 8000)
-        if (isinstance(watchdog, bool) or not isinstance(watchdog, Real)
-                or not isfinite(watchdog) or watchdog <= 60):
-            raise ValueError("AHC whole-candidate watchdog must be finite and exceed the 60-second compile allowance")
     if "trimul_gpu_guard" in data and (
             data.get("problem_type") != "trimul" or
             (not isinstance(data["trimul_gpu_guard"], bool) and data["trimul_gpu_guard"] != "monitor")):
