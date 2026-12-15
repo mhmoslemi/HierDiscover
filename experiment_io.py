@@ -584,7 +584,7 @@ def append_step_result(exp_dir: Path, step: int, summary: dict):
 
 def save_final_summary(exp_dir: Path, best_value, best_code, best_step,
                        best_construction=None, best_raw_score=None, trimul_reporting=None,
-                       optical_metrics=None):
+                       optical_metrics=None, source_extension=".py"):
     """
     Write the end-of-run summary.
 
@@ -608,7 +608,9 @@ def save_final_summary(exp_dir: Path, best_value, best_code, best_step,
         out["optical_status"] = "measured" if optical_metrics else "unmeasured"
     (exp_dir / "final.summary.json").write_text(json.dumps(out, indent=2))
     if best_code:
-        (exp_dir / "best_code.py").write_text(best_code)
+        if source_extension not in {".py", ".cpp"}:
+            raise ValueError(f"Unsupported program extension: {source_extension}")
+        (exp_dir / f"best_code{source_extension}").write_text(best_code)
     if best_construction:
         (exp_dir / "best_construction.json").write_text(
             json.dumps(best_construction))

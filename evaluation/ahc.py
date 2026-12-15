@@ -1,0 +1,138 @@
+"""CPU-only AHC client. The dedicated interpreter owns a single bounded Ray pool."""
+
+import atexit
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+from evaluation.ahc_assets import ROOT, cache_directory
+from evaluation.python_environment import evaluation_environment, resolve_evaluation_python
+from evaluation.shared_service import receive, send
+
+
+def pool_layout(cpu_ids, local_eval_workers, eval_cpus, rollout_count):
+    ids = sorted(set(int(cpu) for cpu in cpu_ids))
+    if eval_cpus != 2 or len(ids) < 2:
+        raise ValueError("AHC requires at least two available logical CPUs and eval_cpus=2")
+    workers = min(int(local_eval_workers or len(ids) // 2), len(ids) // 2, int(rollout_count))
+    if workers < 1:
+        raise ValueError("AHC needs at least one candidate worker")
+    # Workers retain their candidate-level meaning. Ray case tasks share these
+    # CPUs; there is no independent 150-way pool for every candidate.
+    return {"workers": workers, "cpu_ids": ids[:min(len(ids) // 2, workers) * 2]}
+
+
+def check_environment(python, problem):
+    python = resolve_evaluation_python(python)
+    result = subprocess.run(
+        [python, "-m", "evaluation.ahc_worker", "--check", problem], cwd=ROOT,
+        env=evaluation_environment(python), capture_output=True, text=True, timeout=90)
+    if result.returncode:
+        raise RuntimeError(f"AHC preflight failed in {python}:\n{result.stderr[-6000:]}")
+    return json.loads(result.stdout)
+
+
+def record_identity(directory, identity):
+    path = Path(directory) / "ahc.evaluator.json"
+    if path.exists():
+        previous = json.loads(path.read_text())
+        for field in ("benchmark", "tools", "dependencies"):
+            if previous[field] != identity[field]:
+                raise RuntimeError(f"AHC {field} changed on resume; start a fresh run")
+    else:
+        path.write_text(json.dumps(identity, indent=2) + "\n")
+
+
+class AHCEvaluator:
+    def __init__(self, python, problem, cpu_ids, workers):
+        self.python = resolve_evaluation_python(python)
+        self.owner = uuid.uuid4().hex
+        # Ray appends session/socket names; launchers may set a very long TMPDIR.
+        self.temporary = tempfile.TemporaryDirectory(prefix="hier-ahc-", dir="/tmp")
+        self.directory = Path(self.temporary.name)
+        self.socket_path = self.directory / "worker.sock"
+        self.log_path = ROOT / ".runtime" / "ahc" / f"worker-{self.owner}.log"
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        settings = {"problem": problem, "cpu_ids": list(cpu_ids), "workers": workers,
+                    "directory": str(self.directory), "cache": str(cache_directory())}
+        settings_path = self.directory / "settings.json"
+        settings_path.write_text(json.dumps(settings))
+        environment = evaluation_environment(self.python)
+        environment.update(TTT_AHC_OWNER=self.owner, CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="",
+                           ROCR_VISIBLE_DEVICES="", ALE_BENCH_CACHE=settings["cache"])
+        for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            environment[name] = "1"
+        self.closed = False
+        with self.log_path.open("w") as log:
+            self.process = subprocess.Popen(
+                [self.python, "-m", "evaluation.ahc_worker", "--serve", str(settings_path)],
+                cwd=ROOT, env=environment, stdin=subprocess.PIPE,
+                stdout=log, stderr=log, start_new_session=True)
+        atexit.register(self.close)
+        ready = self.directory / "ready.json"
+        deadline = time.monotonic() + 120
+        while not ready.is_file():
+            if self.process.poll() is not None or time.monotonic() > deadline:
+                self.close()
+                raise RuntimeError(f"AHC evaluator did not start; see {self.log_path}\n"
+                                   + self.log_path.read_text(errors="replace")[-4000:])
+            time.sleep(0.05)
+        self.identity = json.loads(ready.read_text())
+
+    def evaluate(self, problem, code, timeout_s):
+        if self.closed or self.process.poll() is not None:
+            raise RuntimeError(f"AHC evaluator exited; see {self.log_path}")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(float(timeout_s) + 120)
+            connection.connect(str(self.socket_path))
+            send(connection, {"problem": problem, "code": code, "timeout_s": timeout_s})
+            response = receive(connection)
+        if response.get("timeout"):
+            raise TimeoutError(response["error"])
+        if "error" in response:
+            raise RuntimeError(response["error"])
+        return response["result"]
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        from evaluation.ahc_processes import stop_owned_processes
+        stop_owned_processes("TTT_AHC_OWNER", self.owner)
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.process.wait(timeout=10)
+        self.process.stdin.close()
+        self.temporary.cleanup()
+
+
+_evaluators = {}
+_lock = threading.Lock()
+
+
+def get_evaluator(cfg, *, cpu_ids=None, cpu_id=None, workers=None):
+    if cpu_ids is None:
+        if not hasattr(os, "sched_getaffinity"):
+            raise RuntimeError("AHC evaluation requires Linux CPU affinity")
+        cpu_ids = sorted(os.sched_getaffinity(0)) if cpu_id is None else [cpu_id]
+        layout = pool_layout(cpu_ids, cfg.get("local_eval_workers"), cfg.get("eval_cpus", 2),
+                             cfg.get("local_eval_workers") or max(1, len(cpu_ids) // 2))
+        cpu_ids, workers = layout["cpu_ids"], layout["workers"]
+    python = resolve_evaluation_python(cfg.get("eval_python", "../env_cpp/bin/python3"))
+    problem = cfg.get("problem_type") or cfg["problem"]
+    key = (os.getpid(), python, problem, tuple(cpu_ids), workers, str(cache_directory()))
+    with _lock:
+        evaluator = _evaluators.get(key)
+        if evaluator is None or evaluator.closed:
+            evaluator = _evaluators[key] = AHCEvaluator(python, problem, cpu_ids, workers)
+        return evaluator

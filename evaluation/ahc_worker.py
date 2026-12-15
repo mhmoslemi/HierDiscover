@@ -1,0 +1,146 @@
+"""Dedicated env_cpp worker; one Ray pool, independently owned candidate jobs."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+
+from evaluation.ahc_assets import ROOT, cache_directory, require_environment
+from evaluation.ahc_processes import stop_owned_processes
+from evaluation.shared_service import receive, send
+
+
+def evaluate_file(request_path, result_path, address):
+    import ray
+
+    request = json.loads(Path(request_path).read_text())
+    # Every candidate is a separate Ray job. Disconnecting its driver reaps
+    # unfinished tasks left by upstream early stopping, without stopping peers.
+    ray.init(address=address, log_to_driver=False, runtime_env={"env_vars": {
+        "TTT_AHC_JOB_TOKEN": os.environ["TTT_AHC_JOB_TOKEN"],
+        "TTT_AHC_OWNER": os.environ["TTT_AHC_OWNER"],
+        "ALE_BENCH_CACHE": str(cache_directory()), "CUDA_VISIBLE_DEVICES": "",
+    }})
+    try:
+        from examples.ahc.lib.eval_task import run_ale_bench_task
+        raw = run_ale_bench_task(request["code"], problem_id=request["problem"], lite_version=False,
+                                 log_dir=str(Path(request_path).parent), num_cpus_per_task=2)
+        if "case_results" in raw:
+            raw["case_results"] = [case.model_dump(mode="json", exclude={"input_str", "output_str", "error_str"})
+                                   for case in raw["case_results"]]
+        Path(result_path).write_text(json.dumps(raw, allow_nan=False))
+    finally:
+        ray.shutdown()
+
+
+def run_job(request, address, directory, identity):
+    if request.get("problem") != identity["benchmark"]["problem"] or not isinstance(request.get("code"), str):
+        raise ValueError("AHC request must match the preflighted problem and contain source text")
+    timeout = request.get("timeout_s")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("AHC candidate watchdog must be finite and positive")
+    token = uuid.uuid4().hex
+    environment = os.environ.copy()
+    environment["TTT_AHC_JOB_TOKEN"] = token
+    with tempfile.TemporaryDirectory(prefix="candidate-", dir=directory) as temporary:
+        request_path, result_path = Path(temporary, "request.json"), Path(temporary, "result.json")
+        request_path.write_text(json.dumps(request))
+        process = subprocess.Popen(
+            [sys.executable, "-m", "evaluation.ahc_worker", "--evaluate", str(request_path),
+             str(result_path), "--address", address], cwd=ROOT, env=environment,
+            stdout=subprocess.DEVNULL, stderr=None, start_new_session=True)
+        try:
+            process.wait(timeout=timeout)
+            if process.returncode or not result_path.is_file():
+                raise RuntimeError(f"AHC evaluation driver failed (exit {process.returncode}); see worker log")
+            result = json.loads(result_path.read_text())
+            result["identity"] = identity
+            return {"result": result}
+        except subprocess.TimeoutExpired:
+            return {"error": f"AHC candidate exceeded its {timeout:g}s infrastructure watchdog", "timeout": True}
+        finally:
+            # Includes native descendants, which Ray task cancellation alone
+            # does not reliably reap. Tokens are unique to this candidate.
+            stop_owned_processes("TTT_AHC_JOB_TOKEN", token)
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+
+
+def serve(settings):
+    def watch_parent():
+        # The pipe closes on a trainer crash or exec-based restart as well as
+        # normal exit. A Ray pool must never survive its owning trainer.
+        sys.stdin.buffer.read()
+        stop_owned_processes("TTT_AHC_OWNER", os.environ["TTT_AHC_OWNER"])
+        os._exit(0)
+
+    threading.Thread(target=watch_parent, daemon=True).start()
+    ids = set(settings["cpu_ids"])
+    if len(ids) < 2 or not ids <= os.sched_getaffinity(0):
+        raise ValueError("AHC CPU pool lies outside the available CPU allocation")
+    os.sched_setaffinity(0, ids)
+    os.environ["ALE_BENCH_CACHE"] = settings["cache"]
+    identity = require_environment(settings["problem"])
+    directory = Path(settings["directory"])
+    import ray
+
+    context = ray.init(num_cpus=len(ids), num_gpus=0, include_dashboard=False,
+                       object_store_memory=256 * 1024 * 1024, log_to_driver=False,
+                       _temp_dir=str(directory / "ray"), _node_ip_address="127.0.0.1")
+    address = context.address_info["gcs_address"]
+    slots = threading.BoundedSemaphore(settings["workers"])
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                self.request.settimeout(30)
+                request = receive(self.request)
+                with slots:
+                    response = run_job(request, address, directory, identity)
+            except Exception as error:
+                response = {"error": f"{type(error).__name__}: {error}"}
+            try:
+                send(self.request, response)
+            except OSError:
+                pass
+
+    class Server(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    try:
+        with Server(str(directory / "worker.sock"), Handler) as server:
+            os.chmod(directory / "worker.sock", 0o600)
+            temporary = directory / "ready.tmp"
+            temporary.write_text(json.dumps(identity))
+            temporary.replace(directory / "ready.json")
+            server.serve_forever()
+    finally:
+        ray.shutdown()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--check", choices=("ahc039", "ahc058"))
+    group.add_argument("--serve", type=Path)
+    group.add_argument("--evaluate", nargs=2, metavar=("REQUEST", "RESULT"))
+    parser.add_argument("--address")
+    args = parser.parse_args()
+    if args.check:
+        print(json.dumps(require_environment(args.check)))
+    elif args.serve:
+        serve(json.loads(args.serve.read_text()))
+    else:
+        evaluate_file(*args.evaluate, args.address)
+
+
+if __name__ == "__main__":
+    main()

@@ -85,6 +85,8 @@ def _run_info(run_dir):
         return config, problem, "sum of radii", True
     if problem == "hadamard":
         return config, problem, "determinant ratio", True
+    if problem in {"ahc039", "ahc058"}:
+        return config, problem, "mean public-case score", True
     if problem in ("erdos", "erdos_min_overlap", "erdos_minimum_overlap"):
         return config, "erdos", "C₅ bound", False
     if problem == "optical_fiber":

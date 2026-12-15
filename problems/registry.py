@@ -9,7 +9,7 @@ Names accepted:
    hadamard                        -> Hadamard (order 29)
   gpu_mode | kernel | trimul        -> GpuMode             (problem_type in cfg)
        | mla_decode_nvidia
-  ahc | algorithm_engineering      -> Not Implemented 
+  ahc039 | ahc058 | ahc            -> AHC (problem_type in cfg)
 
 """
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 def available_problems():
     return [
         "circle_packing", "erdos", "ac1", "ac2",
-        "denoising", "optical_fiber", "hadamard", "gpu_mode", "ahc",
+        "denoising", "optical_fiber", "hadamard", "gpu_mode", "ahc039", "ahc058",
     ]
 
 
@@ -61,13 +61,11 @@ def get_problem(name: str, cfg: dict):
             cfg = {**cfg, "problem_type": cfg.get("problem_type", "mla_decode_nvidia")}
         return GpuMode(cfg)
 
-    if key in ("ahc", "algorithm_engineering", "atcoder"):
-        raise NotImplementedError(
-            "AHC / Algorithm Engineering is not implemented: the original "
-            "examples/ahc/env.py and its prompt were not part of the shared "
-            "codebase, so the prompt cannot be reproduced 'exactly as original'. "
-            "Share examples/ahc (env.py + prompt) and this slot can be filled in."
-        )
+    if key in ("ahc039", "ahc058", "ahc", "algorithm_engineering", "atcoder"):
+        from problems.ahc import AHC
+        if key in ("ahc039", "ahc058"):
+            cfg = {**cfg, "problem_type": key}
+        return AHC(cfg)
 
     raise ValueError(
         f"Unknown problem '{name}'. Available: {', '.join(available_problems())}"

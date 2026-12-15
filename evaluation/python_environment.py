@@ -1,4 +1,4 @@
-"""Child-only Python environment selection for denoising and optical evaluation."""
+"""Child-only Python environment selection for dedicated evaluators."""
 
 import os
 from pathlib import Path
@@ -28,6 +28,9 @@ def evaluation_environment(python):
 
 
 def check_evaluation_environment(problem, python):
+    if problem in {"ahc039", "ahc058"}:
+        from evaluation.ahc import check_environment
+        return check_environment(python, problem)
     from evaluation.sandbox import run_code
 
     python = resolve_evaluation_python(python)

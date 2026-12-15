@@ -12,7 +12,8 @@ HINGE_MODE = "hinge"
 HINGE_MODES = (HINGE_MODE, "hinge2")
 ADVANTAGE_MODES = ("entropic", *HINGE_MODES)
 PARENT_SELECTION_MODES = ("puct", "uct")
-UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising", "hadamard"})
+AHC_PROBLEMS = frozenset({"ahc039", "ahc058"})
+UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising", "hadamard"}) | AHC_PROBLEMS
 ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber", "hadamard"})
 SHARED_EVALUATION_PROBLEMS = frozenset({"ac1", "ac2", "hadamard"})
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
@@ -63,9 +64,11 @@ COMMON_OPTIONAL_KEYS = frozenset({
 
 CPU_PROBLEMS = frozenset({
     "circle_packing", "erdos", "ac1", "ac2", "denoising", "optical_fiber", "hadamard",
-})
+}) | AHC_PROBLEMS
 
 PROBLEM_REQUIRED_KEYS = {
+    "ahc039": frozenset({"problem_type", "budget_s", "eval_cpus", "eval_python"}),
+    "ahc058": frozenset({"problem_type", "budget_s", "eval_cpus", "eval_python"}),
     "hadamard": frozenset({"eval_cpus"}),
     "optical_fiber": frozenset({"eval_cpus"}),
     "circle_packing": frozenset({
@@ -85,6 +88,8 @@ PROBLEM_REQUIRED_KEYS = {
 }
 
 PROBLEM_OPTIONAL_KEYS = {
+    "ahc039": frozenset({"target_print"}),
+    "ahc058": frozenset({"target_print"}),
     "hadamard": frozenset({"target_print", "hadamard_failure_feedback", "hadamard_diverse_parents"}),
     "optical_fiber": frozenset({"eval_python"}),
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
@@ -108,13 +113,13 @@ EXCLUSIVE_KEY_OWNERS = {
     "num_circles": frozenset({"circle_packing"}),
     "degenerate_threshold": frozenset({"circle_packing"}),
     "eval_seed": frozenset({"denoising"}),
-    "eval_python": frozenset({"denoising", "optical_fiber"}),
+    "eval_python": frozenset({"denoising", "optical_fiber"}) | AHC_PROBLEMS,
     "seed_min_points": frozenset({"erdos"}),
     "seed_max_points": frozenset({"erdos"}),
-    "budget_s": frozenset({"erdos", "ac1", "ac2", "circle_packing", "denoising"}),
+    "budget_s": frozenset({"erdos", "ac1", "ac2", "circle_packing", "denoising"}) | AHC_PROBLEMS,
     "eval_cpus": CPU_PROBLEMS,
     "local_eval_workers": CPU_PROBLEMS,
-    "problem_type": frozenset({"ac1", "ac2", "gpu_mode"}),
+    "problem_type": frozenset({"ac1", "ac2", "gpu_mode"}) | AHC_PROBLEMS,
     "score_scale": frozenset({"gpu_mode"}),
     "gpu_type": frozenset({"gpu_mode"}),
     "gpu_lease_timeout_s": frozenset({"gpu_mode"}),
@@ -237,10 +242,23 @@ def validate_problem_config(
     if "hardware_profile" in data:
         from runtime.hardware_profiles import hardware_profile
         hardware_profile(data["hardware_profile"])
-    if problem in ("ac1", "ac2") and data.get("problem_type") != problem:
+    if problem in ({"ac1", "ac2"} | AHC_PROBLEMS) and data.get("problem_type") != problem:
         raise ValueError(
             f"{_label(source)}: {problem} requires problem_type={problem}"
         )
+    if problem in AHC_PROBLEMS:
+        expected = {"budget_s": 2, "eval_cpus": 2, "reward_workers": 1,
+                    "target": 5000 if problem == "ahc039" else 6500000,
+                    "fail_score": 0.0}
+        for key, value in expected.items():
+            if key in data and (isinstance(data[key], bool) or data[key] != value):
+                raise ValueError(f"{problem} requires {key}={value} for upstream benchmark parity")
+        if data.get("coder_reasoning_effort", "high") != "high":
+            raise ValueError("AHC uses the official high-reasoning system prompt")
+        watchdog = data.get("sandbox_timeout_s", 8000)
+        if (isinstance(watchdog, bool) or not isinstance(watchdog, Real)
+                or not isfinite(watchdog) or watchdog <= 60):
+            raise ValueError("AHC whole-candidate watchdog must be finite and exceed the 60-second compile allowance")
     if "trimul_gpu_guard" in data and (
             data.get("problem_type") != "trimul" or
             (not isinstance(data["trimul_gpu_guard"], bool) and data["trimul_gpu_guard"] != "monitor")):
@@ -308,8 +326,10 @@ def validate_problem_config(
         _positive_int(data, "local_eval_workers", source)
     if "evaluation" in data:
         resources = normalize_evaluation(data["evaluation"])
+        if problem in AHC_PROBLEMS and (resources["nibi"] or resources["vulcan"]):
+            raise ValueError("AHC currently requires local evaluation with env_cpp; Nibi/Vulcan are not configured for its C++ toolchain")
         if problem not in ROUTED_PROBLEMS and not (
-            problem == "denoising" and not resources["nibi"] and not resources["vulcan"]
+            problem in ({"denoising"} | AHC_PROBLEMS) and not resources["nibi"] and not resources["vulcan"]
         ):
             raise ValueError(f"evaluation resource selection supports {sorted(ROUTED_PROBLEMS)}")
     if "eval_progress_interval_s" in data:

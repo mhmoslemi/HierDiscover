@@ -1,0 +1,341 @@
+"""AHC parity against pinned source plus transport and optional Linux execution."""
+
+import ast
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import threading
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from config_validation import validate_problem_config
+from evaluation.ahc import AHCEvaluator, pool_layout, record_identity
+from evaluation.ahc_assets import COMPILE_COMMAND, ROOT, SOURCE, verify_cache, verify_sources
+from evaluation.shared_service import receive, send
+from generation.output_validation import ttt_cpp_program, ttt_response_text
+from problems.base import ParentContext
+from problems.registry import get_problem
+from prompts.task.ahc import render_chat
+
+
+def load_config(problem):
+    return yaml.safe_load((ROOT / "configs" / f"{problem}.yaml").read_text())
+
+
+def reference_nodes(relative, *names):
+    tree = ast.parse((SOURCE / relative).read_text())
+    return [node for node in tree.body if getattr(node, "name", None) in names]
+
+
+def execute(nodes, namespace):
+    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
+    tree = ast.fix_missing_locations(ast.Module(body=[future, *nodes], type_ignores=[]))
+    exec(compile(tree, "<pinned-upstream-reference>", "exec"), namespace)
+    return namespace
+
+
+def reference_state():
+    cls, = reference_nodes("reference/state.py", "State")
+    method = next(node for node in cls.body if getattr(node, "name", "") == "to_prompt")
+    namespace = execute([method], {})
+
+    class State:
+        to_prompt = namespace["to_prompt"]
+
+        def __init__(self, **fields):
+            self.parent_values = []
+            self.observation = ""
+            self.__dict__.update(fields)
+
+    return State
+
+
+def reference_environment():
+    from examples.ahc.prompt import AHC039_PROMPT, AHC058_PROMPT
+    namespace = {"Environment": object, "AhcRewardEvaluator": object, "State": reference_state(),
+                 "AHC039_PROMPT": AHC039_PROMPT, "AHC058_PROMPT": AHC058_PROMPT}
+    return execute(reference_nodes("env.py", "AhcEnv"), namespace)["AhcEnv"]
+
+
+@pytest.mark.parametrize("problem", ["ahc039", "ahc058"])
+def test_prompt_and_seed_match_official_environment(problem):
+    cfg = load_config(problem)
+    actual = get_problem(problem, cfg)
+    reference = reference_environment()
+    initial = reference.create_initial_state(problem)
+    seeds = actual.seed_states()
+    assert len(seeds) == cfg["num_seed_states"] == 8
+    for seed in seeds:
+        assert seed.code == initial.code
+        assert seed.raw_score == initial.value
+        assert seed.value == initial.value / actual.divisor
+        assert seed.construction is None
+    for code, raw in [(initial.code, initial.value), ("int main() { return 0; }", 4000.125), ("", None)]:
+        state = reference_state()(code=code, value=raw, construction=[])
+        env = reference()
+        env.problem_type, env.initial_state = problem, state
+        parent = ParentContext(code=code, raw_score=raw, observation="diagnostics stay out of AHC prompts")
+        assert actual.build_prompt(parent) == [{"role": "user", "content": env.get_question()}]
+
+
+class Tokenizer:
+    def encode(self, text, **kwargs):
+        if text == "<|return|>":
+            return [999999]
+        return list(text.encode())
+
+    def decode(self, ids):
+        return bytes(ids).decode()
+
+
+def test_full_chat_wrapper_matches_upstream_renderer():
+    renderer, = reference_nodes("reference/renderers.py", "Renderer")
+    build = next(node for node in renderer.body if getattr(node, "name", "") == "build_generation_prompt")
+
+    class Base:
+        def __init__(self, tokenizer):
+            self.tokenizer = tokenizer
+
+    namespace = {"Renderer": Base, "tinker": SimpleNamespace(
+        types=SimpleNamespace(EncodedTextChunk=SimpleNamespace), ModelInput=SimpleNamespace),
+        "Message": dict, "RenderedMessage": dict, "datetime": datetime}
+    execute([build, *reference_nodes("reference/renderers.py", "GptOssRenderer")], namespace)
+    Base.build_generation_prompt = namespace["build_generation_prompt"]
+    official = namespace["GptOssRenderer"](Tokenizer(), use_system_prompt=True,
+                                           reasoning_effort="high", current_date="2026-12-15")
+    messages = [{"role": "user", "content": "C++ question\n"}]
+    result = official.build_generation_prompt(messages)
+    expected = Tokenizer().decode([token for chunk in result.chunks for token in chunk.tokens])
+    assert render_chat(messages, current_date="2026-12-15") == expected
+
+
+@pytest.mark.parametrize("response", [
+    "```cpp\nint main() {}\n```", "```cpp\nint main() {}", "```cpp\n\n```",
+    "```cpp\nold\n```\n```cpp\nnew\n```", "```python\nint main() {}\n```",
+    "```C++\nint main() {}\n```", "```cpp int main() {} ```", "no code",
+    "analysis ```cpp\nold\n```\n<|channel|>final<|message|>```cpp\nint main() {}\n```",
+])
+def test_cpp_parser_matches_upstream(response):
+    namespace = execute(reference_nodes("reference/dataset_builder.py", "last_codeblock_postprocess"), {"re": re})
+    expected = namespace["last_codeblock_postprocess"](response, codeblock_seps=["cpp"], keep_separators=False)
+    assert ttt_cpp_program(response) == expected
+
+
+def test_rollout_gate_accepts_cpp_in_both_context_modes():
+    tree = ast.parse((ROOT / "orchestrator.py").read_text())
+    node = next(node for node in tree.body if getattr(node, "name", "") == "_rollout_code_input")
+    gate = execute([node], {})["_rollout_code_input"]
+    tokenizer = Tokenizer()
+    response = "analysis\n```cpp\nint main(){}\n```"
+    tokens = tokenizer.encode(response) + [999999]
+    for short in (False, True):
+        assert gate(SimpleNamespace(problem="ahc039", context_short=short), tokenizer,
+                    tokens, response, "") == (response, None)
+    with pytest.raises(ValueError, match="multiple"):
+        ttt_response_text(tokenizer, tokens + [999999])
+
+
+@pytest.mark.parametrize("problem,accepted", [("ahc039", 150), ("ahc039", 149), ("ahc058", 150), ("ahc058", 0)])
+def test_reward_and_partial_failures_match_official_evaluator(monkeypatch, problem, accepted):
+    cases = [{"judge_result": "ACCEPTED" if i < accepted else "WRONG_ANSWER",
+              "absolute_score": 3000 if i < accepted else 0} for i in range(150)]
+    raw = {"case_results": [SimpleNamespace(**case) for case in cases]}
+    calls = []
+
+    def run(code, **kwargs):
+        calls.append(kwargs)
+        return raw
+
+    monkeypatch.setitem(sys.modules, "examples.ahc.lib.result",
+                        SimpleNamespace(JudgeResult=SimpleNamespace(ACCEPTED="ACCEPTED")))
+    namespace = execute(reference_nodes("env.py", "AhcRewardEvaluator"),
+                        {"BaseRewardEvaluator": object, "run_ale_bench_task": run, "CPUS_PER_TASK": 2})
+    expected = namespace["AhcRewardEvaluator"](problem_type=problem, log_dir="unused").get_reward("int main(){}", None)
+    actual = get_problem(problem, load_config(problem)).score({"case_results": cases}, "ignore diagnostics")
+    assert (actual.reward, actual.raw_score, actual.valid, actual.msg, actual.stdout, actual.construction) == (
+        expected["reward"], expected["raw_score"], bool(expected["correctness"]),
+        expected["msg"], expected["stdout"], expected["result_construction"])
+    assert calls == [{"problem_id": problem, "lite_version": False, "log_dir": "unused", "num_cpus_per_task": 2}]
+    if accepted == 149:
+        assert actual.reward > 0 and not actual.valid
+
+
+def test_compute_reward_preserves_score_contract_and_remote_capture(monkeypatch):
+    from evaluation.execution import execute_without_scoring, score_remote_execution
+    problem = get_problem("ahc039", load_config("ahc039"))
+    calls = []
+
+    def evaluate(name, code, timeout):
+        calls.append((name, code, timeout))
+        return {"case_results": [{"judge_result": "ACCEPTED", "absolute_score": 1}] * 150}
+
+    problem._evaluator = SimpleNamespace(evaluate=evaluate)
+    text = "```cpp\nint main(){}\n```"
+    execution, output = execute_without_scoring(problem, text, ParentContext(), 8000)
+    result = score_remote_execution(problem, execution, output)
+    assert result.valid and result.parsed and result.ran
+    assert result.raw_score == 1 and result.reward == 1 / 1500
+    assert result.code == "int main(){}" and result.stdout == ""
+    assert calls == [("ahc039", "int main(){}", 8000)]
+    assert not problem.compute_reward("```python\npass\n```", ParentContext(), 8000).parsed
+
+
+def test_presets_share_ac2_settings_and_fixed_benchmark_values():
+    base = load_config("ac2")
+    for name in ("ac2", "ahc039", "ahc058"):
+        cfg = load_config(name)
+        validate_problem_config(cfg)
+        if name == "ac2":
+            continue
+        differences = {key for key in set(base) | set(cfg) if base.get(key) != cfg.get(key)}
+        assert differences == {"problem", "problem_type", "target", "target_print", "budget_s", "sandbox_timeout_s", "eval_python"}
+        assert cfg["eval_python"] == "../env_cpp/bin/python3"
+        for field, value in [("budget_s", 3), ("eval_cpus", 1), ("target", 99), ("reward_workers", 2)]:
+            with pytest.raises(ValueError):
+                validate_problem_config({**cfg, field: value})
+        for watchdog in (None, "8000", True, 2, float("inf"), float("nan")):
+            with pytest.raises(ValueError):
+                validate_problem_config({**cfg, "sandbox_timeout_s": watchdog})
+        with pytest.raises(ValueError):
+            validate_problem_config({**cfg, "evaluation": {"local": True, "nibi": [123], "vulcan": []}})
+
+
+def test_candidate_count_does_not_multiply_cpu_pool():
+    layout = pool_layout(range(64), 140, 2, 160)
+    assert layout == {"workers": 32, "cpu_ids": list(range(64))}
+    assert pool_layout(range(64), 3, 2, 160) == {"workers": 3, "cpu_ids": list(range(6))}
+    assert pool_layout(range(63), None, 2, 160)["workers"] == 31
+    with pytest.raises(ValueError):
+        pool_layout([0], 140, 2, 160)
+
+
+def test_upstream_sources_and_compile_command_unchanged():
+    verify_sources()
+    from enum import Enum
+    namespace = execute(reference_nodes("lib/code_language.py", "CodeLanguage", "JudgeVersion", "get_compile_command"), {"Enum": Enum})
+    assert COMPILE_COMMAND == namespace["get_compile_command"](
+        namespace["CodeLanguage"].CPP20, namespace["JudgeVersion"].V202301)
+
+
+@pytest.mark.parametrize("problem", ["ahc039", "ahc058"])
+def test_downloaded_cache_has_exact_pinned_seeds(problem):
+    from evaluation.ahc_assets import cache_directory
+    if not cache_directory().is_dir():
+        pytest.skip("official cache has not been downloaded")
+    assert verify_cache(problem)["seeds"] == list(range(150))
+
+
+def test_cache_preflight_rejects_lite_missing_or_ambiguous_cache(tmp_path):
+    with pytest.raises(RuntimeError, match="missing or ambiguous"):
+        verify_cache("ahc039", tmp_path)
+    directory = tmp_path / "public_inputs_150"
+    directory.mkdir()
+    (directory / "ahc039_lite.json").write_text('{"lite_version": true}')
+    with pytest.raises(RuntimeError, match="missing or ambiguous"):
+        verify_cache("ahc039", tmp_path)
+
+
+def test_resume_requires_same_benchmark_and_export_is_cpp(tmp_path):
+    from experiment_io import save_final_summary
+    identity = {"benchmark": {"revision": "pinned"}, "tools": {}, "dependencies": {}, "python": "/old/env_cpp/bin/python3"}
+    record_identity(tmp_path, identity)
+    record_identity(tmp_path, {**identity, "python": "/new/env_cpp/bin/python3"})
+    with pytest.raises(RuntimeError, match="benchmark changed"):
+        record_identity(tmp_path, {**identity, "benchmark": {"revision": "changed"}})
+    save_final_summary(tmp_path, 1, "int main(){}", 0, best_raw_score=1500, source_extension=".cpp")
+    assert (tmp_path / "best_code.cpp").read_text() == "int main(){}"
+    assert not (tmp_path / "best_code.py").exists()
+
+
+def test_archive_seed_units_and_checkpoint_round_trip():
+    from search.sampler import make_sampler
+    cfg = load_config("ahc039")
+    problem = get_problem("ahc039", cfg)
+    kwargs = dict(parent_selection="puct", problem_name="ahc039", seed_states=problem.seed_states(),
+                  seed_timestep=-1, num_seeds=8)
+    sampler = make_sampler(**kwargs)
+    seed = sampler.sample_states(8)[0]
+    assert seed.timestep == -1 and seed.raw_score == 3755.4
+    assert sampler._search_value(seed) == 3755.4
+    restored = make_sampler(**kwargs)
+    restored.load_state_dict(sampler.state_dict())
+    assert restored.state_dict() == sampler.state_dict()
+
+
+def test_worker_transport_and_watchdog_use_real_child_processes(monkeypatch, tmp_path):
+    from evaluation.ahc_worker import run_job
+    script = tmp_path / "fake_evaluator.py"
+    script.write_text(
+        "import json,sys,time\nfrom pathlib import Path\n"
+        "request=json.loads(Path(sys.argv[1]).read_text())\n"
+        "if request['code']=='hang': time.sleep(60)\n"
+        "Path(sys.argv[2]).write_text(json.dumps({'case_results': []}))\n")
+    original = subprocess.Popen
+    children = []
+
+    def launch(command, **kwargs):
+        process = original([sys.executable, str(script), command[4], command[5]], **kwargs)
+        children.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    identity = {"benchmark": {"problem": "ahc039"}}
+    response = run_job({"problem": "ahc039", "code": "valid", "timeout_s": 10}, "unused", tmp_path, identity)
+    assert response == {"result": {"case_results": [], "identity": identity}}
+    response = run_job({"problem": "ahc039", "code": "hang", "timeout_s": 0.2}, "unused", tmp_path, identity)
+    assert response["timeout"] is True
+    assert all(child.poll() is not None for child in children)
+    assert not list(tmp_path.glob("candidate-*"))
+
+
+def test_client_json_transport(tmp_path):
+    # Use /tmp to stay inside the Unix socket path limit on macOS.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="ahc-test-") as directory:
+        path = str(Path(directory) / "worker.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen()
+            seen = []
+
+            def reply():
+                connection, _ = listener.accept()
+                with connection:
+                    seen.append(receive(connection))
+                    send(connection, {"result": {"case_results": []}})
+
+            thread = threading.Thread(target=reply)
+            thread.start()
+            client = AHCEvaluator.__new__(AHCEvaluator)
+            client.closed = False
+            client.process = SimpleNamespace(poll=lambda: None)
+            client.socket_path = path
+            assert client.evaluate("ahc039", "int main(){}", 10) == {"case_results": []}
+            thread.join(timeout=5)
+            assert seen == [{"problem": "ahc039", "code": "int main(){}", "timeout_s": 10}]
+
+
+@pytest.mark.skipif(os.environ.get("TTT_TEST_AHC_LINUX") != "1", reason="requires provisioned Linux x86_64 evaluator")
+@pytest.mark.parametrize("name", ["ahc039", "ahc058"])
+def test_real_linux_compiler_and_150_cases(name):
+    from evaluation.ahc import check_environment, get_evaluator
+    cfg = load_config(name)
+    check_environment(cfg["eval_python"], name)
+    cfg["local_eval_workers"] = 1
+    problem = get_problem(name, cfg)
+    problem._evaluator = get_evaluator(cfg)
+    code = ('#include <iostream>\nint main(){std::cout << "4\\n0 0\\n100000 0\\n100000 100000\\n0 100000\\n";}'
+            if name == "ahc039" else '#include <iostream>\nint main(){for(int i=0;i<500;i++)std::cout<<"-1\\n";}')
+    result = problem.compute_reward(f"```cpp\n{code}\n```", ParentContext(), 8000)
+    assert result.valid, result.msg
+    assert len(result.metrics["ahc_case_results"]) == 150
+    assert result.raw_score >= 0
+    bad = problem.compute_reward("```cpp\nint main(){ invalid syntax }\n```", ParentContext(), 8000)
+    assert not bad.valid and bad.reward == 0 and bad.failure_kind == "code"

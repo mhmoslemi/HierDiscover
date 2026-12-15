@@ -210,6 +210,9 @@ class PUCTSampler:
                 self._best_raw_max = state
 
     def _search_value(self, state):
+        if self.problem_name in {"ahc039", "ahc058"}:
+            raw = self._finite_raw(state)
+            return raw if raw is not None else -np.inf
         if (self.ac1_archive or self.problem_name == "erdos"
                 or (self.problem_name == "denoising" and state.id not in self._seed_ids)):
             raw = self._finite_raw(state)

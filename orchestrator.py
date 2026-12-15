@@ -534,7 +534,14 @@ def _restore_legacy_archive(sampler, exp_dir, before_step, *, tokenizer=None):
             continue
         text_path = meta_path.with_name(meta_path.name.removesuffix(".meta.json") + ".txt")
         try:
-            if sampler.ac1_ttt_rollouts or sampler.problem_name == "denoising":
+            if sampler.problem_name in {"ahc039", "ahc058"}:
+                from generation.output_validation import ttt_cpp_program, ttt_response_text
+                token_path = text_path.with_suffix(".tokens.zlib")
+                response = (ttt_response_text(tokenizer, load_rollout_token_ids(token_path))
+                            if tokenizer is not None and token_path.is_file()
+                            else text_path.read_text(errors="replace"))
+                code = ttt_cpp_program(response)
+            elif sampler.ac1_ttt_rollouts or sampler.problem_name == "denoising":
                 token_path = text_path.with_suffix(".tokens.zlib")
                 if tokenizer is not None and token_path.is_file():
                     code = ttt_ac1_response_code(tokenizer, load_rollout_token_ids(token_path))
@@ -734,6 +741,10 @@ def _sample_step_parents(sampler, cfg, exp_dir, step_idx, *, reuse_saved=False):
 
 
 def _rollout_code_input(cfg, tokenizer, token_ids, response_text, prompt_text):
+    if cfg.problem in {"ahc039", "ahc058"}:
+        from generation.output_validation import ttt_cpp_program, ttt_response_text
+        text = ttt_response_text(tokenizer, token_ids)
+        return text, None if ttt_cpp_program(text) else "missing cpp block"
     if (getattr(cfg, "context_short", False)
             or getattr(cfg, "ac1_ttt_rollouts", False) or cfg.problem == "denoising"):
         block = ttt_ac1_response_code(tokenizer, token_ids)
@@ -759,6 +770,23 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
                      parallel_trainer=None):
     from concurrent.futures import ThreadPoolExecutor
     from queue import Queue
+
+    if cfg.problem in {"ahc039", "ahc058"}:
+        from evaluation.ahc import get_evaluator, pool_layout
+        layout = pool_layout(_isolated_evaluation_cpu_ids(cfg), cfg.local_eval_workers,
+                             cfg.eval_cpus, rollout_count)
+        problem._evaluator = get_evaluator(problem.cfg, cpu_ids=layout["cpu_ids"],
+                                          workers=layout["workers"])
+        setting_log_only(f"[step {step_idx}] AHC: {layout['workers']} candidate slots; "
+                         f"150 cases/candidate share {len(layout['cpu_ids'])} CPUs")
+
+        def evaluate(text, parent_ctx, **answer_options):
+            return problem.compute_reward(text, parent_ctx, cfg.sandbox_timeout_s, **answer_options)
+
+        return ThreadPoolExecutor(max_workers=layout["workers"]), evaluate, {
+            "evaluation_isolated": True, "evaluation_workers": layout["workers"],
+            "evaluation_cpu_count": len(layout["cpu_ids"]), "evaluation_processes_per_cpu": 0,
+        }
 
     if cfg.problem == "gpu_mode":
         workers = cfg.reward_workers
@@ -947,7 +975,8 @@ def _open_reward_pool(cfg, problem, rollout_count, step_idx, gen_pool,
         if format_issue is not None:
             future = Future()
             future.set_result(RewardResult(
-                reward=float(problem.fail_score), msg=format_issue, failure_kind="code"))
+                reward=float(problem.fail_score), msg=format_issue, failure_kind="code",
+                raw_score=0.0 if cfg.problem in {"ahc039", "ahc058"} else None))
             if cpu_eval_progress is not None:
                 cpu_eval_progress.complete_without_worker()
             return future
@@ -1257,6 +1286,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         base_messages.append(None if local_replay else problem.build_prompt(pc))
 
     coder_effort = getattr(cfg, "coder_reasoning_effort", None)
+    if cfg.problem in {"ahc039", "ahc058"}:
+        from prompts.task.ahc import render_chat
+        render_prompt = render_chat
+    else:
+        render_prompt = lambda messages: render_chat_prompt(tokenizer, messages, reasoning_effort=coder_effort)
 
     prompt_jobs = []
     for g, _parent in enumerate(parents):
@@ -1266,7 +1300,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             "parent_group": g,
             "messages": messages,
             "prompt_text": (None if local_replay else
-                            render_chat_prompt(tokenizer, messages, reasoning_effort=coder_effort)),
+                            render_prompt(messages)),
             "coder_reasoning_effort": coder_effort,
             "count": count,
         })
@@ -2338,6 +2372,11 @@ def _main(trainer_startup, run_resources):
     if cfg.os_scheduled_cpu_evaluation:
         problem_config = {**problem_config, "os_scheduled_cpu_evaluation": True}
     problem = get_problem(cfg.problem, problem_config)
+    if cfg.problem in {"ahc039", "ahc058"} and not local_replay:
+        from evaluation.ahc import check_environment, record_identity
+        identity = check_environment(merged["eval_python"], cfg.problem)
+        record_identity(exp_dir, identity)
+        print(f"[evaluation] {cfg.problem} Python: {identity['python']}; verified 150 inputs")
     if ((not local_replay or resume_pending_evaluations) and cfg.problem in {"denoising", "optical_fiber"} and cfg.evaluation["local"]
             and merged.get("eval_python")):
         from evaluation.python_environment import check_evaluation_environment
@@ -3115,6 +3154,8 @@ def _main(trainer_startup, run_resources):
                 for_restart=(generation_restart_reason is not None))
         if denoising_reporter is not None:
             denoising_reporter.close(wait=sys.exc_info()[0] is None and generation_restart_reason is None)
+        if cfg.problem in {"ahc039", "ahc058"} and problem._evaluator is not None:
+            problem._evaluator.close()
 
     if evaluation_handoff is not None:
         from runtime.run_supervisor import request_evaluation
@@ -3168,7 +3209,8 @@ def _main(trainer_startup, run_resources):
                            best_raw_score=(float(best.raw_score) if best.raw_score is not None else None),
                            trimul_reporting=(
                                trimul_reporting.state_report(exp_dir, best)
-                               if is_trimul else None), optical_metrics=optical_final)
+                               if is_trimul else None), optical_metrics=optical_final,
+                           source_extension=problem.source_extension)
     else:
         print("No valid solution was ever produced.")
         save_final_summary(exp_dir, None, None, None)

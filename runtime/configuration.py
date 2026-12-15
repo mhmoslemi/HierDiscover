@@ -65,7 +65,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    help="Problem name. Loads configs/<problem>.yaml unless --config "
                         "is given. Defaults to erdos. "
                         "One of: circle_packing, "
-                        "erdos, ac1, ac2, denoising, optical_fiber, hadamard, gpu_mode.")
+                        "erdos, ac1, ac2, ahc039, ahc058, denoising, optical_fiber, hadamard, gpu_mode.")
     p.add_argument("--config", default=None, help="Explicit path to a YAML config (overrides the --problem lookup).")
     p.add_argument("--hardware-profile", type=hardware_profile, default=None,
                    metavar="{RTX6000,B200_full_ram,B300_full_ram,H100,H200}",
@@ -92,7 +92,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel-python", default=None,
                    help="Python executable for the GPU benchmark evaluator.")
     p.add_argument("--eval-python", default=None,
-                   help="Python executable for local denoising or optical evaluation; launch-scoped, including resume.")
+                   help="Python executable for local denoising, optical or AHC evaluation; launch-scoped, including resume.")
     p.add_argument("--problem-type", default=None,
                    help="Sub-type for multi-mode problems (ac1/ac2, trimul/mla_decode_nvidia).")
 
@@ -493,7 +493,7 @@ def load_config():
         merged[key] = value
         if value != parser.get_default(arg_name):
             profile_explicit_keys.add(key)
-    if merged["problem"] in {"denoising", "optical_fiber"}:
+    if merged["problem"] in {"denoising", "optical_fiber", "ahc039", "ahc058"}:
         # This machine's path must never come from a previous run's host.
         merged.pop("eval_python", None)
         eval_python = args.eval_python if args.eval_python is not None else ydict.get("eval_python")
@@ -502,7 +502,7 @@ def load_config():
                 raise ValueError("eval_python must be a non-empty Python executable path")
             merged["eval_python"] = eval_python
     elif args.eval_python is not None:
-        raise ValueError("--eval-python supports denoising and optical_fiber only")
+        raise ValueError("--eval-python supports denoising, optical_fiber, ahc039 and ahc058")
     # Disk parking is launch-local; do not inherit another machine's directory.
     merged["trainer_offload_dir"] = args.trainer_offload_dir
     from search.sampler import parent_selection_mode
@@ -516,6 +516,8 @@ def load_config():
         "ac2": "-ac2-seeds",
         "circle_packing": "-circle-packing",
         "optical_fiber": "-optical-localfem-1530-1570-converged-v2",
+        "ahc039": "-ahc039-cpp20-public150-v1",
+        "ahc058": "-ahc058-cpp20-public150-v1",
     }.get(merged["problem"], "")
     if merged["problem"] in UPSTREAM_ARCHIVE_PROBLEMS:
         merged["max_buffer_size"] = ydict.get("max_buffer_size", 1000)
@@ -524,6 +526,9 @@ def load_config():
             f"-archive-puct-{merged['max_buffer_size']}-{merged['topk_children_per_parent']}"
         )
     merged["rollout_prompt_revision"] = UPSTREAM_COMMIT + task_revision
+    if (merged["problem"] in {"ahc039", "ahc058"} and saved
+            and saved.get("rollout_prompt_revision") != merged["rollout_prompt_revision"]):
+        raise ValueError("AHC prompt/evaluator revision changed; start a fresh run")
     if (merged["problem"] == "optical_fiber" and saved
             and saved.get("rollout_prompt_revision") != merged["rollout_prompt_revision"]):
         raise ValueError(

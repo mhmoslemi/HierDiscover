@@ -96,6 +96,8 @@ def is_code_failure(res) -> bool:
 # ----------------------------------------------------------------------
 class Problem(ABC):
     name: str = "base"
+    code_language: str = "python"
+    source_extension: str = ".py"
     entrypoint: str = "run"         
     metric_name: str = "score"
     maximize: bool = True

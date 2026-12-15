@@ -1,6 +1,25 @@
-"""Final Python program format checks."""
+"""Program format checks, including the pinned upstream AHC C++ parser."""
 
 import re
+
+
+def ttt_cpp_program(text):
+    """Upstream last_codeblock_postprocess(['cpp'], keep_separators=False)."""
+    matches = list(re.finditer(r"```(cpp)\n(?!```)(.*?)(?:\n```)?(?=\n```|$)", text, re.DOTALL))
+    if matches:
+        code = matches[-1].group(2).rstrip()
+        return code if code.strip() else ""
+    return ""
+
+
+def ttt_response_text(tokenizer, token_ids):
+    """Decode the same full response scope as TTT's GPT-OSS renderer."""
+    (return_id,) = tokenizer.encode("<|return|>", add_special_tokens=False)
+    if token_ids.count(return_id) > 1:
+        raise ValueError("TTT response contains multiple return tokens")
+    if return_id in token_ids:
+        token_ids = token_ids[:token_ids.index(return_id)]
+    return tokenizer.decode(token_ids)
 
 
 def ttt_ac1_python_block(text):
