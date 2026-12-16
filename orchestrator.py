@@ -2374,7 +2374,9 @@ def _main(trainer_startup, run_resources):
     problem = get_problem(cfg.problem, problem_config)
     if cfg.problem in {"ahc039", "ahc058"} and not local_replay:
         from evaluation.ahc import check_environment, record_identity
-        identity = check_environment(merged["eval_python"], cfg.problem)
+        identity = (shared_evaluator.health["ahc_identity"] if shared_evaluator is not None
+                    and shared_evaluator.mode == "weighted" else
+                    check_environment(merged["eval_python"], cfg.problem))
         record_identity(exp_dir, identity)
         print(f"[evaluation] {cfg.problem} Python: {identity['python']}; verified 150 inputs")
     if ((not local_replay or resume_pending_evaluations) and cfg.problem in {"denoising", "optical_fiber"} and cfg.evaluation["local"]
@@ -2440,9 +2442,14 @@ def _main(trainer_startup, run_resources):
     if local_replay:
         evaluation_mode = f"saved denoising results; {saved_step_pool.pending_count} missing evaluations"
     elif cfg.evaluation_backend == "shared":
-        evaluation_mode = (f"shared FIFO, {shared_evaluator.capacity} total workers, "
-                           f"{cfg.eval_cpus} CPUs per evaluation" if shared_evaluator is not None
-                           else "shared FIFO; run already completed")
+        if shared_evaluator is not None and shared_evaluator.mode == "weighted":
+            evaluation_mode = (f"shared {shared_evaluator.cpu_count}-CPU budget; "
+                               f"up to {shared_evaluator.capacity} {cfg.problem} candidates; "
+                               f"{cfg.eval_cpus} CPUs per " + ("case" if cfg.problem == "ahc039" else "evaluation"))
+        else:
+            evaluation_mode = (f"shared FIFO, {shared_evaluator.capacity} total workers, "
+                               f"{cfg.eval_cpus} CPUs per evaluation" if shared_evaluator is not None
+                               else "shared FIFO; run already completed")
     elif cfg.evaluation_backend == "mixed":
         clusters = ", ".join(name.capitalize() for name in ("nibi", "vulcan") if cfg.evaluation[name])
         evaluation_mode = ("local CPU slots first; overflow to " if cfg.evaluation["local"] else "remote only: ") + clusters

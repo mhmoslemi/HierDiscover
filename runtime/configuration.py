@@ -876,7 +876,7 @@ def load_config():
     merged["target_modules"] = tuple(merged["target_modules"])
     cfg = SimpleNamespace(**merged)
     cfg.os_scheduled_cpu_evaluation = os_scheduled_cpu_evaluation
-    if cfg.evaluation_backend != "local" and cfg.problem not in ROUTED_PROBLEMS:
+    if (cfg.evaluation_backend not in {"local", "shared"} and cfg.problem not in ROUTED_PROBLEMS):
         raise ValueError(f"Remote evaluation supports {sorted(ROUTED_PROBLEMS)}")
     if (cfg.local_eval_workers is None and cfg.evaluation["local"] and not os_scheduled_cpu_evaluation
             and cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard", "sums_diffs"}):

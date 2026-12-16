@@ -22,6 +22,7 @@ EVALUATION_CONFIG_KEYS = (
     "sandbox_timeout_s", "ac1_ttt_rollouts", "context_short", "seed",
     "target", "num_seed_states", "verification_timeout_s", "eval_memory_mb",
 )
+WEIGHTED_CONFIG_KEYS = ("eval_python", "local_eval_workers")
 
 
 def rpc(socket_path, request, *, timeout=30):
@@ -78,9 +79,15 @@ class SharedEvaluator:
     def __init__(self, cfg, run_dir):
         self.socket_path = str(Path(cfg.shared_eval_socket).expanduser().resolve())
         health = service_status(self.socket_path)
+        self.health = health
+        self.mode = health.get("mode", "pairs")
         self.capacity = int(health["workers"])
         self.cpu_count = int(health["cpu_count"])
-        if getattr(cfg, "eval_cpus", None) != 2 or self.cpu_count != 2 * self.capacity:
+        if self.mode == "weighted":
+            if cfg.problem not in health["candidate_capacity"]:
+                raise ValueError(f"The shared CPU budget does not include {cfg.problem}")
+            self.capacity = int(health["candidate_capacity"][cfg.problem])
+        elif getattr(cfg, "eval_cpus", None) != 2 or self.cpu_count != 2 * self.capacity:
             raise ValueError("Shared service and client must both use two CPUs per worker")
         self.directory = Path(run_dir) / "shared_eval"
         self.lock_file = _controller_lock(self.directory)
@@ -93,7 +100,8 @@ class SharedEvaluator:
             identity["socket"] = self.socket_path
             atomic_json(path, identity)
             self.namespace = identity["namespace"]
-            self.config = {key: getattr(cfg, key) for key in EVALUATION_CONFIG_KEYS if hasattr(cfg, key)}
+            keys = EVALUATION_CONFIG_KEYS + (WEIGHTED_CONFIG_KEYS if self.mode == "weighted" else ())
+            self.config = {key: getattr(cfg, key) for key in keys if hasattr(cfg, key)}
             self.pending = {}
             self.states = {}
             self.completing = set()
@@ -153,7 +161,14 @@ class SharedEvaluator:
                     self.condition.wait(timeout=0.5)
                     continue
             try:
-                service_status(self.socket_path)
+                health = service_status(self.socket_path)
+                if self.mode == "weighted":
+                    if health.get("mode") != self.mode or health.get("cpu_ids") != self.health["cpu_ids"]:
+                        raise RuntimeError("Shared CPU allocation changed after service recovery")
+                    if self.config["problem"] == "ahc039":
+                        previous, current = self.health["ahc_identity"], health.get("ahc_identity", {})
+                        if any(previous[key] != current.get(key) for key in ("benchmark", "tools", "dependencies")):
+                            raise RuntimeError("AHC evaluator identity changed after service recovery")
                 states = {}
                 for index in range(0, len(identities), 4096):
                     states.update(rpc(self.socket_path, {"action": "states", "namespace": self.namespace,
@@ -181,8 +196,10 @@ class SharedEvaluator:
                     active = sum(state["state"] == "running" for state in states.values())
                     verifying = sum(state.get("phase") == "verifying" and state["state"] == "running"
                                     for state in states.values())
+                    capacity = (f"{self.cpu_count} shared CPUs; up to {self.capacity} {self.config['problem']} candidates"
+                                if self.mode == "weighted" else f"global capacity {self.capacity}")
                     print(f"[shared-eval] {queued} queued, {active} active ({verifying} verifying); "
-                          f"global capacity {self.capacity}", flush=True)
+                          f"{capacity}", flush=True)
                     self.last_report = now
             except (OSError, TimeoutError) as error:
                 if disconnected is None:

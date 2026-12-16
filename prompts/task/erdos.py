@@ -28,6 +28,8 @@ Smaller sequences with less than 1k samples are preferred - they are faster to o
 
 **Lower C₅ values are better** - they provide tighter upper bounds on the Erdős constant.
 
+{literature}
+
 ## Budget & Resources
 - **Time budget**: {budget_s:g}s for your code to run
 - **CPUs**: 2 available
@@ -60,3 +62,12 @@ Unless you make a meaningful improvement, you will not be rewarded.'''
 
 
 WRITE_PROGRAM = '''Write code to optimize this construction.'''
+
+
+LITERATURE = """Successful constructions can have hundreds of shifts simultaneously attaining nearly the same maximum overlap. Such equioscillating configurations can be difficult to improve through ordinary local descent. An effective approach is to combine structural exploration with high-precision minimax refinement.
+
+Use FFT-based cross-correlations and analytical gradients to optimize a log-sum-exp approximation of the maximum over all shifts. Project onto the box and integral constraints, progressively sharpen the approximation, and consider active-set Newton or trust-region linear programming for final refinement.
+
+To explore different local optima, consider coordinated perturbations of the supplied construction, breaking approximate reflection symmetry, modifying its central region, or transferring it between non-nested discretizations. After a structural change, restart the optimization from a smoother objective and progressively sharpen it again. A temporarily worse construction may converge to a better optimum after refinement.
+
+Preserve the best feasible construction independently throughout the search and compare candidates using the exact unsmoothed objective. Choose a coherent strategy appropriate to the supplied construction and available runtime. These are suggestions. You are encouraged to develop other methods."""

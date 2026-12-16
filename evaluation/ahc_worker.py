@@ -24,12 +24,19 @@ def evaluate_file(request_path, result_path, address):
     request = json.loads(Path(request_path).read_text())
     # Every candidate is a separate Ray job. Disconnecting its driver reaps
     # unfinished tasks left by upstream early stopping, without stopping peers.
-    ray.init(address=address, log_to_driver=False, runtime_env={"env_vars": {
+    runtime_environment = {
         "TTT_AHC_JOB_TOKEN": os.environ["TTT_AHC_JOB_TOKEN"],
         "TTT_AHC_OWNER": os.environ["TTT_AHC_OWNER"],
         "ALE_BENCH_CACHE": str(cache_directory()), "CUDA_VISIBLE_DEVICES": "",
-    }})
+    }
+    if os.environ.get("TTT_CPU_BROKER_SOCKET"):
+        runtime_environment.update(TTT_CPU_BROKER_SOCKET=os.environ["TTT_CPU_BROKER_SOCKET"],
+                                   TTT_SHARED_JOB_TOKEN=os.environ["TTT_SHARED_JOB_TOKEN"])
+    ray.init(address=address, log_to_driver=False, runtime_env={"env_vars": runtime_environment})
     try:
+        if os.environ.get("TTT_CPU_BROKER_SOCKET"):
+            from evaluation.ahc_shared import install_shared_execution
+            install_shared_execution()
         from examples.ahc.lib.eval_task import run_ale_bench_task
         raw = run_ale_bench_task(request["code"], problem_id=request["problem"], lite_version=False,
                                  log_dir=str(Path(request_path).parent),
@@ -49,9 +56,13 @@ def run_job(request, address, directory, identity):
     timeout = request.get("timeout_s")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("AHC candidate watchdog must be finite and positive")
-    token = uuid.uuid4().hex
+    token = request.get("shared_job_token") or uuid.uuid4().hex
     environment = os.environ.copy()
     environment["TTT_AHC_JOB_TOKEN"] = token
+    if os.environ.get("TTT_CPU_BROKER_SOCKET"):
+        if not request.get("shared_job_token") or request.get("eval_cpus") != 1:
+            raise ValueError("Shared AHC work needs an admitted candidate token and eval_cpus=1")
+        environment["TTT_SHARED_JOB_TOKEN"] = token
     with tempfile.TemporaryDirectory(prefix="candidate-", dir=directory) as temporary:
         request_path, result_path = Path(temporary, "request.json"), Path(temporary, "result.json")
         request_path.write_text(json.dumps(request))
@@ -98,6 +109,8 @@ def serve(settings):
     threading.Thread(target=_watch_parent,
                      args=(sys.stdin.fileno(), os.environ["TTT_AHC_OWNER"]), daemon=True).start()
     os.environ["ALE_BENCH_CACHE"] = settings["cache"]
+    if settings.get("cpu_broker_socket"):
+        os.environ["TTT_CPU_BROKER_SOCKET"] = settings["cpu_broker_socket"]
     identity = require_environment(settings["problem"])
     directory = Path(settings["directory"])
     import ray

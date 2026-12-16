@@ -31,10 +31,16 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
         merged["evaluation"] = {"local": False, "nibi": [], "vulcan": []}
         merged["evaluation_backend"] = "shared"
         merged["shared_eval_socket"] = str(Path(shared_socket).expanduser().resolve())
-        merged["eval_cpus"] = 2
-        merged["reward_workers"] = 1
-        merged["local_eval_workers"] = None
-        print("[config] shared evaluation: two CPUs per worker; local_eval_workers is ignored")
+        if merged["problem"] in {"erdos", "ahc039"}:
+            expected = 2 if merged["problem"] == "erdos" else 1
+            if merged.get("eval_cpus") != expected:
+                raise ValueError(f"Shared {merged['problem']} evaluation requires eval_cpus={expected}")
+            print("[config] shared CPU budget: YAML execution limits and candidate caps retained")
+        else:
+            merged["eval_cpus"] = 2
+            merged["reward_workers"] = 1
+            merged["local_eval_workers"] = None
+            print("[config] shared evaluation: two CPUs per worker; local_eval_workers is ignored")
         return
     if shared_socket is not None:
         raise ValueError("--shared-eval-socket requires --evaluation-backend shared")

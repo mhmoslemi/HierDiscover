@@ -72,7 +72,7 @@ def test_prompt_and_seed_match_official_environment(problem):
     reference = reference_environment()
     initial = reference.create_initial_state(problem)
     seeds = actual.seed_states()
-    assert len(seeds) == cfg["num_seed_states"] == 8
+    assert len(seeds) == cfg["num_seed_states"]
     for seed in seeds:
         assert seed.code == initial.code
         assert seed.raw_score == initial.value

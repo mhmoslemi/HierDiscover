@@ -28,7 +28,8 @@ import uuid
 
 PROTOCOL = "shared-evaluation-v1"
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
-SUPPORTED_PROBLEMS = {"ac1", "ac2", "hadamard", "sums_diffs"}
+PAIRED_PROBLEMS = {"ac1", "ac2", "hadamard", "sums_diffs"}
+SUPPORTED_PROBLEMS = PAIRED_PROBLEMS | {"erdos", "ahc039"}
 
 
 def canonical(value):
@@ -134,8 +135,9 @@ def _validate_payload(payload):
     cfg = payload["config"]
     if cfg.get("problem") not in SUPPORTED_PROBLEMS:
         raise ValueError(f"Shared evaluation supports {sorted(SUPPORTED_PROBLEMS)}")
-    if cfg.get("eval_cpus") != 2:
-        raise ValueError("Shared evaluations require eval_cpus=2")
+    expected = 1 if cfg.get("problem") == "ahc039" else 2
+    if cfg.get("eval_cpus") != expected:
+        raise ValueError(f"Shared {cfg['problem']} evaluations require eval_cpus={expected}")
     timeout = cfg.get("sandbox_timeout_s")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Each request needs its own positive finite sandbox timeout")
@@ -156,13 +158,18 @@ def execute_payload(payload, pair, status_path=None, *, enforce_affinity=True):
         os.environ[name] = ""
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                  "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS"):
-        os.environ[name] = "2"
+        os.environ[name] = str(payload["config"]["eval_cpus"])
     from problems.base import ParentContext
     from problems.registry import get_problem
 
     cfg = dict(payload["config"])
     cfg["os_scheduled_cpu_evaluation"] = False
     problem = get_problem(cfg["problem"], cfg)
+    if cfg["problem"] == "ahc039":
+        from evaluation.ahc import AHCConnection
+        problem._evaluator = AHCConnection(
+            os.environ["TTT_SHARED_AHC_SOCKET"], budget_s=cfg["budget_s"],
+            eval_cpus=cfg["eval_cpus"], job_token=os.environ["TTT_SHARED_JOB_TOKEN"])
 
     def report(deadline):
         if status_path is not None:
@@ -187,7 +194,9 @@ def _execute_file(request_path, result_path, status_path, pair):
 class SharedQueue:
     """Durable admission order and exactly one owner for every CPU pair."""
 
-    def __init__(self, state_dir, pairs, *, launch=None):
+    supported_problems = PAIRED_PROBLEMS
+
+    def __init__(self, state_dir, pairs, *, launch=None, start_dispatch=True):
         self.directory = Path(state_dir).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock_file = (self.directory / "broker.lock").open("a")
@@ -232,12 +241,14 @@ class SharedQueue:
         self.failure = None
         self.launch = launch or self._launch
         self.thread = threading.Thread(target=self._dispatch, name="shared-eval-dispatch", daemon=True)
-        self.thread.start()
+        if start_dispatch:
+            self.thread.start()
 
     def health(self):
         with self.condition:
             counts = dict(self.db.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state").fetchall())
             return {"protocol": PROTOCOL, "workers": len(self.pairs), "cpu_count": 2 * len(self.pairs),
+                    "mode": "pairs", "supported_problems": sorted(self.supported_problems),
                     "cpu_ids": [cpu for pair in self.pairs for cpu in pair],
                     "queued": counts.get("queued", 0), "running": counts.get("running", 0),
                     "failure": self.failure}
@@ -247,6 +258,8 @@ class SharedQueue:
                 or not isinstance(identity, str) or not identity or len(identity) > 200):
             raise ValueError("Invalid run or candidate identity")
         _validate_payload(payload)
+        if payload["config"]["problem"] not in self.supported_problems:
+            raise ValueError(f"This service supports {sorted(self.supported_problems)}")
         encoded = canonical(payload)
         digest = hashlib.sha256(encoded.encode()).hexdigest()
         with self.condition:
@@ -307,6 +320,7 @@ class SharedQueue:
                 for slot, (sequence, process, _deadline) in list(self.active.items()):
                     if sequence == row["sequence"]:
                         stop_job(row["token"], process)
+                        self._release_resources(row)
                         del self.active[slot]
             sequences = [row[0] for row in self.db.execute(
                 "SELECT sequence FROM jobs WHERE namespace=? AND state IN ('queued','running')", (namespace,))]
@@ -323,6 +337,12 @@ class SharedQueue:
         for suffix in ("request.json", "result.json", "status.json", "worker.log"):
             (self.directory / f"job-{sequence}.{suffix}").unlink(missing_ok=True)
 
+    def _release_resources(self, row, response=None):
+        """Called only after the candidate's process tree has been reaped."""
+
+    def _worker_environment(self, row):
+        return {}
+
     def _launch(self, row, pair):
         request = self.directory / f"job-{row['sequence']}.request.json"
         result = self.directory / f"job-{row['sequence']}.result.json"
@@ -332,9 +352,10 @@ class SharedQueue:
         status.unlink(missing_ok=True)
         environment = dict(os.environ, CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="",
                            ROCR_VISIBLE_DEVICES="", TTT_SHARED_JOB_TOKEN=row["token"])
+        environment.update(self._worker_environment(row))
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                      "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS"):
-            environment[name] = "2"
+            environment[name] = str(json.loads(row["payload"])["config"]["eval_cpus"])
         command = [sys.executable, "-m", "evaluation.shared_service", "--execute", str(request),
                    "--result", str(result), "--status", str(status), "--cpu-ids", ",".join(map(str, pair))]
         log = (self.directory / f"job-{row['sequence']}.worker.log").open("ab")
@@ -344,30 +365,34 @@ class SharedQueue:
         finally:
             log.close()
 
+    def _collect_completed(self):
+        for slot, (sequence, process, deadline) in list(self.active.items()):
+            code = process.poll()
+            if code is None and time.monotonic() < deadline:
+                continue
+            row = self.db.execute("SELECT * FROM jobs WHERE sequence=?", (sequence,)).fetchone()
+            stop_job(row["token"], process)
+            path = self.directory / f"job-{sequence}.result.json"
+            try:
+                response = json.loads(path.read_text())
+            except (OSError, ValueError):
+                response = {"error": "Evaluation worker exceeded its infrastructure watchdog"
+                            if code is None else f"Evaluation worker exited without a result (status {code})"}
+            self._release_resources(row, response)
+            state = "done" if "reward" in response else "failed"
+            self.db.execute("UPDATE jobs SET state=?,result=?,payload='',finished=? WHERE sequence=?",
+                            (state, canonical(response), time.time(), sequence))
+            self.db.commit()
+            self._clean_files(sequence)
+            del self.active[slot]
+
     def _dispatch(self):
         try:
             while True:
                 with self.condition:
                     if self.stopping:
                         return
-                    for slot, (sequence, process, deadline) in list(self.active.items()):
-                        code = process.poll()
-                        if code is None and time.monotonic() < deadline:
-                            continue
-                        row = self.db.execute("SELECT * FROM jobs WHERE sequence=?", (sequence,)).fetchone()
-                        stop_job(row["token"], process)
-                        path = self.directory / f"job-{sequence}.result.json"
-                        try:
-                            response = json.loads(path.read_text())
-                        except (OSError, ValueError):
-                            response = {"error": "Evaluation worker exceeded its infrastructure watchdog"
-                                        if code is None else f"Evaluation worker exited without a result (status {code})"}
-                        state = "done" if "reward" in response else "failed"
-                        self.db.execute("UPDATE jobs SET state=?,result=?,payload='',finished=? WHERE sequence=?",
-                                        (state, canonical(response), time.time(), sequence))
-                        self.db.commit()
-                        self._clean_files(sequence)
-                        del self.active[slot]
+                    self._collect_completed()
                     for slot, pair in enumerate(self.pairs):
                         if slot in self.active:
                             continue
@@ -402,11 +427,13 @@ class SharedQueue:
         with self.condition:
             self.stopping = True
             self.condition.notify_all()
-        self.thread.join(timeout=10)
+        if self.thread.ident is not None:
+            self.thread.join(timeout=10)
         with self.condition:
             for sequence, process, _deadline in self.active.values():
-                row = self.db.execute("SELECT token FROM jobs WHERE sequence=?", (sequence,)).fetchone()
+                row = self.db.execute("SELECT * FROM jobs WHERE sequence=?", (sequence,)).fetchone()
                 stop_job(row["token"], process)
+                self._release_resources(row)
             self.active.clear()
             self.db.execute("UPDATE jobs SET state='queued',slot=NULL WHERE state='running'")
             self.db.commit()
@@ -431,6 +458,12 @@ class _Handler(socketserver.BaseRequestHandler):
                 response = broker.result(request["namespace"], request["identity"])
             elif action == "cancel":
                 response = broker.cancel(request["namespace"])
+            elif action == "cpu_lease" and hasattr(broker, "cpu_lease"):
+                response = broker.cpu_lease(request["token"], request["lease"], request["pid"])
+            elif action == "cpu_release" and hasattr(broker, "cpu_release"):
+                response = broker.cpu_release(request["token"], request["lease"])
+            elif action == "retire_task" and hasattr(broker, "retire_task"):
+                response = broker.retire_task(request["problem"])
             else:
                 raise ValueError("Unknown shared evaluator action")
             send(self.request, {"ok": response})
@@ -443,6 +476,7 @@ class _Handler(socketserver.BaseRequestHandler):
 
 class SharedServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
+    request_queue_size = 512
 
     def __init__(self, socket_path, broker):
         self.broker = broker
@@ -456,6 +490,10 @@ def main():
     parser.add_argument("--state-dir")
     parser.add_argument("--workers", type=int, default=75)
     parser.add_argument("--cpu-ids", required=True)
+    parser.add_argument("--cpu-budget", type=int,
+                        help="Weighted evaluation CPU budget; requires --task-configs.")
+    parser.add_argument("--task-configs", type=Path,
+                        help="Immutable JSON evaluation settings written by the suite.")
     parser.add_argument("--execute", help=argparse.SUPPRESS)
     parser.add_argument("--result", help=argparse.SUPPRESS)
     parser.add_argument("--status", help=argparse.SUPPRESS)
@@ -468,7 +506,11 @@ def main():
         parser.error("--socket and --state-dir are required")
     if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
         parser.error("The shared evaluator requires Linux CPU affinity")
-    pairs = cpu_pairs(ids, args.workers, allowed=os.sched_getaffinity(0))
+    if args.cpu_budget is None:
+        pairs = cpu_pairs(ids, args.workers, allowed=os.sched_getaffinity(0))
+    elif (args.cpu_budget < 2 or len(ids) != args.cpu_budget or len(set(ids)) != len(ids)
+          or not set(ids) <= os.sched_getaffinity(0) or not args.task_configs):
+        parser.error("Weighted evaluation needs distinct allowed CPUs matching --cpu-budget and --task-configs")
     path = Path(args.socket).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     # Never unlink a live service's socket, even with a different state directory.
@@ -480,7 +522,26 @@ def main():
                 path.unlink(missing_ok=True)
             else:
                 parser.error(f"A service already owns {path}")
-    broker = SharedQueue(args.state_dir, pairs)
+    ahc_evaluator = None
+    if args.cpu_budget is not None:
+        from evaluation.weighted_queue import WeightedQueue
+        configs = json.loads(args.task_configs.read_text())
+        reap_service_jobs(args.state_dir)
+        if "ahc039" in configs:
+            from evaluation.ahc import AHCEvaluator
+            cfg = configs["ahc039"]
+            ahc_evaluator = AHCEvaluator(
+                cfg["eval_python"], "ahc039", ids, min(4, cfg["local_eval_workers"]),
+                budget_s=cfg["budget_s"], eval_cpus=cfg["eval_cpus"], cpu_broker_socket=path)
+        try:
+            broker = WeightedQueue(args.state_dir, ids, configs,
+                                   ahc_evaluator=ahc_evaluator)
+        except BaseException:
+            if ahc_evaluator is not None:
+                ahc_evaluator.close()
+            raise
+    else:
+        broker = SharedQueue(args.state_dir, pairs)
     stopping = threading.Event()
     try:
         with SharedServer(path, broker) as server:
@@ -496,8 +557,12 @@ def main():
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
     finally:
-        broker.close()
-        path.unlink(missing_ok=True)
+        try:
+            broker.close()
+        finally:
+            if ahc_evaluator is not None:
+                ahc_evaluator.close()
+            path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

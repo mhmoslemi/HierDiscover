@@ -52,8 +52,37 @@ def record_identity(directory, identity):
         path.write_text(json.dumps(identity, indent=2) + "\n")
 
 
-class AHCEvaluator:
-    def __init__(self, python, problem, cpu_ids, workers, *, budget_s=2, eval_cpus=2):
+class AHCConnection:
+    """An admitted candidate's connection to the suite's existing case service."""
+
+    job_token = None
+
+    def __init__(self, socket_path, *, budget_s, eval_cpus, job_token=None):
+        self.socket_path = Path(socket_path)
+        self.budget_s = budget_s
+        self.eval_cpus = eval_cpus
+        self.job_token = job_token
+
+    def evaluate(self, problem, code, timeout_s):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(float(timeout_s) + 120)
+            connection.connect(str(self.socket_path))
+            request = {"problem": problem, "code": code, "timeout_s": timeout_s,
+                       "budget_s": self.budget_s, "eval_cpus": self.eval_cpus}
+            if self.job_token is not None:
+                request["shared_job_token"] = self.job_token
+            send(connection, request)
+            response = receive(connection)
+        if response.get("timeout"):
+            raise TimeoutError(response["error"])
+        if "error" in response:
+            raise RuntimeError(response["error"])
+        return response["result"]
+
+
+class AHCEvaluator(AHCConnection):
+    def __init__(self, python, problem, cpu_ids, workers, *, budget_s=2, eval_cpus=2,
+                 cpu_broker_socket=None):
         self.python = resolve_evaluation_python(python)
         self.budget_s = budget_s
         self.eval_cpus = eval_cpus
@@ -62,10 +91,13 @@ class AHCEvaluator:
         self.temporary = tempfile.TemporaryDirectory(prefix="hier-ahc-", dir="/tmp")
         self.directory = Path(self.temporary.name)
         self.socket_path = self.directory / "worker.sock"
+        self.job_token = None
         self.log_path = ROOT / ".runtime" / "ahc" / f"worker-{self.owner}.log"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         settings = {"problem": problem, "cpu_ids": list(cpu_ids), "workers": workers, "eval_cpus": eval_cpus,
                     "directory": str(self.directory), "cache": str(cache_directory())}
+        if cpu_broker_socket is not None:
+            settings["cpu_broker_socket"] = str(cpu_broker_socket)
         settings_path = self.directory / "settings.json"
         settings_path.write_text(json.dumps(settings))
         environment = evaluation_environment(self.python)
@@ -93,17 +125,7 @@ class AHCEvaluator:
     def evaluate(self, problem, code, timeout_s):
         if self.closed or self.process.poll() is not None:
             raise RuntimeError(f"AHC evaluator exited; see {self.log_path}")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(float(timeout_s) + 120)
-            connection.connect(str(self.socket_path))
-            send(connection, {"problem": problem, "code": code, "timeout_s": timeout_s,
-                              "budget_s": self.budget_s, "eval_cpus": self.eval_cpus})
-            response = receive(connection)
-        if response.get("timeout"):
-            raise TimeoutError(response["error"])
-        if "error" in response:
-            raise RuntimeError(response["error"])
-        return response["result"]
+        return super().evaluate(problem, code, timeout_s)
 
     def close(self):
         if self.closed:

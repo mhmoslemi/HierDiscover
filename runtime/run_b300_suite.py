@@ -24,7 +24,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS = ("ac1", "ac2", "hadamard")
-TASK_GPUS = {"ac1": "0,1", "ac2": "2,3", "hadamard": "4,5", "rna": "4"}
+TASK_GPUS = {"ac1": "0,1", "ac2": "2,3", "hadamard": "4,5", "rna": "4", "erdos": "6", "ahc039": "7"}
 TASK_PROBLEMS = {task: ("denoising" if task == "rna" else task) for task in TASK_GPUS}
 GIB = 1024 ** 3
 
@@ -46,13 +46,15 @@ def _positive_int(value):
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--tasks", default=",".join(DEFAULT_TASKS),
-                        help="Comma-separated tasks: ac1,ac2,hadamard,rna (default: ac1,ac2,hadamard).")
+                        help="Comma-separated tasks: ac1,ac2,hadamard,rna,erdos,ahc039 (default: ac1,ac2,hadamard).")
     for task, gpu_ids in TASK_GPUS.items():
         result.add_argument(f"--{task}-config", default=str(ROOT / "configs" / f"{TASK_PROBLEMS[task]}.yaml"))
         result.add_argument(f"--{task}-resume", default=None, metavar="RUN_DIR")
         result.add_argument(f"--{task}-gpus", default=gpu_ids)
-    result.add_argument("--workers", type=_positive_int, default=75,
-                        help="Total evaluation worker budget; RNA's private workers are subtracted from the shared pool.")
+    result.add_argument("--workers", type=_positive_int, default=None,
+                        help="Legacy two-CPU worker budget (default: 75); includes RNA's private workers.")
+    result.add_argument("--cpu-budget", type=_positive_int, default=None,
+                        help="Total evaluation CPUs for erdos/ahc039, independent of model CPUs.")
     result.add_argument("--rna-workers", type=_positive_int, default=15,
                         help="Private RNA workers, reserving two logical CPUs per worker (default: 15).")
     result.add_argument("--rna-eval-python", default="/home/mhm/unsloth_optical/bin/python",
@@ -61,7 +63,8 @@ def parser():
                         help="Whole physical CPU cores reserved for each GPU job (default: 6).")
     result.add_argument("--cpu-ids", default=None,
                         help="Optional allowed CPU subset, e.g. 0-191 (Linux affinity still applies).")
-    result.add_argument("--coder-model-name", default="/home/mhm/models/gpt-oss-120b")
+    result.add_argument("--coder-model-name", default=None,
+                        help="Optional checkpoint override; erdos/ahc039 otherwise use their YAMLs.")
     result.add_argument("--suite-dir", default=None,
                         help="New directory for the manifest, evaluator state, and task console logs.")
     result.add_argument("--runtime-root", default=None,
@@ -118,7 +121,7 @@ def physical_core_groups(cpu_ids, topology_root=Path("/sys/devices/system/cpu"))
             for group in row if group is not None]
 
 
-def allocate_cpus(groups, tasks, model_cores, workers):
+def allocate_cpus(groups, tasks, model_cores, workers, *, cpu_budget=None):
     groups = [list(group) for group in groups]
     required_model_cores = len(tasks) * model_cores
     if len(groups) < required_model_cores:
@@ -128,10 +131,10 @@ def allocate_cpus(groups, tasks, model_cores, workers):
     for index, group in enumerate(groups[:required_model_cores]):
         model[tasks[index % len(tasks)]].extend(group)
     available = [cpu for group in groups[required_model_cores:] for cpu in group]
-    needed = workers * 2
+    needed = cpu_budget if cpu_budget is not None else workers * 2
     if len(available) < needed:
         raise ValueError(f"Need {needed} distinct logical evaluation CPUs after reserving model cores; "
-                         f"only {len(available)} remain. Reduce --workers or --model-cores-per-run.")
+                         f"only {len(available)} remain. Adjust the evaluation budget or --model-cores-per-run.")
     return {task: sorted(cpus) for task, cpus in model.items()}, sorted(available[:needed])
 
 
@@ -185,7 +188,8 @@ def gpu_inventory():
 
 
 def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir, memory):
-    persistent = ROOT / ".runtime" / "b300-suites" / suite_id / task
+    family = "b200-suites" if task in {"erdos", "ahc039"} else "b300-suites"
+    persistent = ROOT / ".runtime" / family / suite_id / task
     fast = Path(runtime_root) / suite_id / task
     # vLLM appends a UUID to TMPDIR for its Unix sockets. The descriptive
     # cache path can exceed sockaddr_un.sun_path even on a short checkout.
@@ -200,7 +204,7 @@ def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir,
         "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpu_ids)),
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "TTT_LAUNCH_ADVANTAGE_DEFAULT": "hinge",
-        "TRIOUT": str({"ac1": 100, "ac2": 101, "hadamard": 102, "rna": 103}[task]),
+        "TRIOUT": str({"ac1": 100, "ac2": 101, "hadamard": 102, "rna": 103, "erdos": 104, "ahc039": 105}[task]),
         "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "1"),
         "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
         "TTT_FAST_RUNTIME_DIR": str(fast), "TMPDIR": str(temporary),
@@ -235,12 +239,19 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
 
     tasks = [task.strip() for task in args.tasks.split(",")]
     if not tasks or len(tasks) != len(set(tasks)) or any(task not in TASK_GPUS for task in tasks):
-        raise ValueError("--tasks must contain distinct choices from ac1,ac2,hadamard,rna")
+        raise ValueError(f"--tasks must contain distinct choices from {','.join(TASK_GPUS)}")
+    weighted = args.cpu_budget is not None
+    if weighted and args.cpu_budget < 2:
+        raise ValueError("--cpu-budget must provide at least two evaluation CPUs")
+    if weighted and (set(tasks) - {"erdos", "ahc039"} or args.workers is not None):
+        raise ValueError("--cpu-budget is for erdos/ahc039 and cannot be combined with --workers")
+    if set(tasks) & {"erdos", "ahc039"} and not weighted:
+        raise ValueError("erdos/ahc039 require --cpu-budget, e.g. --cpu-budget 200")
     if args.service_restarts < 0:
         raise ValueError("--service-restarts must be nonnegative")
     if allowed_cpus is None:
         if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
-            raise RuntimeError("The B300 suite requires Linux CPU affinity support")
+            raise RuntimeError("The suite requires Linux CPU affinity support")
         allowed_cpus = sorted(os.sched_getaffinity(0))
     cpu_ids = parse_ids(args.cpu_ids) if args.cpu_ids else sorted(allowed_cpus)
     if not set(cpu_ids) <= set(allowed_cpus):
@@ -248,11 +259,13 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
     groups = physical_core_groups(cpu_ids) if core_groups is None else core_groups
     private_workers = args.rna_workers if "rna" in tasks else 0
     shared_tasks = [task for task in tasks if task != "rna"]
-    shared_workers = args.workers - private_workers if shared_tasks else 0
-    if private_workers > args.workers or (shared_tasks and shared_workers < 1):
+    worker_budget = args.cpu_budget if weighted else (args.workers or 75)
+    shared_workers = worker_budget - private_workers if shared_tasks else 0
+    if private_workers > worker_budget or (shared_tasks and shared_workers < 1):
         raise ValueError("--workers must cover RNA's private workers and at least one worker for shared tasks")
     total_workers = private_workers + shared_workers
-    model_cpus, eval_cpus = allocate_cpus(groups, tasks, args.model_cores_per_run, total_workers)
+    model_cpus, eval_cpus = allocate_cpus(groups, tasks, args.model_cores_per_run, total_workers,
+                                         cpu_budget=args.cpu_budget)
     eval_cpus, rna_cpus = partition_evaluation_cpus(groups, eval_cpus, private_workers)
     if available_ram_gib is None:
         from runtime.host_memory import host_memory_info
@@ -266,15 +279,17 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                          host_reserve=args.host_reserve_gib,
                          offload_budget=args.offload_budget_gib)
     inventory = gpu_inventory() if inventory is None else inventory
-    suite_id = suite_id or f"b300-suite-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+    family = "b200" if weighted else "b300"
+    suite_id = suite_id or f"{family}-suite-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
     suite_dir = Path(args.suite_dir).expanduser().resolve() if args.suite_dir else ROOT / "runs" / suite_id
     if suite_dir.exists():
         raise ValueError(f"Suite directory already exists: {suite_dir}; use a new directory and --TASK-resume")
-    fast_default = Path("/dev/shm/ttt-b300-suites") if os.access("/dev/shm", os.W_OK) else ROOT / ".runtime" / "b300-fast"
+    fast_default = Path(f"/dev/shm/ttt-{family}-suites") if os.access("/dev/shm", os.W_OK) else ROOT / ".runtime" / f"{family}-fast"
     runtime_root = Path(args.runtime_root).expanduser().resolve() if args.runtime_root else fast_default
     # Unix socket paths are short even when the repository or suite directory is long.
-    socket_path = Path("/tmp") / f"ttt-b300-{hashlib.sha256(str(suite_dir).encode()).hexdigest()[:20]}.sock"
+    socket_path = Path("/tmp") / f"ttt-{family}-{hashlib.sha256(str(suite_dir).encode()).hexdigest()[:20]}.sock"
     jobs = {}
+    task_configs = {}
     used_gpus = set()
     for task in tasks:
         path = Path(getattr(args, f"{task}_config")).expanduser().resolve()
@@ -284,7 +299,7 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         if config.get("problem") != TASK_PROBLEMS[task] or (task in {"ac1", "ac2"} and config.get("problem_type") != task):
             raise ValueError(f"{path} must select {task}")
         gpu_ids = parse_ids(getattr(args, f"{task}_gpus"))
-        expected_gpus = 1 if task == "rna" else 2
+        expected_gpus = 1 if task in {"rna", "erdos", "ahc039"} else 2
         if len(gpu_ids) != expected_gpus:
             raise ValueError(f"{task} requires exactly {expected_gpus} GPU(s)")
         if used_gpus.intersection(gpu_ids):
@@ -297,8 +312,27 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
             raise ValueError(f"{task} GPUs already have more than 1 GiB in use: {busy}; choose idle GPUs")
         command = [sys.executable, str(ROOT / "runtime" / "run_supervisor.py"), "--",
                    sys.executable, str(ROOT / "orchestrator.py"), "--config", str(path),
-                   "--coder-model-name", args.coder_model_name, "--hardware-profile", "B300_full_ram",
                    "--fused-long-attention"]
+        model_name = args.coder_model_name or (config["coder_model_name"] if weighted else "/home/mhm/models/gpt-oss-120b")
+        if not weighted or args.coder_model_name:
+            command.extend(["--coder-model-name", model_name])
+        if not weighted:
+            command.extend(["--hardware-profile", "B300_full_ram"])
+        capacity = shared_workers
+        if weighted:
+            from evaluation.weighted_queue import EXECUTION_KEYS, ahc_admission
+            expected_cpus = 2 if task == "erdos" else 1
+            if config["eval_cpus"] != expected_cpus:
+                raise ValueError(f"{task} YAML must use eval_cpus={expected_cpus}")
+            task_configs[task] = {key: config[key] for key in EXECUTION_KEYS}
+            capacity = min(config["local_eval_workers"], len(eval_cpus) // expected_cpus)
+            if task == "ahc039":
+                task_configs[task]["eval_python"] = os.path.abspath(os.path.join(
+                    ROOT, os.path.expandvars(os.path.expanduser(config["eval_python"]))))
+                floor = ahc_admission(len(eval_cpus), config)
+                if "erdos" in tasks and len(eval_cpus) < floor + 2:
+                    raise ValueError("CPU budget must fit AHC's minimum allowance and one two-CPU Erdős evaluation")
+                capacity = min(capacity, 4, len(eval_cpus) // floor, 1 + math.ceil(len(eval_cpus) / 150))
         if task == "rna":
             command.extend(["--evaluation-backend", "local", "--local-eval-workers", str(private_workers),
                             "--eval-cpus", "1", "--eval-python", args.rna_eval_python])
@@ -321,20 +355,28 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         jobs[task] = {"config": str(path), "config_sha256": hashlib.sha256(source).hexdigest(),
                       "sandbox_timeout_s": config["sandbox_timeout_s"], "budget_s": config.get("budget_s"),
                       "gpu_ids": gpu_ids, "cpu_ids": model_cpus[task], "command": command,
+                      "coder_model_name": model_name,
                       "evaluation_backend": "local" if task == "rna" else "shared",
                       "evaluation_cpu_ids": rna_cpus if task == "rna" else eval_cpus,
-                      "evaluation_workers": private_workers if task == "rna" else shared_workers,
+                      "evaluation_workers": private_workers if task == "rna" else capacity,
                       "environment": settings, "log": str(suite_dir / f"{task}.log"), "status": "planned"}
+    if weighted:
+        shared_workers = total_workers = sum(job["evaluation_workers"] for job in jobs.values())
+    service_command = [sys.executable, "-m", "evaluation.shared_service", "--socket", str(socket_path),
+                       "--state-dir", str(suite_dir / "evaluation"), "--cpu-ids", ",".join(map(str, eval_cpus))]
+    if weighted:
+        service_command.extend(["--cpu-budget", str(args.cpu_budget), "--task-configs", str(suite_dir / "evaluation-configs.json")])
+    else:
+        service_command.extend(["--workers", str(shared_workers)])
     return {"version": 1, "suite_id": suite_id, "directory": str(suite_dir),
             "service_restarts": args.service_restarts,
             "memory": memory, "gpu_inventory": inventory, "jobs": jobs,
             "total_evaluation_workers": total_workers,
             "evaluator": {"socket": str(socket_path), "workers": shared_workers, "cpu_ids": eval_cpus,
+                          "mode": "weighted" if weighted else "pairs", "task_configs": task_configs,
                           "state_dir": str(suite_dir / "evaluation"),
                           "log": str(suite_dir / "evaluation.log"),
-                          "command": [sys.executable, "-m", "evaluation.shared_service", "--socket", str(socket_path),
-                                      "--state-dir", str(suite_dir / "evaluation"), "--workers", str(shared_workers),
-                                      "--cpu-ids", ",".join(map(str, eval_cpus))]} if shared_tasks else None}
+                          "command": service_command} if shared_tasks else None}
 
 
 def _write_manifest(plan):
@@ -349,7 +391,9 @@ def _job_environment(settings):
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("TTT_SUPERVISOR_") and key not in {
                        "TTT_LOCAL_EVAL_CPU_IDS", "TTT_DEDICATED_EVAL_CPU_IDS",
-                       "TTT_EVALUATION_GPU_ID", "TTT_TRAINING_GPU_ID", "TTT_TRAINING_GPU_IDS"}}
+                       "TTT_EVALUATION_GPU_ID", "TTT_TRAINING_GPU_ID", "TTT_TRAINING_GPU_IDS",
+                       "TTT_CPU_BROKER_SOCKET", "TTT_SHARED_AHC_SOCKET", "TTT_SHARED_JOB_TOKEN",
+                       "TTT_AHC_OWNER", "TTT_AHC_JOB_TOKEN"}}
     environment.update(settings)
     return environment
 
@@ -414,6 +458,8 @@ def _cancel_job(plan, task):
     if job.get("evaluation_backend", "shared") != "shared":
         job["evaluations_retired"] = True
         return
+    if plan["evaluator"].get("mode") == "weighted":
+        rpc(plan["evaluator"]["socket"], {"action": "retire_task", "problem": task})
     run_file = Path(job["environment"]["TTT_SUITE_RUN_FILE"])
     if run_file.is_file():
         job["run_dir"] = run_file.read_text().strip()
@@ -471,6 +517,9 @@ def run_plan(plan, startup_timeout_s):
         _write_manifest(plan)
         evaluation = plan["evaluator"]
         if evaluation is not None:
+            if evaluation.get("mode") == "weighted":
+                (directory / "evaluation-configs.json").write_text(
+                    json.dumps(evaluation["task_configs"], indent=2) + "\n")
             service_log = open(evaluation["log"], "a", buffering=1)
             logs.append(service_log)
             service_tmp = directory / "evaluation-tmp"
@@ -496,7 +545,9 @@ def run_plan(plan, startup_timeout_s):
             job.update(pid=process.pid, status="running")
             print(f"[suite] {task}: GPUs {job['gpu_ids']}; log {job['log']}", flush=True)
         if evaluation is not None:
-            print(f"[suite] Shared evaluator: {evaluation['workers']} workers", flush=True)
+            capacity = (f"{len(evaluation['cpu_ids'])} evaluation CPUs, weighted Erdős/AHC scheduling"
+                        if evaluation.get("mode") == "weighted" else f"{evaluation['workers']} workers")
+            print(f"[suite] Shared evaluator: {capacity}", flush=True)
         if "rna" in plan["jobs"]:
             rna = plan["jobs"]["rna"]
             print(f"[suite] RNA private evaluator: {rna['evaluation_workers']} workers; "
@@ -582,9 +633,10 @@ def main(argv=None):
         print(json.dumps(plan, indent=2), flush=True)
         if args.dry_run:
             return 0
-        model_path = Path(args.coder_model_name)
-        if model_path.is_absolute() and not model_path.is_dir():
-            raise ValueError(f"B300 checkpoint not found: {model_path}")
+        for job in plan["jobs"].values():
+            model_path = Path(job["coder_model_name"])
+            if model_path.is_absolute() and not model_path.is_dir():
+                raise ValueError(f"Checkpoint not found: {model_path}")
         return run_plan(plan, args.startup_timeout_s)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"[suite] {error}", file=sys.stderr, flush=True)

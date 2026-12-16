@@ -95,7 +95,8 @@ class ErdosMinOverlap(Problem):
             else erdos.WRITE_PROGRAM
         )
         return [{"role": "user", "content": erdos.TASK_PROMPT.format(
-            state_ctx=state_ctx, construction_section=construction_section,
+            literature=erdos.LITERATURE, state_ctx=state_ctx,
+            construction_section=construction_section,
             code_section=code_section, budget_s=self.budget_s,
         )}]
 
