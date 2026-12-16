@@ -1,6 +1,7 @@
 """Sum–difference discovery using the existing archive and LoRA update loop."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -28,23 +29,30 @@ class SumsDiffs(Problem):
         self.sandbox_max_cpus = self.eval_cpus
         self._seed_result = None
 
-    def build_prompt(self, parent):
-        metrics = {key: parent.metrics[key] for key in task.METRIC_KEYS if key in parent.metrics}
-        if not metrics and parent.construction is not None:
-            result = self.score((parent.construction,), "")
-            metrics = {key: result.metrics[key] for key in task.METRIC_KEYS if key in result.metrics}
+    def build_prompt(self, parent: ParentContext):
+        counts = {"set_size", "sumset_size", "diffset_size"}
+        needs_score = parent.raw_score is None or not counts.issubset(parent.metrics)
+        if needs_score and parent.construction is not None and len(parent.construction):
+            _, metrics = evaluate_solution(parent.construction)
+            parent = replace(parent, raw_score=metrics["c_value"], metrics=metrics)
         return [{"role": "user", "content": task.build_prompt(
-            parent.code, parent.raw_score, metrics, float(self.cfg["sandbox_timeout_s"]))}]
+            parent, target=self.target, timeout=float(self.cfg["sandbox_timeout_s"]),
+            cpus=self.sandbox_max_cpus)}]
 
     def preprocess(self, code, parent):
-        return task.complete_program(code)
+        program = task.complete_program(code)
+        if program == task.SEED_PROGRAM:
+            return program
+        # The fixed wrapper uses math even if the generated search does not.
+        initial_set = [] if parent.construction is None else [int(x) for x in parent.construction]
+        return f"import math\ninitial_set = {initial_set!r}\n\n{program}"
 
     def compute_reward(self, response_text, parent, timeout_s, **options):
         started = perf_counter()
         result = super().compute_reward(response_text, parent, timeout_s, **options)
         result.metrics["eval_time"] = perf_counter() - started
         if result.parsed:
-            result.code = task.complete_program(result.code)
+            result.code = self.preprocess(result.code, parent)
         return result
 
     def score(self, output, stdout):
@@ -111,4 +119,4 @@ class SumsDiffs(Problem):
         }, indent=2, allow_nan=False) + "\n")
         _atomic_write_text(directory / "best_set.csv", "value\n" + "".join(f"{value}\n" for value in values))
         _atomic_write_text(directory / "best_score.txt", f"{metrics['c_value']:.17g}\n")
-        _atomic_write_text(directory / "best_code.py", task.complete_program(best.code))
+        _atomic_write_text(directory / "best_code.py", best.code)

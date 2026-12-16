@@ -17,11 +17,11 @@ and `/home/mhm/models/gpt-oss-120b`, matching the AC2 launcher. Override
 `AVAILABLE_GPUS` or pass CLI options after the script name. The ordinary
 launcher defaults to GPUs `6,7`. `TRIOUT=0` is only a run-directory label.
 
-`configs/sums_diffs.yaml` copies AC2's model, LoRA, optimizer, search, and sampling
-settings: 50 steps, up to 12 selected parents and 36 rollouts per parent, a
-2,000-state archive, four retained children per parent, and short context.
-It uses 12 independent seed roots so the first step has all 432 rollouts.
-The RNG setting is `seed: 0`; as in AC2, `deterministic: false` leaves generation
+`configs/sums_diffs.yaml` uses AC2's model, LoRA, optimizer and sampling settings.
+It runs 50 steps with up to 12 selected parents and 20 rollouts per parent, a
+2,000-state archive, four retained children per parent and short context.
+The first step samples 240 rollouts from 12 copies of the same seed.
+The RNG setting is `seed: 0`. As in AC2, `deterministic: false` leaves generation
 unseeded. Set `deterministic: true` to activate the configured generation seed.
 
 The task maximizes
@@ -32,10 +32,10 @@ C(A) = log(|A+A| / |A|) / log(|A-A| / |A|)
 
 for a set of 2–512 distinct integers in `[-1_000_000, 1_000_000]`.
 The controller independently computes integer sum/difference cardinalities and
-the logarithmic ratio. `reward = raw_score = C(A)` for valid sets; failures
-receive zero. `target` and `target_print` are comparison thresholds, not reward
-caps or additions to the upstream prompt. The preset uses the requested
-training-free SimpleTES reference, `1.143975`; AlphaEvolve V2's comparison is
+the logarithmic ratio. Valid sets earn `reward = raw_score = C(A)`. Failures
+receive zero. The prompt shows `target` and the gap from the selected parent's
+score. `target_print` controls record logging. Neither caps the reward.
+Both default to the training-free SimpleTES reference, `1.143975`. AlphaEvolve V2's comparison is
 `1.121936`. The later released post-training construction, scoring
 `1.1448868597133133`, is an offline test fixture only.
 
@@ -52,28 +52,37 @@ deterministic. Archive roots have timestep `-1`; step `0` is the first generated
 batch. Roots retain the same seed throughout the run, unlike AC2's refreshed
 random constructions.
 
-Each prompt uses SimpleTES's standard generation/inspiration templates with one
-selected parent and its measured metrics. The model evolves `construct_set()`
-inside the original markers. The original fixed suffix reconstructs `run_code()`
-and sanitizes the construction: round numeric values, clamp bounds, deduplicate,
-keep at most 512 elements, and fall back to `[0, 1]` if fewer than two remain.
-The independent evaluator then checks the returned set and any claimed score.
-It rejects a claimed-score mismatch greater than `1e-9`, as the upstream code
-does. The upstream tuple/list result-container convention is preserved; the
-fixed wrapper returns `(A, claimed_c)`.
+## Iterative search
 
-No construction is injected as `GLOBAL_BEST_CONSTRUCTION`. The parent program
-and metrics provide iterative feedback; your PUCT/UCT selection and
-entropic/hinge/hinge2 updates control search and training. Metrics survive
-archive checkpoints, and duplicate canonical sets are not re-admitted.
+The prompt asks for a time-bounded Python search. It shows the measured set,
+sumset and difference-set sizes. After the seed step, it shows the selected
+parent's editable code and the score before and after that search. Each
+candidate receives a fresh `initial_set` list containing the actual integers
+that produced the parent's score, even if the parent used a stochastic search.
 
-Evaluation uses a **180-second hard deadline**, including program startup and
-the fixed wrapper. Changing `sandbox_timeout_s` updates both execution and the
-prompt. The default is local evaluation with two CPUs per candidate and up to
-70 workers, using the existing CPU placement policy. No evaluation GPU or
-external dataset is needed. Nibi/Vulcan routing and the shared evaluator are
-supported through the existing configuration/CLI. This task is not added to
-the combined B300 suite's default job/GPU assignments.
+The model writes `construct_set()` inside the original EVOLVE-BLOCK markers
+and returns a flat list of integers. It can call `_compute_c(values)` inside
+the function to compare deduplicated candidates. The fixed wrapper provides
+`run_code()`, rounds and clamps numeric values, removes duplicates, keeps up to
+512 elements and falls back to `[0, 1]` if fewer than two remain. It returns
+`(A, claimed_c)`. The independent evaluator checks the returned set and rejects
+a claimed-score mismatch greater than `1e-9`.
+
+The preset allows **300 seconds** per evaluation, including startup and the
+fixed wrapper. The prompt reflects `sandbox_timeout_s` and the CPU allocation.
+Local evaluation uses one CPU per candidate and up to 180 workers. Shared
+evaluation uses two CPUs per worker. Nibi and Vulcan routing remain available.
+
+The evaluation deadline applies after generation. To compare prompts, hold
+`coder_reasoning_effort` and the rollout count fixed. Compare response lengths
+(`n_response_tokens`), the share of short-context responses with a non-null
+`injected_token_start` (forced final answer), and valid improvements per minute
+using the per-rollout `.meta.json` files and step timings.
+
+## Resume and exports
+
+Start a fresh run for the iterative prompt. The revision check prevents mixing
+rollouts from the original SimpleTES prompt with this version.
 
 ```sh
 sh run-commands/sums_diffs/hinge-b300.sh --resume runs/YOUR_RUN
@@ -83,20 +92,20 @@ sh run-commands/sums_diffs/hinge.sh --evaluation-backend shared --shared-eval-so
 ```
 
 Normal resume restores the completed checkpoint and restarts unfinished work.
-Prompt/evaluator revisions must match; supported launch overrides follow the
-existing resume rules. Each completed step and the run root receive
+Each completed step and the run root receive
 `best_set.json`, `best_set.csv`, `best_score.txt`, and `best_code.py`.
 The JSON contains the actual evaluated integers, cardinalities, ratios, and
-task revision. Use this saved set to reproduce a score: rerunning a stochastic
-optimizer may return a different set. Standard progress, parent-tree, and
+task revision. The Python export includes the original input set and wrapper.
+Use the saved set to reproduce a score because a stochastic optimizer may
+return a different set on replay. Standard progress, parent-tree, and
 advantage plots are also produced.
 
 Upstream sources are pinned to SimpleTES commit
-`47d3413da1d85dc24341219d47452d2601e56a57`; hashes and AGPL-3.0-or-later licensing
-are under `examples/sums_diffs/`. The generic upstream template/extraction
-modules already vendored for Hadamard are reused. Dependency-list prompt text
-is omitted, as in that integration, rather than promising upstream's optional
-commercial solvers in the local environment.
+`47d3413da1d85dc24341219d47452d2601e56a57`. Hashes, the original task text,
+seed and AGPL-3.0-or-later license are under `examples/sums_diffs/`.
+The active prompt lives in `prompts/task/sums_diffs.py` and uses the same
+state formatting as Erdős. The parser reuses the SimpleTES extraction code
+vendored for Hadamard.
 
 CPU verification, without model loading:
 
@@ -104,7 +113,7 @@ CPU verification, without model loading:
 python -m pytest -q tests/test_sums_diffs.py
 ```
 
-The tests compare the evaluator and complete parent prompts against pinned
-upstream source, execute real sandbox/remote-bundle/shared-worker candidates,
-and exercise iteration, checkpointing, exports, and CPU placement. Full GPU
+The tests compare the evaluator against pinned upstream source and check the
+prompt, parent handoff, scoring, checkpointing, exports and CPU placement.
+They execute the sandbox, worker bundle and shared worker locally. Full GPU
 training and live cluster transport require the deployment environment.
