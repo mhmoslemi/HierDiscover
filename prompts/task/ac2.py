@@ -102,4 +102,15 @@ def evaluate_sequence(sequence: list[float]) -> float:
 '''
 
 
-LITERATURE = """One useful approach combines FFT-based evaluation with fractional optimization: for a ratio N(h)/D(h), refine N(h) - lambda D(h) and update lambda to the candidate's ratio (Dinkelbach iteration). A smooth approximation to the convolution maximum permits L-BFGS-B refinement, followed by progressively sharper approximations. Local refinement can be combined with changes to the positions, widths, and masses of nonzero blocks to explore different support patterns. Repeating every height an equal number of times preserves the represented step function before higher-resolution refinement. These are suggestions; you are encouraged to explore other methods."""
+
+
+LITERATURE = """A useful strategy is to build a different search around the supplied construction while retaining its strongest features. Use the supplied program and feedback to identify a concrete limitation in its optimization method, and address that limitation in the new program.
+
+When a parent construction is available, score and preserve it before making changes. During execution, inspect its support, concentration of mass, and self-convolution to choose useful search coordinates. Coordinated changes to block positions, widths, gaps, and relative masses can explore directions that independent height updates handle poorly. Apply these changes around the supplied construction, then refine the resulting candidates with FFT-based optimization. Allow exploratory branches to pass through worse scores while maintaining a separate best-so-far construction.
+
+For the convolution maximum, consider a local active-set or epigraph formulation that handles competing peaks jointly. Identify and refresh the relevant peak locations from the actual convolution; do not assume a fixed maximizing index. Derive gradients consistently from the evaluator-equivalent objective and compare candidates using the unsmoothed score.
+
+Give each exploration and refinement phase a bounded share of the available runtime. Choose resolution according to computational cost and the features being optimized; the permitted output length is a ceiling, not a target. Preserve the original parent independently of any resizing or normalization. These are suggestions: choose a coherent improvement to the supplied method and implement it fully within the execution budget."""
+
+
+# LITERATURE = """One useful approach combines FFT-based evaluation with fractional optimization: for a ratio N(h)/D(h), refine N(h) - lambda D(h) and update lambda to the candidate's ratio (Dinkelbach iteration). A smooth approximation to the convolution maximum permits L-BFGS-B refinement, followed by progressively sharper approximations. Local refinement can be combined with changes to the positions, widths, and masses of nonzero blocks to explore different support patterns. Repeating every height an equal number of times preserves the represented step function before higher-resolution refinement. These are suggestions; you are encouraged to explore other methods."""

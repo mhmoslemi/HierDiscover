@@ -37,14 +37,14 @@ import uuid
 import numpy as np
 from dataclasses import asdict, dataclass, field, replace
 
-from config_validation import AC_MAX_POINTS, PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
+from config_validation import AC_ARCHIVE_MAX_POINTS, PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
 
 
-AC1_CONSTRUCTION_LIMITS = (1, AC_MAX_POINTS)
+AC1_CONSTRUCTION_LIMITS = (1, AC_ARCHIVE_MAX_POINTS)
 CONSTRUCTION_LIMITS = {
     "hadamard": (841, 841),
     "sums_diffs": (2, 512),
-    "ac2": (1, AC_MAX_POINTS),
+    "ac2": (1, AC_ARCHIVE_MAX_POINTS),
     "erdos": (1, 5_000),
 }
 
