@@ -20,6 +20,13 @@ room for both and isolates the model cores, including their SMT siblings.
 `--cpu-ids` restricts the full allowed allocation and `--model-cores-per-run`
 changes the separate model reservation.
 
+The B200 runner uses 2 GiB of host headroom, matching `B200_full_ram`, instead
+of the common launcher's 128 GiB B300 default. With 1062.5 GiB available, the
+planning allowances are 640 GiB for the two model jobs, 200 GiB for evaluation,
+and 2 GiB for the host, leaving a 110 GiB activation-offload cap per run. These
+are estimates, not measured usage or sandbox memory limits. Use
+`--host-reserve-gib` to override the headroom.
+
 Erdős evaluations acquire two exclusive CPU IDs through final scoring. AHC
 compilation and individual case tasks acquire one CPU ID each from the same
 allocator. A single persistent `env_cpp` Ray service runs the existing pinned

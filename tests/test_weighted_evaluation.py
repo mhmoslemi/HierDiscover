@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -331,11 +332,33 @@ def test_legacy_pair_queue_remains_fifo_and_preserves_request_identity(monkeypat
                 queue.close()
 
 
-def simulated_plan(arguments):
+def simulated_plan(arguments, *, available_ram_gib=2048):
     return build_plan(parser().parse_args(arguments), allowed_cpus=list(range(256)),
-                      core_groups=[[i, i + 128] for i in range(128)], available_ram_gib=2048,
+                      core_groups=[[i, i + 128] for i in range(128)], available_ram_gib=available_ram_gib,
                       inventory={i: {"name": "fixture GPU", "total_gib": 180, "free_gib": 180} for i in range(8)},
                       suite_id="test-plan-no-files-created")
+
+
+@pytest.mark.parametrize("extra_args,headroom,budget", [([], 2, 110), (["--host-reserve-gib", "64"], 64, 79)])
+def test_b200_shell_runner_fits_reported_ram(tmp_path, extra_args, headroom, budget):
+    # Capture the real wrapper's arguments without starting models or evaluators.
+    interpreter = tmp_path / "capture-python"
+    interpreter.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    interpreter.chmod(0o755)
+    captured = subprocess.run(
+        ["sh", str(ROOT / "run-commands" / "erdos-ahc039-b200.sh"), "--dry-run", *extra_args],
+        env={**os.environ, "PYTHON": str(interpreter)}, cwd=tmp_path,
+        check=True, capture_output=True, text=True).stdout.splitlines()
+    assert captured[:2] == ["-m", "runtime.run_b300_suite"]
+    plan = simulated_plan(captured[2:], available_ram_gib=1062.5)
+    assert plan["memory"]["host_reserve_gib"] == headroom
+    assert plan["memory"]["activation_offload_per_run_gib"] == budget
+    assert len(plan["evaluator"]["cpu_ids"]) == 200
+    assert [job["gpu_ids"] for job in plan["jobs"].values()] == [[6], [7]]
+    for job in plan["jobs"].values():
+        assert float(job["environment"]["TTT_ACTIVATION_OFFLOAD_BUDGET_GIB"]) == budget
+    with pytest.raises(ValueError, match="RAM plan does not fit"):
+        simulated_plan([*captured[2:], "--host-reserve-gib", "128"], available_ram_gib=1062.5)
 
 
 def test_b200_plan_uses_yaml_and_200_evaluation_cpus():
