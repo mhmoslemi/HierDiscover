@@ -415,6 +415,67 @@ def test_cache_preflight_rejects_lite_missing_or_ambiguous_cache(tmp_path):
         verify_cache("ahc039", tmp_path)
 
 
+@pytest.mark.parametrize("name", ["ahc039", "ahc058"])
+@pytest.mark.parametrize("source", ["archive", "cached"])
+def test_setup_materializes_and_preflight_verifies_case_inputs(monkeypatch, tmp_path, name, source):
+    import hashlib
+    import zipfile
+    from evaluation import ahc_assets, ahc_setup
+
+    inputs = [f"seed {index}\nexact input bytes\n" for index in range(150)]
+    assets = {
+        f"public_inputs_150/{name}_fixture.json": json.dumps({
+            "problem_id": name, "lite_version": False,
+            "public_seeds": list(range(150)), "inputs": inputs}).encode(),
+        f"tester_binaries/{name}_tester": b"fixture tester",
+    }
+    archive = tmp_path / "cache.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        for relative, content in assets.items():
+            output.writestr("cache/" + relative, content)
+    manifest = {"archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "problems": {name: {"files": {
+                    relative: hashlib.sha256(content).hexdigest() for relative, content in assets.items()}}}}
+    (tmp_path / "cache_manifest.json").write_text(json.dumps(manifest))
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(ahc_assets, "SOURCE", tmp_path)
+    monkeypatch.setattr(ahc_setup, "SOURCE", tmp_path)
+    monkeypatch.setattr(ahc_setup, "verify_sources", lambda: None)
+    monkeypatch.setenv("ALE_BENCH_CACHE", str(cache))
+    if source == "cached":
+        for relative, content in assets.items():
+            path = cache / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            path.chmod(0o755)
+        with pytest.raises(RuntimeError, match="case input missing"):
+            verify_cache(name)
+        ahc_setup.prepare_cache(cached=True)
+    else:
+        ahc_setup.prepare_cache(archive)
+    assert verify_cache(name)["seeds"] == list(range(150))
+    directory = cache / "public_inputs_150" / f"{name}_inputs"
+    assert len(list(directory.glob("*_input.txt"))) == 150
+    for index, expected in enumerate(inputs):
+        assert (directory / f"{name}_{index:06d}_input.txt").read_bytes() == expected.encode()
+    path = directory / f"{name}_000149_input.txt"
+    for corrupt in (False, True):
+        if corrupt:
+            path.write_text("changed seed data\n")
+        else:
+            path.unlink()
+        with pytest.raises(RuntimeError, match="case input missing or differs"):
+            verify_cache(name)
+        ahc_setup.prepare_cache(cached=True)
+        assert path.read_bytes() == inputs[149].encode()
+        verify_cache(name)
+    # A repair must never trust a modified source JSON, even if it still parses.
+    original = cache / f"public_inputs_150/{name}_fixture.json"
+    original.write_bytes(original.read_bytes() + b"\n")
+    with pytest.raises(RuntimeError, match="cache checksum mismatch"):
+        ahc_setup.prepare_cache(cached=True)
+
+
 def test_resume_requires_same_benchmark_and_export_is_cpp(tmp_path):
     from experiment_io import save_final_summary
     identity = {"benchmark": {"revision": "pinned"}, "tools": {}, "dependencies": {}, "python": "/old/env_cpp/bin/python3"}

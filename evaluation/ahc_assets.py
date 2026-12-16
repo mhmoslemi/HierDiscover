@@ -45,8 +45,7 @@ def verify_sources():
     return sha256(SOURCE / "sources.json")
 
 
-def verify_cache(problem, directory=None):
-    directory = Path(directory) if directory is not None else cache_directory()
+def _verified_cache_assets(problem, directory):
     manifest = json.loads((SOURCE / "cache_manifest.json").read_text())["problems"][problem]
     files = manifest["files"]
     expected_inputs = [name for name in files if name.startswith("public_inputs_150/")]
@@ -65,7 +64,40 @@ def verify_cache(problem, directory=None):
     tester = directory / "tester_binaries" / f"{problem}_tester"
     if not os.access(tester, os.X_OK):
         raise RuntimeError(f"AHC tester is not executable: {tester}")
-    return {"seeds": list(range(150)), "files": files}
+    return {"seeds": list(range(150)), "files": files}, data["inputs"]
+
+
+def prepare_case_inputs(problem, directory=None):
+    """Materialize the exact per-case files consumed by upstream's runner."""
+    directory = Path(directory) if directory is not None else cache_directory()
+    _, inputs = _verified_cache_assets(problem, directory)
+    target = directory / "public_inputs_150" / f"{problem}_inputs"
+    target.mkdir(parents=True, exist_ok=True)
+    for index, input_str in enumerate(inputs):
+        path = target / f"{problem}_{index:06d}_input.txt"
+        content = input_str.encode("utf-8")
+        if path.is_file() and path.read_bytes() == content:
+            continue
+        # A concurrent preflight must never see a partially written input.
+        with tempfile.NamedTemporaryFile(dir=target, prefix=f".{path.name}.", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(content)
+        try:
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def verify_cache(problem, directory=None):
+    directory = Path(directory) if directory is not None else cache_directory()
+    identity, inputs = _verified_cache_assets(problem, directory)
+    for index, input_str in enumerate(inputs):
+        path = directory / "public_inputs_150" / f"{problem}_inputs" / f"{problem}_{index:06d}_input.txt"
+        if not path.is_file() or path.read_bytes() != input_str.encode("utf-8"):
+            raise RuntimeError(
+                f"AHC case input missing or differs from the pinned cache: {path}; "
+                "run ../env_cpp/bin/python3 -m evaluation.ahc_setup --cached")
+    return identity
 
 
 def require_environment(problem):

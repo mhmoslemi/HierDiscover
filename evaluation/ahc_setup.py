@@ -1,4 +1,4 @@
-"""Download only the checksum-pinned official AHC inputs and Linux testers."""
+"""Prepare checksum-pinned AHC inputs, per-case files, and Linux testers."""
 
 import argparse
 import hashlib
@@ -8,13 +8,22 @@ import tempfile
 import urllib.request
 import zipfile
 
-from evaluation.ahc_assets import SOURCE, cache_directory, verify_cache, verify_sources
+from evaluation.ahc_assets import SOURCE, cache_directory, prepare_case_inputs, verify_cache, verify_sources
 
 
-def prepare_cache(archive=None):
+def prepare_cache(archive=None, *, cached=False):
     verify_sources()
     manifest = json.loads((SOURCE / "cache_manifest.json").read_text())
     destination = cache_directory()
+    if not cached:
+        _extract_assets(manifest, destination, archive)
+    for problem in manifest["problems"]:
+        prepare_case_inputs(problem, destination)
+        verify_cache(problem, destination)
+    return destination
+
+
+def _extract_assets(manifest, destination, archive):
     with tempfile.TemporaryDirectory(prefix="ahc-download-") as temporary:
         if archive is None:
             archive = Path(temporary, "cache.zip")
@@ -39,13 +48,13 @@ def prepare_cache(archive=None):
                     path.write_bytes(content)
                     if relative.startswith("tester_binaries/"):
                         path.chmod(0o755)
-    for problem in manifest["problems"]:
-        verify_cache(problem)
-    return destination
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, help="Use an already downloaded official cache zip")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--archive", type=Path, help="Use an already downloaded official cache zip")
+    source.add_argument("--cached", action="store_true",
+                        help="Rebuild per-case files from verified existing assets, without downloading")
     args = parser.parse_args()
-    print(f"Verified AHC039/AHC058 caches: {prepare_cache(args.archive)}")
+    print(f"Verified AHC039/AHC058 caches: {prepare_cache(args.archive, cached=args.cached)}")

@@ -22,9 +22,19 @@ bash run-commands/ahc/setup.sh
 This creates the sibling Python 3.11 environment if absent, installs only the
 evaluator dependency subset under the upstream constraints, downloads the
 official cache with TLS verification, verifies its pinned SHA-256, extracts four
-allowlisted assets, and checks both problems and the C++ toolchain.
+allowlisted assets, materializes the 150 individual input files per problem
+byte-for-byte from the verified JSON inputs, and checks both problems and the
+C++ toolchain. Preflight verifies every individual input file as well as the
+original assets.
 `ALE_BENCH_CACHE` overrides `.runtime/ahc/cache`. An already downloaded archive
 can be supplied with `--archive /path/to/cache.zip`.
+
+To repair missing or corrupted individual input files from an existing verified
+cache without downloading it again:
+
+```sh
+../env_cpp/bin/python3 -m evaluation.ahc_setup --cached
+```
 
 The image/host must provide `g++-12`, `/usr/bin/time`, `timeout`, `prlimit`,
 GMP, Eigen, Boost, and `/opt/ac-library`. Setup checks these; it does not install
