@@ -43,6 +43,7 @@ from config_validation import AC_MAX_POINTS, PARENT_SELECTION_MODES, UPSTREAM_AR
 AC1_CONSTRUCTION_LIMITS = (1, AC_MAX_POINTS)
 CONSTRUCTION_LIMITS = {
     "hadamard": (841, 841),
+    "sums_diffs": (2, 512),
     "ac2": (1, AC_MAX_POINTS),
     "erdos": (1, 5_000),
 }

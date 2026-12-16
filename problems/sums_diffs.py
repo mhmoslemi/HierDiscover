@@ -1,0 +1,114 @@
+"""Sum–difference discovery using the existing archive and LoRA update loop."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from evaluation.sums_diffs import REFERENCE_SCORE, evaluate_solution
+from problems.base import ParentContext, Problem, RewardResult, SeedState
+from prompts.task import sums_diffs as task
+
+
+class SumsDiffs(Problem):
+    name = "sums_diffs"
+    entrypoint = "run_code"
+    metric_name = "sum–difference ratio"
+    maximize = True
+    saves_construction = True
+
+    def __init__(self, cfg):
+        super().__init__({"eval_cpus": 2, "sandbox_timeout_s": 180, **cfg})
+        self.target = REFERENCE_SCORE if self.target is None else self.target
+        if self.fail_score != 0.0:
+            raise ValueError("sums_diffs requires fail_score=0")
+        self.sandbox_max_cpus = self.eval_cpus
+        self._seed_result = None
+
+    def build_prompt(self, parent):
+        metrics = {key: parent.metrics[key] for key in task.METRIC_KEYS if key in parent.metrics}
+        if not metrics and parent.construction is not None:
+            result = self.score((parent.construction,), "")
+            metrics = {key: result.metrics[key] for key in task.METRIC_KEYS if key in result.metrics}
+        return [{"role": "user", "content": task.build_prompt(
+            parent.code, parent.raw_score, metrics, float(self.cfg["sandbox_timeout_s"]))}]
+
+    def preprocess(self, code, parent):
+        return task.complete_program(code)
+
+    def compute_reward(self, response_text, parent, timeout_s, **options):
+        started = perf_counter()
+        result = super().compute_reward(response_text, parent, timeout_s, **options)
+        result.metrics["eval_time"] = perf_counter() - started
+        if result.parsed:
+            result.code = task.complete_program(result.code)
+        return result
+
+    def score(self, output, stdout):
+        result = RewardResult(reward=self.fail_score, stdout=stdout)
+        try:
+            # Preserve upstream's tuple/list result-container convention.
+            if isinstance(output, (tuple, list)):
+                if not output:
+                    raise ValueError("run_code() returned an empty tuple/list")
+                candidate = output[0]
+                reported = float(output[1]) if len(output) >= 2 and np.isscalar(output[1]) else None
+            else:
+                candidate, reported = output, None
+            values, metrics = evaluate_solution(candidate, reported)
+        except (TypeError, ValueError, OverflowError) as error:
+            result.failure_kind = "constraint"
+            result.msg = str(error)
+            return result
+        result.valid = True
+        result.raw_score = result.reward = metrics["c_value"]
+        result.construction = values
+        result.metrics = {**metrics, "validity": 1.0, "combined_score": result.reward}
+        result.msg = (f"valid; |A|={metrics['set_size']}, |A+A|={metrics['sumset_size']}, "
+                      f"|A-A|={metrics['diffset_size']}, C(A)={result.reward:.15g}")
+        result.stdout = "\n".join(filter(None, [stdout, result.msg]))
+        return result
+
+    def seed_states(self):
+        if self._seed_result is None:
+            response = f"```python\n{task.SEED_PROGRAM}\n```"
+            evaluator = getattr(self, "_shared_evaluator", None)
+            if evaluator is not None:
+                futures = [evaluator.submit(f"seed-{index}", response, ParentContext())
+                           for index in range(task.INIT_EVAL_REPEATS)]
+                try:
+                    outcomes = [future.result() for future in futures]
+                finally:
+                    evaluator.release(set(futures))
+            else:
+                cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+                workers = max(1, min(task.INIT_EVAL_REPEATS, cpus // self.eval_cpus,
+                                     int(self.cfg.get("local_eval_workers") or task.INIT_EVAL_REPEATS)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    outcomes = list(pool.map(lambda _: self.compute_reward(
+                        response, ParentContext(), float(self.cfg["sandbox_timeout_s"])),
+                        range(task.INIT_EVAL_REPEATS)))
+            measured = max(outcomes, key=lambda result: result.reward if result.valid else -float("inf"))
+            if not measured.valid:
+                raise RuntimeError(f"Sum–difference seed evaluation failed: {measured.msg}")
+            self._seed_result = measured
+        seed = self._seed_result
+        return [SeedState(code=seed.code, value=seed.reward, raw_score=seed.raw_score,
+                          construction=list(seed.construction), metrics=dict(seed.metrics))
+                for _ in range(self.num_seed_states)]
+
+    def export_solution(self, directory, best):
+        from experiment_io import _atomic_write_text
+
+        values, metrics = evaluate_solution(best.construction, best.raw_score)
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(directory / "best_set.json", json.dumps({
+            "values": values, **metrics, "task_revision": task.PROMPT_REVISION,
+        }, indent=2, allow_nan=False) + "\n")
+        _atomic_write_text(directory / "best_set.csv", "value\n" + "".join(f"{value}\n" for value in values))
+        _atomic_write_text(directory / "best_score.txt", f"{metrics['c_value']:.17g}\n")
+        _atomic_write_text(directory / "best_code.py", task.complete_program(best.code))

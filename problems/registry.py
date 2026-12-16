@@ -7,6 +7,7 @@ Names accepted:
   denoising | single_cell          -> Denoising
   optical_fiber                   -> OpticalFiber
    hadamard                        -> Hadamard (order 29)
+  sums_diffs                     -> SumsDiffs
   gpu_mode | kernel | trimul        -> GpuMode             (problem_type in cfg)
        | mla_decode_nvidia
   ahc039 | ahc058 | ahc            -> AHC (problem_type in cfg)
@@ -19,7 +20,7 @@ from __future__ import annotations
 def available_problems():
     return [
         "circle_packing", "erdos", "ac1", "ac2",
-        "denoising", "optical_fiber", "hadamard", "gpu_mode", "ahc039", "ahc058",
+        "denoising", "optical_fiber", "hadamard", "sums_diffs", "gpu_mode", "ahc039", "ahc058",
     ]
 
 
@@ -52,6 +53,10 @@ def get_problem(name: str, cfg: dict):
     if key == "hadamard":
         from problems.hadamard import Hadamard
         return Hadamard(cfg)
+
+    if key == "sums_diffs":
+        from problems.sums_diffs import SumsDiffs
+        return SumsDiffs(cfg)
 
     if key in ("gpu_mode", "kernel", "kernel_engineering", "trimul", "mla_decode_nvidia", "mla"):
         from problems.gpu_mode import GpuMode

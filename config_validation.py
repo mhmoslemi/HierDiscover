@@ -13,9 +13,9 @@ HINGE_MODES = (HINGE_MODE, "hinge2")
 ADVANTAGE_MODES = ("entropic", *HINGE_MODES)
 PARENT_SELECTION_MODES = ("puct", "uct")
 AHC_PROBLEMS = frozenset({"ahc039", "ahc058"})
-UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising", "hadamard"}) | AHC_PROBLEMS
-ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber", "hadamard"})
-SHARED_EVALUATION_PROBLEMS = frozenset({"ac1", "ac2", "hadamard"})
+UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising", "hadamard", "sums_diffs"}) | AHC_PROBLEMS
+ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber", "hadamard", "sums_diffs"})
+SHARED_EVALUATION_PROBLEMS = frozenset({"ac1", "ac2", "hadamard", "sums_diffs"})
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
 DEFAULT_RESET_THRESHOLD = 4e-4
 AC_MAX_POINTS = 2_000_000
@@ -63,13 +63,14 @@ COMMON_OPTIONAL_KEYS = frozenset({
 })
 
 CPU_PROBLEMS = frozenset({
-    "circle_packing", "erdos", "ac1", "ac2", "denoising", "optical_fiber", "hadamard",
+    "circle_packing", "erdos", "ac1", "ac2", "denoising", "optical_fiber", "hadamard", "sums_diffs",
 }) | AHC_PROBLEMS
 
 PROBLEM_REQUIRED_KEYS = {
     "ahc039": frozenset({"problem_type", "budget_s", "eval_cpus", "eval_python"}),
     "ahc058": frozenset({"problem_type", "budget_s", "eval_cpus", "eval_python"}),
     "hadamard": frozenset({"eval_cpus"}),
+    "sums_diffs": frozenset({"eval_cpus"}),
     "optical_fiber": frozenset({"eval_cpus"}),
     "circle_packing": frozenset({
         "num_circles", "eval_cpus",
@@ -91,6 +92,7 @@ PROBLEM_OPTIONAL_KEYS = {
     "ahc039": frozenset({"target_print"}),
     "ahc058": frozenset({"target_print"}),
     "hadamard": frozenset({"target_print", "hadamard_failure_feedback", "hadamard_diverse_parents"}),
+    "sums_diffs": frozenset({"target_print"}),
     "optical_fiber": frozenset({"eval_python"}),
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
@@ -299,8 +301,8 @@ def validate_problem_config(
             f"{_label(source)}: advantage_mode must be one of {ADVANTAGE_MODES}")
     validate_hinge2_kappas(data, source=source)
     validate_reset_settings(data, source=source)
-    if problem == "hadamard" and data.get("fail_score", 0.0) != 0.0:
-        raise ValueError(f"{_label(source)}: hadamard requires fail_score=0")
+    if problem in {"hadamard", "sums_diffs"} and data.get("fail_score", 0.0) != 0.0:
+        raise ValueError(f"{_label(source)}: {problem} requires fail_score=0")
     if "eval_cpus" in data:
         _positive_int(data, "eval_cpus", source)
     if "eval_python" in data and (

@@ -184,7 +184,7 @@ class Problem(ABC):
             cpu_id=cpu_id,
             memory_limit_bytes=memory_limit_bytes,
             on_sandbox_deadline=on_sandbox_deadline,
-            hard_timeout=(self.name == "hadamard" or bool(self.cfg.get("os_scheduled_cpu_evaluation"))),
+            hard_timeout=(self.name in {"hadamard", "sums_diffs"} or bool(self.cfg.get("os_scheduled_cpu_evaluation"))),
             stdout_feedback=True,
             **sandbox_options,
         )

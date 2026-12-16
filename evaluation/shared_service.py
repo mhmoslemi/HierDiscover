@@ -28,7 +28,7 @@ import uuid
 
 PROTOCOL = "shared-evaluation-v1"
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
-SUPPORTED_PROBLEMS = {"ac1", "ac2", "hadamard"}
+SUPPORTED_PROBLEMS = {"ac1", "ac2", "hadamard", "sums_diffs"}
 
 
 def canonical(value):
@@ -133,7 +133,7 @@ def _validate_payload(payload):
         raise ValueError("Evaluation request needs a resolved config")
     cfg = payload["config"]
     if cfg.get("problem") not in SUPPORTED_PROBLEMS:
-        raise ValueError("Shared evaluation supports AC1, AC2 and Hadamard")
+        raise ValueError(f"Shared evaluation supports {sorted(SUPPORTED_PROBLEMS)}")
     if cfg.get("eval_cpus") != 2:
         raise ValueError("Shared evaluations require eval_cpus=2")
     timeout = cfg.get("sandbox_timeout_s")

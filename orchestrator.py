@@ -832,7 +832,7 @@ def _evaluation_pool(cfg, problem, rollout_count, step_idx, gen_pool,
             "evaluation_processes_per_cpu": 0,
         }
 
-    paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard"}
+    paired = getattr(cfg, "problem", None) in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard", "sums_diffs"}
     allocations = (_isolated_ac1_cpu_pairs(cfg, max_workers=max(1, rollout_count)) if paired
                    else _isolated_evaluation_cpu_ids(cfg))
     if mixed and not allocations:
@@ -1357,7 +1357,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             raw_score=result.raw_score, construction=result.construction,
             observation=result.stdout, poisson=result.poisson,
             construction_length=construction_length,
-            metrics=result.metrics if problem.name in {"hadamard", "optical_fiber"} else None,
+            metrics=result.metrics if problem.name in {"hadamard", "optical_fiber", "sums_diffs"} else None,
         )
         return child
 
@@ -2452,7 +2452,7 @@ def _main(trainer_startup, run_resources):
         evaluation_mode = "dedicated GPU benchmark evaluator"
     elif cfg.os_scheduled_cpu_evaluation:
         evaluation_mode = "Linux-scheduled, one sandbox per rollout on arrival"
-    elif cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard"}:
+    elif cfg.problem in {"ac1", "ac2", "erdos", "circle_packing", "denoising", "hadamard", "sums_diffs"}:
         unit = "CPU" if cfg.eval_cpus == 1 else "CPU pair"
         if cfg.problem == "hadamard":
             unit = f"group of {cfg.eval_cpus} CPUs"
@@ -2663,7 +2663,7 @@ def _main(trainer_startup, run_resources):
     setting_log_only(f"[init] sampler archive size = {sampler.archive_size()}", flush=True)
 
 
-    save_initial_seeds = cfg.problem in {"erdos", "ac2"} and start_step == 0
+    save_initial_seeds = cfg.problem in {"erdos", "ac2", "sums_diffs"} and start_step == 0
     if resume_payload is None and (is_trimul or hinge_mode or save_initial_seeds or cfg.reset):
         if current_policy_adapter_path is None:
             current_policy_adapter_path = Path(_save_adapter(
@@ -3108,7 +3108,7 @@ def _main(trainer_startup, run_resources):
                     _atomic_write_text(step_dir / "best_code.py", best.code or "")
                     for name in ("best_code.py", "best_score.txt", "best_packing.json", "best_packing.csv"):
                         _atomic_write_bytes(Path(exp_dir) / name, (step_dir / name).read_bytes())
-            if cfg.problem == "hadamard":
+            if cfg.problem in {"hadamard", "sums_diffs"}:
                 best = sampler.best_raw_state(maximize=True) or sampler.best_state()
                 if best is not None and best.construction:
                     problem.export_solution(Path(exp_dir) / f"step{step:02d}", best)
@@ -3216,7 +3216,7 @@ def _main(trainer_startup, run_resources):
         save_final_summary(exp_dir, None, None, None)
     if cfg.problem == "circle_packing" and best is not None and best.construction:
         problem.export_solution(exp_dir, best)
-    if cfg.problem == "hadamard" and best is not None and best.construction:
+    if cfg.problem in {"hadamard", "sums_diffs"} and best is not None and best.construction:
         problem.export_solution(exp_dir, best)
     print(f"\nAll outputs saved under: {exp_dir}")
 

@@ -1,0 +1,361 @@
+"""Sum–difference benchmark fidelity and discovery integration, without a model."""
+
+import ast
+from concurrent.futures import Future
+from contextlib import nullcontext
+from dataclasses import asdict
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import yaml
+
+from config_validation import validate_problem_config
+from evaluation.execution import decode_output, score_remote_execution
+from evaluation.nibi import source_bundle
+from evaluation.sums_diffs import evaluate_solution
+from problems.base import ParentContext, SeedState
+from problems.registry import available_problems, get_problem
+from prompts.task import sums_diffs as task
+from search.sampler import State, make_sampler
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SEED = [0, 1, 2, 4, 5, 9, 12, 13, 14, 16, 17, 21, 24, 25, 26, 28, 29]
+SEED_SCORE = 1.0597930945472454
+
+
+def config():
+    return yaml.safe_load((ROOT / "configs/sums_diffs.yaml").read_text())
+
+
+def response(body=None):
+    code = task.SEED_PROGRAM if body is None else (
+        "# EVOLVE-BLOCK-START\nimport math\n" + body + "\n# EVOLVE-BLOCK-END\n")
+    return f"```python\n{code}\n```"
+
+
+@pytest.fixture(scope="module")
+def official():
+    source = ast.parse((ROOT / "tests/fixtures/sums_diffs_evaluator.py").read_text())
+    names = {"_normalize_candidate", "_compute_stats", "evaluate_sums_diffs_solution"}
+    nodes = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    namespace = dict(np=np, math=math, MIN_SET_SIZE=2, MAX_SET_SIZE=512,
+                     MIN_INT=-1_000_000, MAX_INT=1_000_000, INTEGER_ATOL=1e-9, REPORTED_ATOL=1e-9)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "upstream_evaluator", "exec"), namespace)
+    return namespace["evaluate_sums_diffs_solution"]
+
+
+def test_sources_match_the_pinned_manifest():
+    manifest = json.loads((task.SOURCE_DIR / "sources.json").read_text())
+    assert manifest["commit"] == task.SOURCE_COMMIT
+    for name, entry in manifest["files"].items():
+        assert hashlib.sha256((task.SOURCE_DIR / name).read_bytes()).hexdigest() == entry["sha256"]
+
+
+def test_scores_match_upstream_on_seed_random_sets_and_released_result(official):
+    best = json.loads((ROOT / "tests/fixtures/sums_diffs_best_construction.json").read_text())
+    rng = np.random.default_rng(0)
+    cases = [SEED, [0, 1], [-1_000_000, 1_000_000], best,
+             *[rng.choice(10000, size=n, replace=False).tolist() for n in (2, 17, 100, 512) for _ in range(5)]]
+    for candidate in cases:
+        values, metrics = evaluate_solution(candidate)
+        assert metrics == official(candidate)
+        assert values == sorted(set(candidate))
+    assert evaluate_solution(SEED)[1] == {
+        "set_size": 17, "sumset_size": 59, "diffset_size": 55,
+        "sum_ratio": 59 / 17, "diff_ratio": 55 / 17, "c_value": SEED_SCORE}
+    assert evaluate_solution(best)[1]["c_value"] == pytest.approx(1.1448868597133133)
+
+
+@pytest.mark.parametrize("candidate", [
+    None, 2, [], [1, 1], list(range(513)), [0, 1.01], [0, float("inf")],
+    [0, float("nan")], [0, 1_000_001], [-1_000_001, 0], [0, "bad"],
+])
+def test_invalid_candidates_match_upstream(official, candidate):
+    with pytest.raises(ValueError):
+        official(candidate)
+    with pytest.raises(ValueError):
+        evaluate_solution(candidate)
+
+
+@pytest.mark.parametrize("candidate", [[3, 0, 1, 1], np.array([[0, 1], [1, 3]]), ["0", 1.0], [0, 1 + 5e-10]])
+def test_normalization_matches_upstream(official, candidate):
+    assert evaluate_solution(candidate)[1] == official(candidate)
+
+
+@pytest.mark.parametrize("claimed", [1.0, float("nan"), float("inf"), "wrong"])
+def test_claimed_score_mismatch_is_rejected(official, claimed):
+    with pytest.raises(ValueError):
+        official(SEED, claimed)
+    with pytest.raises(ValueError):
+        evaluate_solution(SEED, claimed)
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_actual_seed_and_fixed_wrapper_are_evaluated(short):
+    problem = get_problem("sums_diffs", {"context_short": short})
+    result = problem.compute_reward(response(), ParentContext(), 10)
+    assert result.valid, result.msg
+    assert result.reward == result.raw_score == SEED_SCORE
+    assert result.construction == SEED
+    assert result.code == task.SEED_PROGRAM
+    modified = response("def construct_set():\n    return [float('nan'), 1.4, 2.6, 1000001, 'bad']")
+    modified = modified.replace("# EVOLVE-BLOCK-END", "# EVOLVE-BLOCK-END\ndef run_code(): return ([0], 999)")
+    result = problem.compute_reward(modified, ParentContext(), 10)
+    assert result.valid, result.msg
+    assert result.construction == [1, 3, 1_000_000]
+    assert "return ([0], 999)" not in result.code
+    result = problem.compute_reward(response("def construct_set(): return []"), ParentContext(), 10)
+    assert result.valid and result.construction == [0, 1] and result.reward == 1.0
+
+
+def test_sandbox_score_cannot_override_independent_verifier():
+    problem = get_problem("sums_diffs", {})
+    code = f"def construct_set():\n    math.log = lambda x: 1.0\n    return {SEED!r}"
+    result = problem.compute_reward(response(code), ParentContext(), 10)
+    assert result.ran and not result.valid and result.reward == 0
+    assert result.failure_kind == "constraint" and "mismatch" in result.msg
+
+
+def test_malformed_source_and_hard_timeout_are_candidate_failures():
+    problem = get_problem("sums_diffs", {})
+    result = problem.compute_reward("```python\ndef construct_set(): return [0, 1]\n```", ParentContext(), 10)
+    assert not result.valid and result.failure_kind == "code"
+    code = "import signal\ndef construct_set():\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n    while True: pass"
+    result = problem.compute_reward(response(code), ParentContext(), 0.5)
+    assert not result.valid and result.reward == 0 and result.failure_kind == "timeout"
+
+
+def test_seed_repeats_and_independent_roots_use_measured_values(monkeypatch):
+    problem = get_problem("sums_diffs", config())
+    calls = []
+    compute = problem.compute_reward
+    def measured(*args, **kwargs):
+        calls.append(args)
+        return compute(*args, **kwargs)
+    monkeypatch.setattr(problem, "compute_reward", measured)
+    roots = problem.seed_states()
+    assert len(calls) == 16 and len(roots) == 12
+    assert all(seed.raw_score == seed.value == SEED_SCORE for seed in roots)
+    assert all(seed.code == task.SEED_PROGRAM and seed.construction == SEED for seed in roots)
+    roots[0].construction.append(100)
+    assert roots[1].construction == SEED
+    assert problem.seed_states()[0].construction == SEED
+    assert len(calls) == 16
+
+
+def test_shared_seed_initialization_uses_the_shared_slots():
+    problem = get_problem("sums_diffs", config())
+    measured = problem.compute_reward(response(), ParentContext(), 10)
+    futures, released = [], []
+    def submit(identity, text, parent):
+        future = Future()
+        future.set_result(measured)
+        futures.append((identity, future))
+        return future
+    problem._shared_evaluator = SimpleNamespace(submit=submit, release=released.append)
+    assert len(problem.seed_states()) == 12
+    assert [identity for identity, _ in futures] == [f"seed-{i}" for i in range(16)]
+    assert released == [{future for _, future in futures}]
+
+
+def test_parent_prompt_matches_upstream_renderer():
+    from prompts.task import hadamard_simpletes_templates as templates
+    source = ast.parse((ROOT / "examples/hadamard/simpletes_generator.py").read_text())
+    formatter = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "format_inspiration")
+    generator = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "Generator")
+    builder = next(node for node in generator.body if isinstance(node, ast.FunctionDef) and node.name == "build_prompt")
+    namespace = dict(INSPIRATION_TEMPLATE=templates.INSPIRATION_TEMPLATE,
+                     GENERATION_PROMPT_TEMPLATE=templates.GENERATION_PROMPT_TEMPLATE,
+                     score_key=lambda node: node.score)
+    module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+                              formatter, builder], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), "upstream_generator", "exec"), namespace)
+    problem = get_problem("sums_diffs", {})
+    for text in [response(), response("def construct_set(): return [0, 1, 3]")]:
+        result = problem.compute_reward(text, ParentContext(), 10)
+        metrics = {key: result.metrics[key] for key in task.METRIC_KEYS}
+        parent = ParentContext(code=result.code, raw_score=result.raw_score, metrics=metrics)
+        renderer = SimpleNamespace(_config=SimpleNamespace(selector="balance", include_failure_patterns=True, debug_prompt_lines=0),
+                                   _instruction=task.DESCRIPTION, _evolve_context=task.EVOLVE_CONTEXT,
+                                   _available_packages=[], _code_fence_tag="python", _language_name="Python")
+        node = SimpleNamespace(code=result.code, score=result.raw_score, metrics=metrics, reflection=None)
+        expected = namespace["build_prompt"](renderer, [node])
+        assert problem.build_prompt(parent)[0]["content"] == expected
+        custom = get_problem("sums_diffs", {"sandbox_timeout_s": 250, "target": 99})
+        assert custom.build_prompt(parent)[0]["content"] == expected.replace("180 seconds", "250 seconds")
+
+
+def test_preset_is_ac2_style_and_configuration_resumes(monkeypatch, tmp_path):
+    from runtime import configuration, gpu_runtime
+    cfg = config()
+    validate_problem_config(cfg)
+    assert "sums_diffs" in available_problems()
+    ac2 = yaml.safe_load((ROOT / "configs/ac2.yaml").read_text())
+    differences = {"problem", "target", "target_print", "num_seed_states", "seed", "sandbox_timeout_s", "eval_progress_interval_s"}
+    assert {key: value for key, value in cfg.items() if key not in differences} == {
+        key: value for key, value in ac2.items() if key not in differences | {"problem_type", "budget_s"}}
+    assert (cfg["groups_per_step"], cfg["group_size"], cfg["num_seed_states"]) == (12, 36, 12)
+    assert cfg["seed"] == 0 and cfg["sandbox_timeout_s"] == 180
+    for resources in ({"local": False, "nibi": [123], "vulcan": []},
+                      {"local": True, "nibi": [], "vulcan": [456]}):
+        validate_problem_config({**cfg, "evaluation": resources})
+    monkeypatch.setenv("AVAILABLE_GPUS", "0,1,2,3")
+    monkeypatch.setenv("TTT_LAUNCH_ADVANTAGE_DEFAULT", "hinge")
+    monkeypatch.delenv("TTT_SUPERVISOR_CONFIG_SNAPSHOT", raising=False)
+    monkeypatch.delenv("TTT_LOCAL_EVAL_CPU_IDS", raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(256)), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda *args: None, raising=False)
+    monkeypatch.setattr(gpu_runtime, "query_gpu_memory", lambda: {})
+    monkeypatch.setattr(configuration, "generation_cpu_ids", lambda *args, **kwargs: [])
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--problem", "sums_diffs"])
+    resolved, saved = configuration.load_config()
+    assert resolved.advantage_mode == "hinge" and resolved.evaluation_backend == "local"
+    (tmp_path / "config.json").write_text(json.dumps(saved))
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--resume", str(tmp_path), "--local-eval-workers", "4"])
+    resumed, _ = configuration.load_config()
+    assert resumed.local_eval_workers == 4 and resumed.seed == 0
+    assert resumed.rollout_prompt_revision == resolved.rollout_prompt_revision
+    saved["rollout_prompt_revision"] = "incompatible-evaluator"
+    (tmp_path / "config.json").write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="revision changed"):
+        configuration.load_config()
+
+
+def test_remote_bundle_and_shared_worker_score_the_same_set(tmp_path):
+    from evaluation.shared_service import execute_payload
+    deployment = tmp_path / "bundle"
+    for name, content in source_bundle().items():
+        path = deployment / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    assert not (deployment / "tests").exists()
+    directory = tmp_path / "request"
+    directory.mkdir()
+    payload = {"config": {"problem": "sums_diffs", "eval_cpus": 2,
+                           "sandbox_timeout_s": 10, "eval_memory_mb": 20480, "context_short": True},
+               "response": response(), "parent": asdict(ParentContext()), "final_answer": None}
+    from evaluation.nibi_worker import digest
+    (directory / "request.json").write_text(json.dumps({
+        "id": "step0-group0-rollout0", "allocation": "123", "payload": payload, "digest": digest(payload)}))
+    completed = subprocess.run(
+        [sys.executable, "-B", "-m", "evaluation.nibi_worker", "evaluate", str(directory)],
+        cwd=deployment, capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    outcome = json.loads((directory / "outcome.json").read_text())
+    from problems.base import RewardResult
+    result = score_remote_execution(get_problem("sums_diffs", {}),
+                                    RewardResult(**outcome["result"]), decode_output(outcome["output"]))
+    assert result.valid and result.reward == SEED_SCORE and result.construction == SEED
+    assert result.code == task.SEED_PROGRAM and "eval_time" in result.metrics
+    shared = execute_payload({"config": payload["config"], "text": response(),
+                              "parent": payload["parent"], "final_answer": None}, (0, 1), enforce_affinity=False)
+    assert shared["valid"] and shared["reward"] == SEED_SCORE and shared["construction"] == SEED
+
+
+@pytest.mark.parametrize("backend", ["local", "mixed"])
+def test_local_evaluations_use_two_cpu_slots(monkeypatch, backend):
+    import orchestrator
+    from runtime import configuration
+
+    masks = threading.local()
+    monkeypatch.setenv("TTT_LOCAL_EVAL_CPU_IDS", "108,109,110,111")
+    monkeypatch.delenv("TTT_DEDICATED_EVAL_CPU_IDS", raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(getattr(masks, "cpus", {0})), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: setattr(masks, "cpus", set(cpus)), raising=False)
+    monkeypatch.setattr(configuration, "generation_cpu_ids", lambda *args, **kwargs: [])
+    cfg = SimpleNamespace(problem="sums_diffs", generation_backend="hf", eval_cpus=2,
+                          local_eval_workers=2, reward_workers=1, evaluation_backend=backend,
+                          hardware_profile="B200_full_ram", sandbox_timeout_s=10)
+    problem = get_problem("sums_diffs", vars(cfg))
+    admission = SimpleNamespace(reservation=lambda size: nullcontext())
+    pool, evaluate, stats = orchestrator._evaluation_pool(
+        cfg, problem, 4, 0, SimpleNamespace(host_memory_admission=admission))
+    try:
+        def candidate():
+            result = evaluate(response(), ParentContext())
+            return result, os.sched_getaffinity(0)
+        results = [future.result() for future in [pool.submit(candidate) for _ in range(4)]]
+    finally:
+        pool.shutdown()
+    assert stats["evaluation_workers"] == 2
+    for result, cpus in results:
+        assert result.valid and result.reward == SEED_SCORE, result.msg
+        assert cpus in ({108, 109}, {110, 111})
+
+
+@pytest.mark.parametrize("mode", ["entropic", "hinge", "hinge2"])
+def test_iteration_persists_feedback_and_checkpoint_for_next_parent(tmp_path, monkeypatch, mode):
+    import torch
+    import orchestrator
+    problem = get_problem("sums_diffs", {"sandbox_timeout_s": 10})
+    root_result = problem.score(([0, 1], 1.0), "")
+    seed = SeedState(code=task.complete_program(response("def construct_set(): return [0, 1]")),
+                     value=1.0, raw_score=1.0, construction=[0, 1], metrics=root_result.metrics)
+    sampler = make_sampler(problem_name="sums_diffs", num_seeds=1, seed_states=[seed], seed_timestep=-1)
+    settings = config() | dict(groups_per_step=1, group_size=2, num_seed_states=1,
+                              sandbox_timeout_s=10, no_train=False, generation_backend="hf", context_short=False,
+                              evaluation_backend="local", evaluation_gpu_id=None, os_scheduled_cpu_evaluation=True,
+                              advantage_mode=mode, max_new_tokens=100, max_seq_length=1000)
+    cfg = SimpleNamespace(**settings)
+    texts = [response(), response("def construct_set(): raise RuntimeError('broken candidate')")]
+    monkeypatch.setattr(orchestrator, "generate_prompt_jobs",
+                        lambda *args, **kwargs: iter([(0, [(text, [11, 12, 13]) for text in texts])]))
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return messages[0]["content"]
+        def __call__(self, text, **kwargs):
+            return SimpleNamespace(input_ids=torch.tensor([[1, 2]]))
+    class Trainer:
+        examples = None
+        def train_policy(self, examples, cfg, step):
+            assert len(list((tmp_path / "step00").glob("*.meta.json"))) == 2
+            self.examples = examples
+            return {"training_seconds": 0.0}
+    trainer = Trainer()
+    (tmp_path / "config.json").write_text(json.dumps(settings))
+    stats = orchestrator.train_step(
+        SimpleNamespace(set_inference_mode=lambda: None), SimpleNamespace(device=torch.device("cpu")),
+        Tokenizer(), sampler, None, 0, cfg, tmp_path, problem,
+        parallel_trainer=trainer, hinge_frontier=1.0 if mode != "entropic" else None)
+    assert stats["valid_fraction"] == .5
+    assert len(trainer.examples) == 2
+    assert trainer.examples[0]["advantage"] > trainer.examples[1]["advantage"]
+    selected = sampler.sample_states(1)[0]
+    assert selected.raw_score == SEED_SCORE and selected.metrics["sumset_size"] == 59
+    assert selected.construction == SEED
+    next_prompt = problem.build_prompt(ParentContext(code=selected.code, raw_score=selected.raw_score,
+                                                    construction=selected.construction, metrics=selected.metrics))[0]["content"]
+    assert "sumset_size: 59" in next_prompt and "diffset_size: 55" in next_prompt
+    before = sampler.archive_size()
+    duplicate = State.make(1, SEED_SCORE, "different program", construction=list(SEED), raw_score=SEED_SCORE)
+    sampler.update([(duplicate, selected)])
+    assert sampler.archive_size() == before
+    orchestrator._save_training_checkpoint(tmp_path, 1, tmp_path / "adapter_step0", sampler,
+                                           SimpleNamespace(state_dict=lambda: {}), hinge_frontier=SEED_SCORE)
+    checkpoint = orchestrator._load_training_checkpoint(tmp_path)
+    restored = make_sampler(problem_name="sums_diffs", num_seeds=1)
+    restored.load_state_dict(checkpoint["sampler"])
+    best = restored.best_raw_state(maximize=True)
+    assert best.metrics == selected.metrics and best.construction == SEED and best.code == selected.code
+    assert checkpoint["next_step"] == 1 and checkpoint["hinge_frontier"] == SEED_SCORE
+    problem.export_solution(tmp_path, best)
+    exported = json.loads((tmp_path / "best_set.json").read_text())
+    assert exported["values"] == SEED and exported["c_value"] == SEED_SCORE
+    assert all(type(value) is int for value in exported["values"])
+    assert (tmp_path / "best_code.py").read_text() == best.code
+    metadata = [json.loads(path.read_text()) for path in sorted((tmp_path / "step00").glob("*.meta.json"))]
+    assert orchestrator._saved_archive_construction(metadata[0], (2, 512)) == SEED
+    assert metadata[0]["sumset_size"] == 59
+    assert metadata[1]["valid"] is False
+    from analysis.plot_erdos_best_curve import _run_info
+    assert _run_info(tmp_path)[2:] == ("sum–difference ratio", True)
