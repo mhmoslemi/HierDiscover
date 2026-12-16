@@ -18,7 +18,7 @@ ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_f
 SHARED_EVALUATION_PROBLEMS = frozenset({"ac1", "ac2", "hadamard"})
 DEFAULT_EVAL_PROGRESS_INTERVAL_S = 120
 DEFAULT_RESET_THRESHOLD = 4e-4
-AC_MAX_POINTS = 600_000
+AC_MAX_POINTS = 2_000_000
 
 
 # These settings are consumed by the shared training, generation, search,

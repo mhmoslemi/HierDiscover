@@ -235,7 +235,7 @@ class StepPlotter:
                              str(self.run_dir), "--max-step", str(step), *options],
                             cwd=script_dir, env=script_environment, stdin=subprocess.DEVNULL,
                             stdout=log, stderr=subprocess.STDOUT,
-                            timeout=120, check=False,
+                            timeout=360, check=False,
                         )
                         if result.returncode:
                             raise RuntimeError(f"exit status {result.returncode}")
