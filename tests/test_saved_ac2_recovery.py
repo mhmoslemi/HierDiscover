@@ -83,6 +83,33 @@ def test_ac2_recovery_refuses_another_missing_result_without_mutation(tmp_path):
     assert not (folder / "recovery").exists()
 
 
+@pytest.mark.parametrize("model,accepted", [
+    ("/root/nas/Mohammad/models/gpt-oss-120b", True),
+    ("/root/nas/Mohammad/models/gpt-oss-20b", False),
+    ("/root/nas/Mohammad/models/different-model", False),
+])
+def test_recovery_allows_relocated_base_model_but_rejects_model_changes(tmp_path, model, accepted):
+    from evaluation.resume import SavedStepPool
+    from runtime.recover_ac2_step import recover
+
+    folder = _ac2_recovery_fixture(tmp_path)
+    recover(tmp_path, 23, 1, 2, apply=True)
+    for path in folder.glob("*.meta.json"):
+        meta = json.loads(path.read_text())
+        meta["model_name"] = "/home/mhm/models/gpt-oss-120b"
+        path.write_text(json.dumps(meta))
+    cfg = SimpleNamespace(problem="ac2", groups_per_step=8, group_size=20, context_short=True,
+                          evaluation_backend="local", rollout_prompt_revision="fixture-ac2",
+                          coder_model_name=model, advantage_mode="hinge")
+    if accepted:
+        with SavedStepPool(tmp_path, 23, cfg) as pool:
+            assert pool.pending_count == 0 and len(pool.rows) == 6
+    else:
+        with pytest.raises(RuntimeError, match="policy settings changed"):
+            with SavedStepPool(tmp_path, 23, cfg):
+                pytest.fail("different base model was accepted")
+
+
 def test_recovered_score_without_heights_cannot_replace_usable_parents():
     from search.sampler import PUCTSampler, State
 
