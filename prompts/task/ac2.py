@@ -1,6 +1,6 @@
 """AC2 search task in the TTT-Discover prompt format."""
 
-# - Return a nonempty Python list of at most {max_points:,} finite, nonnegative heights. The evaluator clips heights above 1000; if necessary, rescale all heights together before returning them. Uniform positive rescaling preserves the score.
+
 TARGET = 0.9629
 
 
@@ -28,6 +28,7 @@ Unless you make a meaningful improvement, you will not be rewarded, if you are s
 
 Rules:
 - You must define the `construct_function` function as this is what will be invoked.
+- Return a nonempty Python list of at most {max_points:,} finite, nonnegative heights. The evaluator clips heights above 1000; if necessary, rescale all heights together before returning them. Uniform positive rescaling preserves the score.
 - You can use scientific libraries like scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math.
 - You can use up to {max_cpus} CPUs.
 - Make all helper functions top level and have no closures from function nesting. Don't use any lambda functions.
