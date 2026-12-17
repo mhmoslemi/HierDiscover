@@ -543,7 +543,8 @@ def test_b200_ahc058_resume_and_problem_validation(tmp_path):
         simulated_plan(["--tasks", "erdos,ahc039,ahc058", "--cpu-budget", "200"])
 
 
-def test_named_b200_resume_wrapper_keeps_resources(tmp_path):
+@pytest.mark.parametrize("available_ram_gib", [790.2, 1062.5])
+def test_named_b200_resume_wrapper_keeps_resources(tmp_path, available_ram_gib):
     interpreter = tmp_path / "capture-python"
     interpreter.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     interpreter.chmod(0o755)
@@ -555,7 +556,53 @@ def test_named_b200_resume_wrapper_keeps_resources(tmp_path):
     assert args.erdos_resume == "runs/erdos-hinge-1217-0849-triout104"
     assert args.ahc058_resume == "runs/ahc058-hinge-1217-0849-triout106"
     assert args.cpu_budget == 200 and args.erdos_gpus == "6" and args.ahc058_gpus == "7"
+    assert args.ram_plan_mode == "runtime" and args.offload_budget_gib == 64
     assert args.dry_run
+    resumes = []
+    for name in ("erdos", "ahc058"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps({"problem": name}))
+        resumes.extend([f"--{name}-resume", str(directory)])
+    arguments = [*captured[2:], *resumes]
+    plan = simulated_plan(arguments, available_ram_gib=available_ram_gib)
+    memory = plan["memory"]
+    assert memory["mode"] == "runtime"
+    assert memory["activation_offload_per_run_gib"] == 64
+    assert memory["estimates_fit"] == (available_ram_gib >= 970)
+    assert memory["estimated_shortfall_gib"] == pytest.approx(max(0, 970 - available_ram_gib))
+    assert len(plan["evaluator"]["cpu_ids"]) == 200
+    assert plan["jobs"]["erdos"]["gpu_ids"] == [6]
+    assert plan["jobs"]["ahc058"]["gpu_ids"] == [7]
+    for name, job in plan["jobs"].items():
+        assert job["command"][-2:] == ["--resume", str(tmp_path / name)]
+        assert float(job["environment"]["TTT_ACTIVATION_OFFLOAD_BUDGET_GIB"]) == 64
+    if available_ram_gib < 970:
+        with pytest.raises(ValueError, match="RAM plan does not fit"):
+            simulated_plan([*arguments, "--ram-plan-mode", "strict"], available_ram_gib=available_ram_gib)
+    with pytest.raises(ValueError, match="offload caps"):
+        simulated_plan(arguments, available_ram_gib=129)
+    inventory = {gpu: dict(info) for gpu, info in plan["gpu_inventory"].items()}
+    inventory[7]["free_gib"] = 10
+    with pytest.raises(ValueError, match="GPUs already have"):
+        build_plan(parser().parse_args(arguments), allowed_cpus=list(range(256)),
+                   core_groups=[[i, i + 128] for i in range(128)], available_ram_gib=available_ram_gib,
+                   inventory=inventory, suite_id="test-plan-no-files-created")
+
+
+def test_runtime_ram_planning_requires_resume_and_an_explicit_cap(tmp_path):
+    arguments = ["--tasks", "erdos,ahc058", "--cpu-budget", "200", "--ram-plan-mode", "runtime"]
+    with pytest.raises(ValueError, match="every selected task"):
+        simulated_plan([*arguments, "--offload-budget-gib", "64"])
+    for name in ("erdos", "ahc058"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps({"problem": name}))
+        arguments.extend([f"--{name}-resume", str(directory)])
+    with pytest.raises(ValueError, match="explicit --offload-budget-gib"):
+        simulated_plan(arguments, available_ram_gib=790.2)
+    with pytest.raises(ValueError, match="at least 64 GiB"):
+        simulated_plan([*arguments, "--offload-budget-gib", "32"], available_ram_gib=790.2)
 
 
 def test_b300_pair_mode_still_uses_56_workers_and_112_cpus():

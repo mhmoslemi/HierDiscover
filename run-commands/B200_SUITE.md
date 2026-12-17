@@ -82,6 +82,16 @@ sh run-commands/resume-erdos-ahc058-b200.sh --dry-run
 sh run-commands/resume-erdos-ahc058-b200.sh
 ```
 
+This named resume wrapper uses `--ram-plan-mode runtime --offload-budget-gib 64`.
+It does not require the static model/evaluator estimates to fit before loading
+the checkpoints. At 790.2 GiB available, the old estimate required 970 GiB and
+rejected the launch before either run resumed. The wrapper retains live trainer
+RAM admission/allocation retries and caps activation offload at 64 GiB per run.
+The manifest records the estimated shortfall; passing startup does not establish
+that peak memory usage fits. CPU/GPU assignments and evaluator limits are unchanged.
+Fresh launches still use strict planning. To restore it for this resume, pass
+`--ram-plan-mode strict`.
+
 Ordinary resume restores each latest training checkpoint and regenerates its
 unfinished step, backing up the old partial work. YAML `groups_per_step`,
 `group_size`, and `context_short` apply on this explicit launch. Other training

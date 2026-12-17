@@ -79,6 +79,9 @@ def parser():
                         help="Planning allowance per active evaluator, not a sandbox memory limit.")
     result.add_argument("--host-reserve-gib", type=_positive, default=128.0,
                         help="Host RAM left outside task/evaluation budgets (default: 128 GiB).")
+    result.add_argument("--ram-plan-mode", choices=("strict", "runtime"), default="strict",
+                        help="Strict checks estimated RAM reservations. Runtime allows a full-suite resume "
+                        "with an explicit offload cap, retaining the trainers' live RAM checks.")
     result.add_argument("--startup-timeout-s", type=_positive, default=120.0)
     result.add_argument("--service-restarts", type=int, default=3,
                         help="Maximum evaluator crash restarts with the same durable queue (default: 3).")
@@ -159,22 +162,34 @@ def partition_evaluation_cpus(groups, cpu_ids, private_workers):
 
 
 def memory_plan(available_gib, jobs, workers, *, model_reserve, eval_reserve,
-                host_reserve, offload_budget=None):
+                host_reserve, offload_budget=None, mode="strict"):
+    if mode not in {"strict", "runtime"}:
+        raise ValueError("RAM plan mode must be strict or runtime")
+    if mode == "runtime" and offload_budget is None:
+        raise ValueError("Runtime RAM planning requires an explicit --offload-budget-gib")
     reserved = jobs * model_reserve + workers * eval_reserve + host_reserve
     remainder = available_gib - reserved
     budget = math.floor(remainder / jobs) if offload_budget is None else float(offload_budget)
-    if budget < 64 or jobs * budget > remainder:
+    if budget < 64 or (mode == "strict" and jobs * budget > remainder):
         raise ValueError(
             f"RAM plan does not fit: available={available_gib:.1f} GiB, "
             f"model/evaluation/host allowances={reserved:.1f} GiB. "
             "Each run needs at least 64 GiB of planned activation-offload capacity. "
             "Check --model-ram-reserve-gib, --eval-ram-per-worker-gib, "
             "--host-reserve-gib and --offload-budget-gib against this machine.")
+    if mode == "runtime" and jobs * budget + host_reserve > available_gib:
+        raise ValueError("Available RAM cannot cover the explicit offload caps and host reserve")
     return {"available_gib": available_gib, "model_reserve_per_run_gib": model_reserve,
             "evaluation_reserve_gib": workers * eval_reserve, "host_reserve_gib": host_reserve,
             "activation_offload_per_run_gib": budget,
-            "unallocated_gib": remainder - jobs * budget,
-            "note": "Planning estimates, not per-process RAM limits; generated programs can use more."}
+            "mode": mode,
+            "estimates_fit": jobs * budget <= remainder,
+            "estimated_shortfall_gib": max(0.0, jobs * budget - remainder),
+            "unallocated_gib": max(0.0, remainder - jobs * budget),
+            "note": ("Static estimates are advisory; resumed trainers retain live RAM admission and "
+                     "allocation retries. This is not proof that peak usage fits."
+                     if mode == "runtime" else
+                     "Planning estimates, not per-process RAM limits; generated programs can use more.")}
 
 
 def gpu_inventory():
@@ -254,6 +269,8 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         select_ahc_problem(tasks)
     if args.service_restarts < 0:
         raise ValueError("--service-restarts must be nonnegative")
+    if args.ram_plan_mode == "runtime" and any(not getattr(args, f"{task}_resume") for task in tasks):
+        raise ValueError("--ram-plan-mode runtime requires --TASK-resume for every selected task")
     if allowed_cpus is None:
         if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
             raise RuntimeError("The suite requires Linux CPU affinity support")
@@ -282,7 +299,8 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                          model_reserve=args.model_ram_reserve_gib,
                          eval_reserve=args.eval_ram_per_worker_gib,
                          host_reserve=args.host_reserve_gib,
-                         offload_budget=args.offload_budget_gib)
+                         offload_budget=args.offload_budget_gib,
+                         mode=args.ram_plan_mode)
     inventory = gpu_inventory() if inventory is None else inventory
     family = "b200" if weighted else "b300"
     suite_id = suite_id or f"{family}-suite-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
