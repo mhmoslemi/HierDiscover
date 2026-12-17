@@ -9,14 +9,20 @@ import time
 def owned_processes(variable, token, *, proc_root=Path("/proc")):
     marker = f"{variable}={token}".encode()
     owned = {}
-    for path in proc_root.glob("[0-9]*/environ"):
-        pid = int(path.parent.name)
+    try:
+        directories = list(proc_root.iterdir())
+    except FileNotFoundError:
+        return owned
+    for directory in directories:
+        if not directory.name.isdecimal():
+            continue
+        pid = int(directory.name)
         if pid == os.getpid():
             continue
         try:
-            if marker not in path.read_bytes().split(b"\0"):
+            if marker not in (directory / "environ").read_bytes().split(b"\0"):
                 continue
-            stat = (path.parent / "stat").read_text()
+            stat = (directory / "stat").read_text()
             name, fields = stat.split("(", 1)[1].rsplit(")", 1)
             state = fields.split()[0]
             # Zombies have already stopped executing; only their parent can

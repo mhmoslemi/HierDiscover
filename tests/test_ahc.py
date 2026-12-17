@@ -219,10 +219,11 @@ def test_presets_validate_and_ahc_settings_can_be_changed():
 
 def test_candidate_count_does_not_multiply_cpu_pool():
     layout = pool_layout(range(64), 140, 2, 160)
-    assert layout == {"workers": 32, "cpu_ids": list(range(64))}
+    assert layout == {"workers": 140, "cpu_ids": list(range(64))}
     assert pool_layout(range(64), 3, 2, 160) == {"workers": 3, "cpu_ids": list(range(6))}
     assert pool_layout(range(63), None, 2, 160)["workers"] == 31
-    assert pool_layout([0], 140, 1, 160) == {"workers": 1, "cpu_ids": [0]}
+    assert pool_layout([0], 140, 1, 160) == {"workers": 140, "cpu_ids": [0]}
+    assert pool_layout(range(224), 280, 1, 1200) == {"workers": 280, "cpu_ids": list(range(224))}
     assert pool_layout(range(64), 3, 4, 160) == {"workers": 3, "cpu_ids": list(range(12))}
     with pytest.raises(ValueError):
         pool_layout([0], 140, 2, 160)
@@ -737,7 +738,7 @@ def test_automatic_ahc_plotting_schedules_both_units(tmp_path, monkeypatch):
 
 def test_explicit_resume_applies_new_budget_and_reference_only(monkeypatch, tmp_path):
     launch_cfg = yaml.safe_load((ROOT / "configs/ahc058.yaml").read_text())
-    monkeypatch.setenv("AVAILABLE_GPUS", "7")
+    monkeypatch.setenv("AVAILABLE_GPUS", "6,7")
     monkeypatch.setenv("TTT_LOCAL_EVAL_CPU_IDS", "0,1,2,3")
     monkeypatch.delenv("TTT_SUPERVISOR_CONFIG_SNAPSHOT", raising=False)
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(256)), raising=False)
@@ -746,12 +747,20 @@ def test_explicit_resume_applies_new_budget_and_reference_only(monkeypatch, tmp_
     monkeypatch.setattr(gpu_runtime, "query_gpu_memory", lambda: {})
     monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(ROOT / "configs/ahc058.yaml")])
     _, saved = configuration.load_config()
-    saved.update(group_size=20, target_print=6500000, learning_rate=1e-5)
+    saved.update(group_size=20, target_print=6500000, learning_rate=1e-5,
+                 budget_s=2, sandbox_timeout_s=530, local_eval_workers=140,
+                 evaluation_backend="shared", evaluation={"local": False, "nibi": [], "vulcan": []})
     snapshot = json.dumps(saved)
     (tmp_path / "config.json").write_text(snapshot)
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--resume", str(tmp_path)])
     resumed, _ = configuration.load_config()
-    assert (resumed.groups_per_step, resumed.group_size) == (12, 60)
+    assert (resumed.groups_per_step, resumed.group_size) == (
+        launch_cfg["groups_per_step"], launch_cfg["group_size"])
+    assert resumed.evaluation_backend == "local" and resumed.available_gpu_ids == "6,7"
+    for field in ("local_eval_workers", "budget_s", "sandbox_timeout_s", "eval_cpus"):
+        assert getattr(resumed, field) == launch_cfg[field]
+    assert pool_layout(range(224), resumed.local_eval_workers, resumed.eval_cpus,
+                       resumed.groups_per_step * resumed.group_size)["workers"] == launch_cfg["local_eval_workers"]
     assert resumed.target_print == launch_cfg["target_print"] == REFERENCE_MEAN
     assert resumed.target == 6500000 and resumed.learning_rate == 1e-5
     assert resumed.rollout_prompt_revision == saved["rollout_prompt_revision"]

@@ -50,6 +50,19 @@ AVAILABLE_GPUS=6,7 bash run-commands/ahc039/hinge.sh
 AVAILABLE_GPUS=6,7 bash run-commands/ahc058/hinge.sh
 ```
 
+To resume AHC058 alone on GPUs 6 and 7 using the current YAML:
+
+```sh
+AVAILABLE_GPUS=6,7 TTT_CONFIG=configs/ahc058.yaml \
+sh run-commands/ahc058/hinge.sh \
+    --resume runs/ahc058-hinge-1217-0849-triout106 --evaluation-backend local
+```
+
+This uses the standalone evaluator, without the paired suite's RAM planner or
+three-candidate admission limit. `local_eval_workers` is the exact configured
+candidate-worker count; Ray case tasks still share the available evaluation CPUs.
+The current YAML supplies rollout counts, evaluation budgets, and workers on resume.
+
 The ordinary YAML/CLI controls for training, generation, parent selection,
 `--local-eval-workers`, `--eval-python`, and `--resume` still apply. The default
 presets use `context_short: true` (32768 total context, 26000 first-phase tokens).
@@ -84,8 +97,8 @@ and the shared AC queue are rejected rather than silently using a wrong interpre
 - `sandbox_timeout_s` is an independently configurable whole-candidate watchdog.
   Upstream's outer wait is 8000 seconds; its `eval_timeout=530` is ignored.
   Our watchdog also cleans up owned processes, even when set below 60 seconds.
-- `local_eval_workers` caps concurrent candidates, further limited by the
-  available CPU groups of size `eval_cpus`. Their 150-case jobs share one
+- `local_eval_workers` sets candidate concurrency directly, without clamping
+  it to the available CPU count. Their 150-case jobs share one
   Ray cluster bounded by available evaluation CPUs, with `eval_cpus` reserved per
   case (upstream: 2). `reward_workers` is accepted for shared-config compatibility;
   `local_eval_workers` controls AHC candidate concurrency. The pool never multiplies

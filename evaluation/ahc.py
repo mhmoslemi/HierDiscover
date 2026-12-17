@@ -23,11 +23,12 @@ def pool_layout(cpu_ids, local_eval_workers, eval_cpus, rollout_count):
         raise ValueError("AHC eval_cpus must be a positive integer")
     if len(ids) < eval_cpus:
         raise ValueError(f"AHC eval_cpus={eval_cpus} exceeds the {len(ids)} available logical CPUs")
-    workers = min(int(local_eval_workers or len(ids) // eval_cpus), len(ids) // eval_cpus, int(rollout_count))
+    workers = (int(local_eval_workers) if local_eval_workers is not None
+               else min(len(ids) // eval_cpus, int(rollout_count)))
     if workers < 1:
         raise ValueError("AHC needs at least one candidate worker")
-    # Workers retain their candidate-level meaning. Ray case tasks share these
-    # CPUs; there is no independent 150-way pool for every candidate.
+    # Honor the configured candidate count independently of CPU capacity.
+    # Ray case tasks share the available CPUs across all candidates.
     return {"workers": workers, "cpu_ids": ids[:workers * eval_cpus]}
 
 

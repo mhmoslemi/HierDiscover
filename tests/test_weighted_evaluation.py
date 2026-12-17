@@ -110,6 +110,34 @@ def test_cleanup_matches_live_owner_and_ignores_zombies(tmp_path):
         910001: "worker (case), state=D"}
 
 
+def test_cleanup_skips_disappearing_process_and_still_finds_live_owner(tmp_path, monkeypatch):
+    from evaluation.ahc_processes import owned_processes
+
+    for pid in (486904, 910001):
+        directory = tmp_path / str(pid)
+        directory.mkdir()
+        (directory / "environ").write_bytes(b"TTT_AHC_JOB_TOKEN=candidate\0")
+        (directory / "stat").write_text(f"{pid} (case worker) S 1 1 1")
+    (tmp_path / "self").mkdir()
+    vanished = tmp_path / "486904" / "environ"
+    original_stat, original_read = Path.stat, Path.read_bytes
+
+    def stat(path, *args, **kwargs):
+        if path == vanished:
+            raise ProcessLookupError(3, "No such process", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    def read(path):
+        if path == vanished:
+            raise ProcessLookupError(3, "No such process", str(path))
+        return original_read(path)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    assert owned_processes("TTT_AHC_JOB_TOKEN", "candidate", proc_root=tmp_path) == {
+        910001: "case worker, state=S"}
+
+
 def test_completed_ahc_keeps_cpu_until_delayed_descendant_exits(queues, monkeypatch):
     from evaluation import ahc_processes
 
