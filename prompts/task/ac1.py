@@ -1,7 +1,7 @@
-"""AC1 search task in the TTT-Discover prompt format."""
+"""Upstream TTT-Discover task for AC1."""
 
 
-TARGET = 1.5027
+TARGET = 1.5030
 
 
 TASK_PROMPT = '''Act as an expert software developer and inequality specialist specializing in creating step functions with certain properties.
@@ -12,9 +12,9 @@ Your task is to generate the sequence of non-negative heights of a step function
 
 {literature}
 
-Your task is to write a search function that searches for the best sequence of coefficients. Your function has {budget_s:g} seconds to return the best sequence it found. Check elapsed time during the search and retain the best candidate so you can return it before the deadline.
+Your task is to write a search function that searches for the best sequence of coefficients. Your function will have 1000 seconds to run, and after that it has to have returned the best sequence it found. If after 1000 seconds it has not returned anything, it will be terminated with negative infinity points. All numbers in your sequence have to be positive or zero. Larger sequences with 1000s of items often have better attack surface, but too large sequences with 100s of thousands of items may be too slow to search.
 
-You may code up any search method you want. The evaluate_sequence() function is already available and determines the final score. You may use a mathematically equivalent FFT-based objective and gradients internally to make the search faster. Use float64 for numerical optimization and compare candidates using the unsmoothed score.
+You may code up any search method you want, and you are allowed to call the evaluate_sequence() function as many times as you want. You have access to it, you don't need to code up the evaluate_sequence() function.
 
 {state_ctx}
 
@@ -27,9 +27,8 @@ Unless you make a meaningful improvement, you will not be rewarded.
 
 Rules:
 - You must define the `propose_candidate` function as this is what will be invoked.
-- Return a nonempty Python list of at most {max_points:,} finite, nonnegative heights. The evaluator clips heights above 1000; if necessary, rescale all heights together before returning them. Uniform positive rescaling preserves the score.
 - You can use scientific libraries like scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math.
-- You can use up to {max_cpus} CPUs.
+- You can use up to 2 CPUs.
 - Make all helper functions top level and have no closures from function nesting. Don't use any lambda functions.
 - No filesystem or network IO.
 - Do not import evaluate_sequence yourself. Assume it will already be imported and can be directly invoked.
@@ -90,4 +89,7 @@ def evaluate_sequence(sequence: list[float]) -> float:
 ```'''
 
 
-LITERATURE = """Useful approaches in the literature include FFT-based minimax optimization and linear programming on the convolution constraints that are close to binding. One approach minimizes a smooth approximation to the largest normalized autoconvolution value with L-BFGS-B, then progressively sharpens that approximation. Perturbations, mass transfers, and restarts can explore different constructions. Repeating every height an equal number of times preserves the represented step function and permits refinement at higher resolution. These are suggestions; you are encouraged to explore other methods."""
+LITERATURE = r"""A previous state of the art used the following approach. You can use it as inspiration, but you are not required to use it, and you are encouraged to explore.
+```latex
+Starting from a nonnegative step function $f=(a_0,\dots,a_{n-1})$ normalized so that $\sum_j a_j=\sqrt{2n}$, set $M=\|f*f\|_\infty$. Next compute $g_0=(b_0,\dots,b_{n-1})$ by solving a linear program, i.e.\ maximizing $\sum_j b_j$ subject to $b_j\ge0$ and $\|f*g_0\|_\infty\le M$; as is standard, the optimum is attained at an extreme point determined by an active set of binding inequalities, here corresponding to important constraints where the convolution bound $(f*g_0)(x)\le M$ is tight and limiting. Rescale $g_0$ to match the normalization, $g=\frac{\sqrt{2n}}{\sum_j b_j}g_0$, and update $f\leftarrow (1-t)f+t g$ for a small $t>0$. Repeating this step produces a sequence with nonincreasing $\|f*f\|_\infty$, and the iteration is continued until it stabilizes.
+```"""
