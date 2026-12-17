@@ -74,6 +74,40 @@ and reap old candidate processes before reusing their CPUs. Automatic trainer
 restarts retain the launch snapshot; later YAML edits apply on the next explicit
 launch. A task failure does not stop the other task.
 
+For the Erdős/AHC058 runs started at 08:49 on December 17, stop the existing suite,
+then launch with the current YAMLs:
+
+```sh
+sh run-commands/resume-erdos-ahc058-b200.sh --dry-run
+sh run-commands/resume-erdos-ahc058-b200.sh
+```
+
+Ordinary resume restores each latest training checkpoint and regenerates its
+unfinished step, backing up the old partial work. YAML `groups_per_step`,
+`group_size`, and `context_short` apply on this explicit launch. Other training
+settings can remain checkpoint-controlled; resume does not replace the entire
+saved configuration with the YAML. The shared evaluator retains its 200-CPU budget.
+
+AHC messages display both the average and sum over the 150 public cases. Search
+and rewards retain their existing average units. Step summaries and `result.txt`
+also record `step_best_sum_score` and `best_seen_sum_score`; resume adds those
+fields to older completed steps. Automatic plotting writes `best_so_far.pdf`
+(average) and `best_so_far_sum.pdf` (total), including existing history. Both
+plots use valid candidates and scale the display target consistently. To plot
+an existing run without evaluating its candidates again:
+
+```sh
+python3 -m analysis.plot_erdos_best_curve runs/AHC058_RUN --ahc-score sum
+```
+
+AHC058's display reference is TTT's published best total of **848,414,228**
+(mean **5,656,094.8533333335**). The prompt target stays at 6,500,000. Explicit
+resume applies YAML `target_print`, and plots read the latest logged reference.
+The AHC plot's upper limit is that reference until the run exceeds it; better
+scores expand the axis automatically.
+For an older local copy that has not resumed, pass
+`--target-print 5656094.8533333335` when redrawing either plot.
+
 Cleanup allows up to 10 seconds for killed native/Ray processes to exit and
 retains their CPUs until then. A stuck process is reported with its PID and
 state. Clients retain pending requests through a broker failure and allow the

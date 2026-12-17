@@ -3,6 +3,7 @@
 import ast
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,11 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from analysis.plot_erdos_best_curve import _display_target, config_caption, plot_best_curve
 from config_validation import validate_problem_config
+from evaluation.ahc_reporting import format_score, step_totals, total_from_mean
+from experiment_io import StepPlotter, append_step_result, save_step_summary
+from runtime import configuration, gpu_runtime
 from evaluation.ahc import AHCEvaluator, pool_layout, record_identity
 from evaluation.ahc_assets import COMPILE_COMMAND, ROOT, SOURCE, verify_cache, verify_sources
 from evaluation.shared_service import receive, send
@@ -160,9 +165,13 @@ def test_reward_and_partial_failures_match_official_evaluator(monkeypatch, probl
                         {"BaseRewardEvaluator": object, "run_ale_bench_task": run, "CPUS_PER_TASK": 2})
     expected = namespace["AhcRewardEvaluator"](problem_type=problem, log_dir="unused").get_reward("int main(){}", None)
     actual = get_problem(problem, load_config(problem)).score({"case_results": cases}, "ignore diagnostics")
-    assert (actual.reward, actual.raw_score, actual.valid, actual.msg, actual.stdout, actual.construction) == (
+    assert (actual.reward, actual.raw_score, actual.valid, actual.stdout, actual.construction) == (
         expected["reward"], expected["raw_score"], bool(expected["correctness"]),
-        expected["msg"], expected["stdout"], expected["result_construction"])
+        expected["stdout"], expected["result_construction"])
+    assert actual.msg.startswith(expected["msg"] + "; avg=")
+    assert actual.metrics["ahc_case_count"] == 150
+    assert actual.metrics["ahc_sum_score"] == accepted * 3000
+    assert f"sum={accepted * 3000:,}" in actual.msg
     assert calls == [{"problem_id": problem, "lite_version": False, "log_dir": "unused", "num_cpus_per_task": 2}]
     if accepted == 149:
         assert actual.reward > 0 and not actual.valid
@@ -630,3 +639,120 @@ def test_real_linux_compiler_and_150_cases(name):
     assert result.raw_score >= 0
     bad = problem.compute_reward("```cpp\nint main(){ invalid syntax }\n```", ParentContext(), 8000)
     assert not bad.valid and bad.reward == 0 and bad.failure_kind == "code"
+
+
+BEST_MEAN = 5183159.093333334
+BEST_SUM = 777473864
+REFERENCE_MEAN = 848414228 / 150
+
+
+def test_sum_and_live_message_preserve_valid_mean_score():
+    assert total_from_mean(BEST_MEAN) == BEST_SUM
+    assert "sum=777,473,864" in format_score(BEST_MEAN)
+    assert total_from_mean(None) is None
+    assert total_from_mean(float("nan")) is None
+    tree = ast.parse((ROOT / "orchestrator.py").read_text())
+    node = next(node for node in tree.body if getattr(node, "name", "") == "_advance_live_best_raw")
+    namespace = {"math": math}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "orchestrator.py", "exec"), namespace)
+    advance = namespace["_advance_live_best_raw"]
+    problem = SimpleNamespace(name="ahc058", maximize=True, metric_name="performance")
+    value, message = advance(SimpleNamespace(valid=True, raw_score=BEST_MEAN), None, problem)
+    assert value == BEST_MEAN
+    assert "avg=5,183,159.093333334" in message and "sum=777,473,864" in message
+    assert advance(SimpleNamespace(valid=False, raw_score=9e9), value, problem) == (value, None)
+    assert advance(SimpleNamespace(valid=True, raw_score=1), value, problem) == (value, None)
+
+
+def test_result_backfill_preserves_history_and_is_idempotent(tmp_path):
+    summary = {"result_metric_name": "performance", "result_maximize": True,
+               "step_best_raw_score": BEST_MEAN, "best_seen_raw_score": BEST_MEAN,
+               "step_best_reward": BEST_MEAN / 3e6, "best_seen_reward": BEST_MEAN / 3e6,
+               "best_seen_step": 3, "completed": True}
+    path = append_step_result(tmp_path, 2, summary)
+    append_step_result(tmp_path, 3, summary)
+    original_lines = path.read_text().splitlines()
+    summary.update(step_totals(summary))
+    save_step_summary(tmp_path, 3, summary)
+    append_step_result(tmp_path, 3, summary, replace_existing=True)
+    once = path.read_bytes()
+    append_step_result(tmp_path, 3, summary, replace_existing=True)
+    assert path.read_bytes() == once
+    lines = path.read_text().splitlines()
+    assert len(lines) == 2 and lines[0] == original_lines[0]
+    assert lines[1].startswith(original_lines[1] + "\t")
+    assert "best_seen_sum_score=777473864" in lines[1]
+    saved = json.loads((tmp_path / "step03/step03.summary.json").read_text())
+    assert saved["completed"] and saved["best_seen_raw_score"] == BEST_MEAN
+
+
+@pytest.mark.parametrize("units,filename", [("mean", "best_so_far.pdf"), ("sum", "best_so_far_sum.pdf")])
+def test_plot_uses_valid_history_and_latest_resumed_reference(tmp_path, monkeypatch, units, filename):
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+
+    config = {"problem": "ahc058", "target": 6500000, "target_print": 6500000,
+              "groups_per_step": 12, "group_size": 20}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "setting.log").write_text(
+        f"Print/SOTA target: 6500000\nPrint/SOTA target: {REFERENCE_MEAN}\n")
+    for step, score, valid in ((0, 4e6, True), (1, BEST_MEAN, True), (2, 9e9, False), (3, 7e6, True)):
+        folder = tmp_path / f"step{step:02d}"
+        folder.mkdir()
+        (folder / f"step{step:02d}_group0_rollout0.meta.json").write_text(json.dumps(
+            {"step": step, "raw_score": score, "valid": valid}))
+        (folder / f"step{step:02d}.parents.json").write_text(json.dumps(
+            {"rollout_config": {"groups_per_step": 12, "group_size": 60 if step >= 2 else 20}}))
+    saved_figures = []
+    original = Figure.savefig
+
+    def capture(self, *args, **kwargs):
+        saved_figures.append(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", capture)
+    assert _display_target(config, tmp_path) == REFERENCE_MEAN
+    result = plot_best_curve(tmp_path, max_step=2, ahc_score=units)
+    assert result.name == filename and result.read_bytes().startswith(b"%PDF")
+    axis = saved_figures[-1].axes[0]
+    expected = [600000000, BEST_SUM, BEST_SUM] if units == "sum" else [4e6, BEST_MEAN, BEST_MEAN]
+    assert list(axis.lines[0].get_ydata()) == expected
+    reference = 848414228 if units == "sum" else REFERENCE_MEAN
+    assert list(axis.lines[2].get_ydata()) == [reference, reference]
+    assert axis.get_ylim()[1] == reference
+    assert "12 groups × 60" in config_caption(tmp_path, 2, "score", True, max_step=2)
+    assert "12 groups × 20" in config_caption(tmp_path, 2, "score", True, max_step=1)
+
+
+def test_automatic_ahc_plotting_schedules_both_units(tmp_path, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(StepPlotter, "_refresh", lambda self, step, scripts: scheduled.append((step, scripts)))
+    plotter = StepPlotter(tmp_path, "ahc058")
+    plotter.submit(4)
+    plotter.close()
+    assert scheduled == [(4, [("analysis.plot_erdos_best_curve", []),
+                             ("analysis.plot_erdos_best_curve", ["--ahc-score", "sum"]),
+                             ("analysis.plot_parent_tree", [])])]
+
+
+def test_explicit_resume_applies_new_budget_and_reference_only(monkeypatch, tmp_path):
+    launch_cfg = yaml.safe_load((ROOT / "configs/ahc058.yaml").read_text())
+    monkeypatch.setenv("AVAILABLE_GPUS", "7")
+    monkeypatch.setenv("TTT_LOCAL_EVAL_CPU_IDS", "0,1,2,3")
+    monkeypatch.delenv("TTT_SUPERVISOR_CONFIG_SNAPSHOT", raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(256)), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda *args: None, raising=False)
+    monkeypatch.setattr(configuration, "generation_cpu_ids", lambda *args, **kwargs: [])
+    monkeypatch.setattr(gpu_runtime, "query_gpu_memory", lambda: {})
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(ROOT / "configs/ahc058.yaml")])
+    _, saved = configuration.load_config()
+    saved.update(group_size=20, target_print=6500000, learning_rate=1e-5)
+    snapshot = json.dumps(saved)
+    (tmp_path / "config.json").write_text(snapshot)
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--resume", str(tmp_path)])
+    resumed, _ = configuration.load_config()
+    assert (resumed.groups_per_step, resumed.group_size) == (12, 60)
+    assert resumed.target_print == launch_cfg["target_print"] == REFERENCE_MEAN
+    assert resumed.target == 6500000 and resumed.learning_rate == 1e-5
+    assert resumed.rollout_prompt_revision == saved["rollout_prompt_revision"]
+    assert (tmp_path / "config.json").read_text() == snapshot

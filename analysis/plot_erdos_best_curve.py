@@ -14,6 +14,8 @@ import math
 import re
 from pathlib import Path
 
+from config_validation import AHC_PROBLEMS
+from evaluation.ahc_reporting import PUBLIC_CASE_COUNT, total_from_mean
 
 # Match the numeric part of folder names such as "step03".
 _STEP_RE = re.compile(r"step(\d+)")
@@ -111,16 +113,16 @@ def _run_info(run_dir):
 def _display_target(config, run_dir=None):
     """Return the display/SOTA target without changing the prompt target.
 
-    Older run snapshots may predate ``target_print`` even when a later resume
-    used it. In that case, recover the run-specific value recorded in
-    ``setting.log`` before falling back to the prompt target.
+    AHC resumes may change the display reference, so prefer their latest
+    logged value over the immutable starting configuration. Other older run
+    snapshots may omit ``target_print``; their log supplies the fallback.
     """
     if (config.get("problem") in {"denoising", "single_cell", "single_cell_analysis", "scrna"}
             and config.get("dataset", "ttt") == "ttt"):
         from prompts.task.denoising import TARGET
         return TARGET
     target = _finite_float(config.get("target_print"))
-    if target is None and run_dir is not None:
+    if run_dir is not None and (target is None or config.get("problem") in AHC_PROBLEMS):
         setting_log = Path(run_dir) / "setting.log"
         try:
             matches = _PRINT_TARGET_RE.findall(setting_log.read_text(
@@ -128,8 +130,9 @@ def _display_target(config, run_dir=None):
         except OSError:
             matches = []
         for value in reversed(matches):
-            target = _finite_float(value)
-            if target is not None:
+            logged_target = _finite_float(value)
+            if logged_target is not None:
+                target = logged_target
                 break
     if target is None:
         target = _finite_float(config.get("target"))
@@ -388,7 +391,7 @@ def place_labels(fig, ax, annotations, direction="up", pad=3.0):
     fig.canvas.draw()
 
 
-def config_caption(run_dir, valid_count, metric_name, maximize):
+def config_caption(run_dir, valid_count, metric_name, maximize, max_step=None):
     """Compact subtitle containing the settings that define this run."""
     # Reload the config values used in the subtitle.
     config_path = Path(run_dir) / "config.json"
@@ -400,22 +403,42 @@ def config_caption(run_dir, valid_count, metric_name, maximize):
     groups = config.get("groups_per_step", "?")
     size = config.get("group_size", "?")
     problem = config.get("problem", "unknown")
+    if problem in AHC_PROBLEMS:
+        for path in sorted(Path(run_dir).glob("step*/step*.parents.json"), reverse=True):
+            try:
+                step = _step_number({}, path)
+                if step is None or (max_step is not None and step > max_step):
+                    continue
+                rollout = json.loads(path.read_text())["rollout_config"]
+                groups, size = rollout["groups_per_step"], rollout["group_size"]
+                break
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
 
     # Combine the main run settings into one line.
-    return (f"{problem} · {metric_name} · {model} · {groups} groups × {size} "
+    budget_label = "latest: " if problem in AHC_PROBLEMS else ""
+    return (f"{problem} · {metric_name} · {model} · {budget_label}{groups} groups × {size} "
             f"rollouts · {valid_count:,} valid rollouts")
 
 
 def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
-                    max_step=None):
+                    max_step=None, ahc_score="mean", target_print=None):
     """Load a run and save its best-so-far curve as a PDF."""
     # Load the problem settings and score history.
     run_dir = Path(run_dir)
     config, problem, metric_name, maximize = _run_info(run_dir)
+    if ahc_score not in {"mean", "sum"}:
+        raise ValueError("ahc_score must be mean or sum")
+    if ahc_score == "sum" and problem not in AHC_PROBLEMS:
+        raise ValueError("--ahc-score sum requires an AHC run")
     steps, cumulative, per_step, valid_count, reporting = _load_best_curve(
         run_dir, max_step=max_step)
     if not any(math.isfinite(value) for value in cumulative):
         raise ValueError("no complete best-candidate measurements to plot")
+    if ahc_score == "sum":
+        cumulative = [total_from_mean(value) if math.isfinite(value) else value for value in cumulative]
+        per_step = [total_from_mean(value) if math.isfinite(value) else value for value in per_step]
+        metric_name = f"total public-case score ({PUBLIC_CASE_COUNT} cases)"
 
     # Import plotting dependencies only when a plot is requested.
     try:
@@ -423,7 +446,7 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         from matplotlib.lines import Line2D
-        from matplotlib.ticker import FormatStrFormatter, MaxNLocator
+        from matplotlib.ticker import FormatStrFormatter, MaxNLocator, StrMethodFormatter
     except ImportError as exc:
         raise ValueError(
             "matplotlib is required to render the plot; install it with "
@@ -501,14 +524,19 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     # Plot the problem's display-only SOTA threshold when configured. Fall
     # back to the prompt target for older run directories. Never hard-code an
     # Erdos value here: this renderer is shared by Erdos, AC1, and AC2.
-    target = _display_target(config, run_dir)
+    target = (_display_target(config, run_dir) if target_print is None
+              else _finite_float(target_print))
+    if ahc_score == "sum":
+        target = total_from_mean(target)
 
     # Draw the target as a dashed horizontal reference line.
     if target is not None:
         ax.axhline(target, color=INK_MUTED, linewidth=1.2,
                    linestyle=(0, (5, 4)), zorder=2)
-        ax.text(steps[0] + 0.15, target, f"target  {target:.9f}",
-                va="bottom", ha="left", fontsize=9, color=INK_SOFT, zorder=3)
+        target_label = f"{target:,.0f}" if ahc_score == "sum" else f"{target:.9f}"
+        ax.text(steps[0] + 0.15, target, f"target  {target_label}",
+                va="top" if problem in AHC_PROBLEMS else "bottom",
+                ha="left", fontsize=9, color=INK_SOFT, zorder=3)
 
     # Mark meaningful improvements and create labels for selected points.
     annotations = []
@@ -523,7 +551,7 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
         if order != 0 and order % 3 != 0 and index != final_index:
             continue
         label = (f"{y:.3f} ± {reporting[index]['best_seen']['std_us']:.3f}"
-                 if reporting is not None else f"{y:.9f}")
+                 if reporting is not None else f"{y:,.0f}" if ahc_score == "sum" else f"{y:.9f}")
         annotation = ax.annotate(
             label, xy=(x, y), xycoords="data",
             xytext=(7, 12), textcoords="offset points",
@@ -543,11 +571,15 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     
     low, high = min(values_for_limits), max(values_for_limits)
     span = max(high - low, 1e-5)
-    ax.set_ylim(low - 0.09 * span, high + 0.18 * span)
+    ceiling = high + 0.18 * span
+    if problem in AHC_PROBLEMS and target is not None and target >= max(ys):
+        ceiling = target
+    ax.set_ylim(low - 0.09 * span, ceiling)
     # ax.set_ylim(0.38085, high + 0.18 * span)
     ax.set_xlim(min(steps) - 0.6, max(steps) + 0.6)
     ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=12))
-    ax.yaxis.set_major_formatter(FormatStrFormatter("%.6f"))
+    ax.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}") if ahc_score == "sum"
+                                else FormatStrFormatter("%.6f"))
 
     # Add axis labels and the run summary above the chart.
     ax.set_xlabel("training step", fontsize=10.5, color=INK, labelpad=8)
@@ -559,7 +591,7 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     # fig.suptitle(title or f"{problem}: best-so-far score vs. training step",
                 #  x=0.075, ha="left", y=0.95, fontsize=14,
                 #  color=INK, fontweight="bold")
-    caption = config_caption(run_dir, valid_count, metric_name, maximize)
+    caption = config_caption(run_dir, valid_count, metric_name, maximize, max_step=max_step)
     if reporting is not None and not math.isfinite(cumulative[-1]):
         caption += " · latest best: reporting unavailable"
     fig.text(0.075, 0.86, caption,
@@ -583,7 +615,8 @@ def plot_best_curve(run_dir, output=None, title=None, min_label_delta=1e-5,
     # Reposition annotations after every label has been created.
     place_labels(fig, ax, annotations)
 
-    pdf_path = Path(output).with_suffix(".pdf") if output else run_dir / "best_so_far.pdf"
+    default_name = "best_so_far_sum.pdf" if ahc_score == "sum" else "best_so_far.pdf"
+    pdf_path = Path(output).with_suffix(".pdf") if output else run_dir / default_name
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
 
     fig.savefig(pdf_path, bbox_inches="tight", transparent=True)
@@ -612,13 +645,18 @@ def main():
                         help="minimum score change to mark as an improvement")
     parser.add_argument("--max-step", type=int, default=None,
                         help="plot only through this step")
+    parser.add_argument("--ahc-score", choices=("mean", "sum"), default="mean",
+                        help="AHC display units; sum writes best_so_far_sum.pdf by default.")
+    parser.add_argument("--target-print", type=float, default=None,
+                        help="override the display reference in raw/mean score units")
     args = parser.parse_args()
 
     # Generate the plot and present input/data errors through argparse.
     try:
         plot_best_curve(args.run_dir, output=args.out, title=args.title,
                         min_label_delta=args.min_label_delta,
-                        max_step=args.max_step)
+                        max_step=args.max_step, ahc_score=args.ahc_score,
+                        target_print=args.target_print)
     except ValueError as exc:
         parser.error(str(exc))
 

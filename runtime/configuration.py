@@ -468,6 +468,9 @@ def load_config():
         for key in ROLLOUT_CONFIG_KEYS:
             if key in ydict and not args.finish_pending_step:
                 merged[key] = ydict[key]
+        # AHC's display reference can change without altering its prompt or reward.
+        if merged.get("problem") in {"ahc039", "ahc058"} and "target_print" in ydict:
+            merged["target_print"] = ydict["target_print"]
         # Evaluation resources follow the current launch, including on resume.
         for key in ("budget_s", "sandbox_timeout_s", "eval_cpus", "kernel_python"):
             if key in ydict and (not args.finish_pending_step or args.resume_pending_evaluations):

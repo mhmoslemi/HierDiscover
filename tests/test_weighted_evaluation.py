@@ -543,6 +543,21 @@ def test_b200_ahc058_resume_and_problem_validation(tmp_path):
         simulated_plan(["--tasks", "erdos,ahc039,ahc058", "--cpu-budget", "200"])
 
 
+def test_named_b200_resume_wrapper_keeps_resources(tmp_path):
+    interpreter = tmp_path / "capture-python"
+    interpreter.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    interpreter.chmod(0o755)
+    captured = subprocess.run(
+        ["sh", str(ROOT / "run-commands/resume-erdos-ahc058-b200.sh"), "--dry-run"],
+        env={**os.environ, "PYTHON": str(interpreter)}, cwd=tmp_path,
+        check=True, capture_output=True, text=True).stdout.splitlines()
+    args = parser().parse_args(captured[2:])
+    assert args.erdos_resume == "runs/erdos-hinge-1217-0849-triout104"
+    assert args.ahc058_resume == "runs/ahc058-hinge-1217-0849-triout106"
+    assert args.cpu_budget == 200 and args.erdos_gpus == "6" and args.ahc058_gpus == "7"
+    assert args.dry_run
+
+
 def test_b300_pair_mode_still_uses_56_workers_and_112_cpus():
     plan = simulated_plan(["--tasks", "ac1,ac2", "--workers", "56"])
     assert plan["evaluator"]["mode"] == "pairs"

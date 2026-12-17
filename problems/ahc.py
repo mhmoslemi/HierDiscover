@@ -3,6 +3,7 @@
 from collections import Counter
 import math
 
+from evaluation.ahc_reporting import PUBLIC_CASE_COUNT, format_score
 from generation.output_validation import ttt_cpp_program
 from problems.base import ParentContext, Problem, RewardResult, SeedState
 from prompts.task.ahc import TARGETS, question
@@ -45,11 +46,12 @@ class AHC(Problem):
             kind = "code" if msg.startswith("Invalid code:") else "infrastructure"
             return RewardResult(reward=self.fail_score, raw_score=0.0, msg=msg, failure_kind=kind)
         cases = output["case_results"]
-        if len(cases) != 150:
-            raise RuntimeError(f"AHC requires 150 results, received {len(cases)}")
+        if len(cases) != PUBLIC_CASE_COUNT:
+            raise RuntimeError(f"AHC requires {PUBLIC_CASE_COUNT} results, received {len(cases)}")
         statuses = Counter(case["judge_result"] for case in cases)
         accepted = statuses["ACCEPTED"]
-        raw = sum(float(case.get("absolute_score", 0.0)) for case in cases) / len(cases)
+        total = sum(float(case.get("absolute_score", 0.0)) for case in cases)
+        raw = total / len(cases)
         if not math.isfinite(raw):
             raise RuntimeError("AHC evaluator returned a non-finite score")
         valid = accepted == len(cases)
@@ -60,9 +62,10 @@ class AHC(Problem):
         return RewardResult(
             reward=raw / self.divisor if valid or raw else self.fail_score, raw_score=raw, valid=valid,
             msg=(f"Evaluated on {len(cases)} public test cases. "
-                 f"Passed: {accepted}/{len(cases)}. Raw_score: {raw:.4f}"),
+                 f"Passed: {accepted}/{len(cases)}. Raw_score: {raw:.4f}; {format_score(raw)}"),
             construction=[], stdout="", failure_kind=kind,
             metrics={"ahc_case_results": cases, "ahc_status_counts": dict(statuses),
+                     "ahc_case_count": len(cases), "ahc_sum_score": round(total),
                      "ahc_evaluator": output.get("identity", {})},
         )
 

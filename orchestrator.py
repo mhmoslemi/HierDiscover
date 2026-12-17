@@ -323,6 +323,9 @@ def _advance_live_best_raw(result, current, problem):
     if current is not None and not (
             value > current if problem.maximize else value < current):
         return current, None
+    if problem.name in {"ahc039", "ahc058"}:
+        from evaluation.ahc_reporting import format_score
+        return value, f"best {problem.metric_name}: {format_score(value)}"
     return value, f"best {problem.metric_name}: {value:.9f}"
 
 
@@ -1122,6 +1125,9 @@ def _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value):
             f"{best_value:.9f} ({direction}; "
             f"reward={float(best_raw.value):.9f}, found step={best_raw.timestep})"
         )
+        if problem.name in {"ahc039", "ahc058"}:
+            from evaluation.ahc_reporting import format_score
+            message += f" | {format_score(best_value)}"
         if beats_target:
             margin = (best_value - target if problem.maximize else target - best_value)
             if cfg.problem == "denoising":
@@ -2130,6 +2136,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         "code_valid_fraction": float(code_valid_fraction),
         **evaluation_stats,
     }
+    if problem.name in {"ahc039", "ahc058"}:
+        from evaluation.ahc_reporting import step_totals
+        step_stats.update(step_totals(step_stats))
     if trimul_report is not None:
         step_stats["trimul_reporting"] = trimul_report
         step_stats["trimul_reporting_seconds"] = isolated_batch.get("reporting_seconds", 0.0)
@@ -2175,6 +2184,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     best = (sampler.best_raw_state(maximize=bool(problem.maximize)) or sampler.best_state())
     if best is not None:
         raw = f" raw={best.raw_score:.9f}" if best.raw_score is not None else ""
+        if problem.name in {"ahc039", "ahc058"}:
+            from evaluation.ahc_reporting import format_score
+            raw = f" {format_score(best.raw_score)}"
         print(f"[step {step_idx}] best so far: value={best.value:.9f}{raw}  "
               f"(step total {time.time() - step_t0:.1f}s, "
               f"archive={sampler.archive_size()})")
@@ -3022,10 +3034,19 @@ def _main(trainer_startup, run_resources):
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             continue
         if "result_metric_name" in completed_summary:
-            append_step_result(exp_dir, completed_step, completed_summary)
+            ahc = cfg.problem in {"ahc039", "ahc058"}
+            if ahc:
+                from evaluation.ahc_reporting import step_totals
+                totals = step_totals(completed_summary)
+                if any(completed_summary.get(key) != value for key, value in totals.items()):
+                    completed_summary.update(totals)
+                    save_step_summary(exp_dir, completed_step, completed_summary)
+            append_step_result(exp_dir, completed_step, completed_summary, replace_existing=ahc)
         cumulative_training_seconds += float(completed_summary.get("training_seconds", 0.0) or 0.0)
     if cumulative_training_seconds:
         print(f'[resume] prior cumulative training time: {cumulative_training_seconds:.1f}s')
+    if start_step > 0 and cfg.problem in {"ahc039", "ahc058"}:
+        step_plotter.submit(start_step - 1)
     generation_restart_reason = None
     evaluation_handoff = None
     active_step = None
@@ -3197,6 +3218,9 @@ def _main(trainer_startup, run_resources):
     if best is not None:
         raw = f"  (raw {getattr(problem, 'metric_name', 'metric')} = {best.raw_score:.9f})" \
             if best.raw_score is not None else ""
+        if problem.name in {"ahc039", "ahc058"}:
+            from evaluation.ahc_reporting import format_score
+            raw = f"  ({format_score(best.raw_score)})"
         print(f"Best reward (higher=better): {best.value:.9f}{raw}")
         print(f"Found at step:     {best.timestep}")
         best_code = best.code

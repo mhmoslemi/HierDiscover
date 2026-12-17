@@ -181,6 +181,8 @@ class StepPlotter:
     def submit(self, step):
         scripts = [("analysis.plot_erdos_best_curve", []),
                    ("analysis.plot_parent_tree", [])]
+        if self.problem in {"ahc039", "ahc058"}:
+            scripts.insert(1, ("analysis.plot_erdos_best_curve", ["--ahc-score", "sum"]))
         if self.problem in {"erdos", "erdos_min_overlap", "erdos_minimum_overlap"}:
             scripts.insert(0, ("analysis.plot_erdos", ["--saved-only"]))
         elif self.problem in {"ac1", "ac2"}:
@@ -526,15 +528,16 @@ def load_best_state_snapshot(exp_dir: Path, max_step=None):
     return payload
 
 
-def append_step_result(exp_dir: Path, step: int, summary: dict):
+def append_step_result(exp_dir: Path, step: int, summary: dict, *, replace_existing=False):
     """Append one idempotent per-step result line to the run-level log."""
     step = int(step)
     path = Path(exp_dir) / "result.txt"
     marker = f"step={step:04d}\t"
+    existing = []
     if path.is_file():
         try:
-            if any(line.startswith(marker)
-                   for line in path.read_text(errors="replace").splitlines()):
+            existing = path.read_text(errors="replace").splitlines(keepends=True)
+            if not replace_existing and any(line.startswith(marker) for line in existing):
                 return path
         except OSError:
             pass
@@ -563,6 +566,11 @@ def append_step_result(exp_dir: Path, step: int, summary: dict):
         f"best_seen_raw={run_raw}\tbest_seen_reward={run_reward}\t"
         f"best_seen_found_step={found_step}"
     )
+    if "ahc_case_count" in summary:
+        line += f"\tahc_case_count={summary['ahc_case_count']}"
+        for field in ("step_best_sum_score", "best_seen_sum_score"):
+            value = summary.get(field)
+            line += f"\t{field}={int(value) if value is not None else 'unavailable'}"
     for label, report in (summary.get("trimul_reporting") or {}).items():
         prefix = f"{label}_report"
         line += f"\t{prefix}_status={report['status'] if report else 'unavailable'}"
@@ -576,6 +584,11 @@ def append_step_result(exp_dir: Path, step: int, summary: dict):
             line += f"\t{label}_{field}={shown}"
     line += "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
+    if replace_existing and any(old.startswith(marker) for old in existing):
+        updated = "".join(line if old.startswith(marker) else old for old in existing)
+        if updated != "".join(existing):
+            _atomic_write_text(path, updated)
+        return path
     with path.open("a", encoding="utf-8") as handle:
         handle.write(line)
         handle.flush()
