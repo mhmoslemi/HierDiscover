@@ -13,6 +13,8 @@ import shutil
 import sys
 import tempfile
 
+from evaluation.ahc_reporting import case_records
+
 
 def run_candidate(request, scratch):
     import ray
@@ -45,8 +47,7 @@ def run_candidate(request, scratch):
         num_workers=1,  # upstream's in-process loop, with its own early stop
         base_dir=scratch)
     return {"problem_id": name, "lite_version": False, "num_public_cases": len(cases),
-            "case_results": [case.model_dump(mode="json", exclude={"input_str", "output_str", "error_str"})
-                             for case in cases]}
+            "case_results": case_records(cases)}
 
 
 def main():
@@ -55,6 +56,10 @@ def main():
     os.environ["ALE_BENCH_CACHE"] = request["cache"]
     scratch = Path(request["scratch"])
     scratch.mkdir(parents=True, exist_ok=True)
+    # Upstream also copies the problem's files into a default temporary
+    # directory for every candidate and never removes it (0.5 MB each). Keep
+    # that, and the compiler's temporary files, in the scratch removed below.
+    os.environ["TMPDIR"] = tempfile.tempdir = str(scratch)
     try:
         result = json.dumps(run_candidate(request, scratch), allow_nan=False)
         temporary = result_path.with_name(result_path.name + ".tmp")

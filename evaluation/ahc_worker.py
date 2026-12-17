@@ -15,6 +15,7 @@ from contextlib import ExitStack
 
 from evaluation.ahc_assets import ROOT, cache_directory, require_environment
 from evaluation.ahc_processes import stop_owned_processes
+from evaluation.ahc_reporting import case_records
 from evaluation.sandbox import initialize_worker_cpu_affinity
 from evaluation.shared_service import receive, send
 
@@ -44,8 +45,7 @@ def evaluate_file(request_path, result_path, address):
                                  num_cpus_per_task=request.get("eval_cpus", 2),
                                  time_limit=request.get("budget_s", 2))
         if "case_results" in raw:
-            raw["case_results"] = [case.model_dump(mode="json", exclude={"input_str", "output_str", "error_str"})
-                                   for case in raw["case_results"]]
+            raw["case_results"] = case_records(raw["case_results"])
         Path(result_path).write_text(json.dumps(raw, allow_nan=False))
     finally:
         ray.shutdown()

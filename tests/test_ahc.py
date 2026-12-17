@@ -922,6 +922,61 @@ def test_direct_evaluator_reports_driver_errors_and_its_watchdog(tmp_path):
     assert failed.failure_kind == "infrastructure" and failed.metrics == {"ahc_driver_failed": True}
 
 
+def test_a_long_compiler_error_stays_far_below_the_evaluator_message_limit():
+    from dataclasses import asdict
+    from evaluation.ahc_reporting import MESSAGE_LIMIT, case_records
+    from evaluation.shared_service import MAX_MESSAGE_BYTES, canonical
+
+    class Case:  # upstream CaseResult: the same object for all 150 cases after a failed compile
+        def __init__(self, **fields):
+            self.fields = fields
+
+        def model_dump(self, mode, exclude):
+            assert mode == "json" and exclude == {"input_str", "output_str", "error_str"}
+            return dict(self.fields)
+
+    error = "Failed to compile the code.\nStandard error:\n" + "Main.cpp:1:4: error: stray '`' in program\n" * 13000
+    failed = Case(judge_result="COMPILATION_ERROR", message=error, absolute_score=0,
+                  execution_time=0.0, memory_usage=0)
+    assert len(canonical([failed.fields] * 150)) > MAX_MESSAGE_BYTES  # what stopped the AHC039 run
+    records = case_records([failed] * 150)
+    assert all(record["message"].startswith(error[:MESSAGE_LIMIT]) for record in records)
+    assert records[0]["message"].endswith(f"[{len(error) - MESSAGE_LIMIT} more characters omitted]")
+    assert all(len(record["message"]) < MESSAGE_LIMIT + 60 for record in records)
+    result = get_problem("ahc039", load_config("ahc039")).score({"case_results": records})
+    assert result.failure_kind == "code" and result.reward == 0 and not result.valid
+    assert result.metrics["ahc_status_counts"] == {"COMPILATION_ERROR": 150}
+    assert len(canonical({"ok": {"reward": asdict(result)}})) < MAX_MESSAGE_BYTES // 100
+    short = Case(judge_result="ACCEPTED", message="", absolute_score=7, execution_time=1.5, memory_usage=9)
+    assert case_records([short]) == [short.fields]
+
+
+def test_direct_driver_keeps_every_temporary_file_in_its_scratch(monkeypatch, tmp_path):
+    import tempfile
+    from evaluation import ahc_direct
+    shared = tmp_path / "suite-evaluation-tmp"
+    shared.mkdir()
+    monkeypatch.setenv("TMPDIR", str(shared))
+    monkeypatch.setenv("ALE_BENCH_CACHE", "")
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    seen = []
+
+    def run_candidate(request, scratch):
+        seen.append(Path(tempfile.mkdtemp()))  # upstream's copy of the problem files
+        seen.append(Path(os.environ["TMPDIR"]))  # inherited by the compiler
+        return {"case_results": []}
+
+    monkeypatch.setattr(ahc_direct, "run_candidate", run_candidate)
+    scratch = tmp_path / "ttt-ahc-token" / "work"
+    request, result = tmp_path / "request.json", tmp_path / "result.json"
+    request.write_text(json.dumps({"cache": str(tmp_path / "cache"), "scratch": str(scratch)}))
+    monkeypatch.setattr(sys, "argv", ["ahc_direct", str(request), str(result)])
+    ahc_direct.main()
+    assert seen[0].parent == scratch and seen[1] == scratch
+    assert json.loads(result.read_text()) == {"case_results": []}
+    assert not scratch.exists() and not list(shared.iterdir())
+
+
 @pytest.mark.parametrize("name,budget", [("ahc039", 2), ("ahc058", 2), ("ahc039", 3.5)])
 def test_direct_driver_runs_upstreams_sequential_branch(monkeypatch, tmp_path, name, budget):
     ray = pytest.importorskip("ray")
@@ -970,12 +1025,16 @@ def test_direct_driver_runs_upstreams_sequential_branch(monkeypatch, tmp_path, n
 
 @pytest.mark.skipif(os.environ.get("TTT_TEST_AHC_LINUX") != "1", reason="requires provisioned Linux x86_64 evaluator")
 @pytest.mark.parametrize("name", ["ahc039", "ahc058"])
-def test_real_direct_evaluator_compiles_and_runs_150_cases(name, tmp_path):
+def test_real_direct_evaluator_compiles_and_runs_150_cases(name, tmp_path, monkeypatch):
     from evaluation.ahc import AHCDirectEvaluator, check_environment, scratch_root
+    from evaluation.ahc_reporting import MESSAGE_LIMIT
     cfg = load_config(name)
     check_environment(cfg["eval_python"], name)
     scratch = scratch_root() / f"ttt-ahc-test-{os.getpid()}-{name}"
     before = set(Path("/tmp").glob("ahc_local_*"))
+    shared = tmp_path / "suite-evaluation-tmp"
+    shared.mkdir()
+    monkeypatch.setenv("TMPDIR", str(shared))
     problem = get_problem(name, cfg)
     problem._evaluator = AHCDirectEvaluator(cfg["eval_python"], budget_s=cfg["budget_s"], scratch=scratch)
     code = ('#include <iostream>\nint main(){std::cout << "4\\n0 0\\n100000 0\\n100000 100000\\n0 100000\\n";}'
@@ -987,6 +1046,13 @@ def test_real_direct_evaluator_compiles_and_runs_150_cases(name, tmp_path):
     bad = problem.compute_reward("```cpp\nint main(){ invalid syntax }\n```", ParentContext(), cfg["sandbox_timeout_s"])
     assert not bad.valid and bad.reward == 0 and bad.failure_kind == "code"
     assert bad.metrics["ahc_status_counts"] == {"COMPILATION_ERROR": 150}
+    # Thousands of compiler errors, repeated for all 150 cases, once stopped a run.
+    noisy = problem.compute_reward("```cpp\nint main(){ " + "`" * 4000 + " }\n```", ParentContext(),
+                                   cfg["sandbox_timeout_s"])
+    assert noisy.failure_kind == "code" and noisy.metrics["ahc_status_counts"] == {"COMPILATION_ERROR": 150}
+    assert all("stray" in case["message"] and len(case["message"]) < MESSAGE_LIMIT + 60
+               for case in noisy.metrics["ahc_case_results"])
     slow = problem.compute_reward("```cpp\nint main(){ for(;;); }\n```", ParentContext(), cfg["sandbox_timeout_s"])
     assert slow.failure_kind == "timeout" and slow.metrics["ahc_status_counts"]["TIME_LIMIT_EXCEEDED"] == 1
     assert not scratch.exists() and set(Path("/tmp").glob("ahc_local_*")) == before
+    assert not list(shared.iterdir())  # nothing is left in the suite's shared temporary directory

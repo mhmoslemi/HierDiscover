@@ -4,6 +4,26 @@ import math
 
 
 PUBLIC_CASE_COUNT = 150
+MESSAGE_LIMIT = 1000  # characters kept from one case's judge message
+
+
+def case_records(cases):
+    """Upstream case results as plain data, with each judge message bounded.
+
+    A failed compile gives every one of the 150 cases the compiler's whole
+    error output. One long error (540 KB) made a single result 81 MB, over the
+    evaluator's 64 MiB message limit, which stopped the run. Verdicts and
+    scores are unchanged.
+    """
+    records = []
+    for case in cases:
+        record = case.model_dump(mode="json", exclude={"input_str", "output_str", "error_str"})
+        message = record.get("message") or ""
+        if len(message) > MESSAGE_LIMIT:
+            record["message"] = (message[:MESSAGE_LIMIT]
+                                 + f"\n... [{len(message) - MESSAGE_LIMIT} more characters omitted]")
+        records.append(record)
+    return records
 
 
 def total_from_mean(mean):
