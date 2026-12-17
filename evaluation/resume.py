@@ -11,15 +11,24 @@ import zlib
 from evaluation.nibi_worker import InfrastructureError, read
 
 
+def skipped_ahc_evaluation(meta):
+    return (meta.get("status") == "evaluation_failed"
+            and meta.get("failure_kind") == "infrastructure"
+            and isinstance(meta.get("msg"), str) and bool(meta["msg"]))
+
+
 def _validate_local_batch(rows, cfg, *, allow_pending=False):
     """Check all saved inputs before starting the trainer or rewriting any results."""
     from experiment_io import load_rollout_logprobs
 
     order = set()
+    skipped_count = 0
     for row in rows:
         meta, path = row["meta"], row["path"]
         evaluated = meta.get("status") == "evaluated"
-        if not evaluated and not (allow_pending and meta.get("status") == "evaluation_pending"):
+        skipped = cfg.problem in {"ahc039", "ahc058"} and skipped_ahc_evaluation(meta)
+        skipped_count += skipped
+        if not evaluated and not skipped and not (allow_pending and meta.get("status") == "evaluation_pending"):
             raise InfrastructureError(f"Invalid saved evaluation status: {path}")
         if evaluated:
             index = meta.get("evaluation_order")
@@ -56,7 +65,7 @@ def _validate_local_batch(rows, cfg, *, allow_pending=False):
                 raise InfrastructureError(f"Cannot load saved reference logprobs: {reference}") from error
             if len(values) != meta["n_response_tokens"]:
                 raise InfrastructureError(f"Saved reference logprobs do not match response tokens: {reference}")
-    if order != set(range(len(order))):
+    if not skipped_count and order != set(range(len(order))):
         raise InfrastructureError("Saved evaluations must have a contiguous completion order")
 
 
@@ -95,6 +104,23 @@ def saved_ac2_result(meta, code):
         code=code or "", construction=construction, metrics=metrics)
 
 
+def saved_ahc_result(meta, response):
+    """Restore the recorded public-case outcome and its original C++ program."""
+    from generation.output_validation import ttt_cpp_program
+    from problems.base import RewardResult
+
+    code = ttt_cpp_program(response)
+    if meta["parsed"] != bool(code):
+        raise InfrastructureError(
+            f"Saved AHC code differs at group {meta['group']} rollout {meta['rollout']}")
+    metrics = {key: value for key, value in meta.items() if key.startswith("ahc_")}
+    return RewardResult(
+        reward=meta["reward"], raw_score=meta["raw_score"], valid=meta["valid"],
+        parsed=meta["parsed"], ran=meta["ran"], poisson=meta.get("poisson"),
+        failure_kind=meta["failure_kind"], msg=meta["msg"], stdout=meta["sandbox_stdout"],
+        code=code, construction=[], metrics=metrics)
+
+
 class SavedStepPool:
     """Replay verified results without starting evaluators or submitting work."""
 
@@ -105,6 +131,7 @@ class SavedStepPool:
         self.resources = ExitStack()
         self.allow_pending = allow_pending
         self.pending_count = 0
+        self.skipped_count = 0
 
     def __enter__(self):
         from evaluation.nibi import partial_rollouts
@@ -121,16 +148,18 @@ class SavedStepPool:
                     raise InfrastructureError("Stop the running trainer before finishing its pending step") from error
             path = self.run / f"step{self.step:02d}" / f"step{self.step:02d}.parents.json"
             saved = read(path).get("rollout_config", {})
-            if self.cfg.evaluation_backend == "local" and self.cfg.problem == "ac2":
+            ahc_replay = self.cfg.evaluation_backend == "local" and self.cfg.problem in {"ahc039", "ahc058"}
+            if self.cfg.evaluation_backend == "local" and self.cfg.problem in {"ac2", "ahc039", "ahc058"}:
                 if self.allow_pending:
-                    raise InfrastructureError("AC2 replay requires every evaluation to have a recorded outcome")
+                    raise InfrastructureError("Saved replay requires every evaluation to have a recorded outcome")
                 for key in ("groups_per_step", "group_size"):
                     if type(saved.get(key)) is not int or saved[key] < 1:
-                        raise InfrastructureError(f"Invalid saved AC2 batch setting: {key}")
+                        raise InfrastructureError(f"Invalid saved batch setting: {key}")
                     setattr(self.cfg, key, saved[key])
             rows = partial_rollouts(self.run, self.step, self.cfg)
             if (rows is None or len(rows) != self.cfg.groups_per_step * self.cfg.group_size
-                    or (not self.allow_pending and any(row["meta"].get("status") != "evaluated" for row in rows))):
+                    or (not self.allow_pending and any(row["meta"].get("status") != "evaluated"
+                        and not (ahc_replay and skipped_ahc_evaluation(row["meta"])) for row in rows))):
                 raise InfrastructureError("--finish-pending-step requires every rollout to be saved and evaluated")
             saved.setdefault("context_short", False)
             for key in (*ROLLOUT_CONFIG_KEYS, "rollout_prompt_revision"):
@@ -146,7 +175,13 @@ class SavedStepPool:
             elif self.allow_pending:
                 raise InfrastructureError("Pending evaluation recovery requires local denoising")
             self.rows = rows
-            self.pending_count = sum(row["meta"].get("status") != "evaluated" for row in rows)
+            self.skipped_count = sum(skipped_ahc_evaluation(row["meta"]) for row in rows) if ahc_replay else 0
+            if self.skipped_count == len(rows):
+                raise InfrastructureError("AHC has no completed evaluations to train on; saved rollouts were preserved")
+            self.pending_count = sum(row["meta"].get("status") != "evaluated" for row in rows) - self.skipped_count
+            if self.skipped_count:
+                print(f"[resume] excluding {self.skipped_count} unscored AHC infrastructure failures; "
+                      "their artifacts are preserved and no evaluations will be repeated", flush=True)
             self.identities = {f"step{self.step}-group{row['meta']['group']}-rollout{row['meta']['rollout']}"
                                for row in rows}
             return self

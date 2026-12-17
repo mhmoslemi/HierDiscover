@@ -17,6 +17,10 @@ from evaluation.python_environment import evaluation_environment, resolve_evalua
 from evaluation.shared_service import receive, send
 
 
+class AHCDriverError(RuntimeError):
+    """A candidate's evaluation driver exited without producing a score."""
+
+
 def pool_layout(cpu_ids, local_eval_workers, eval_cpus, rollout_count):
     ids = sorted(set(int(cpu) for cpu in cpu_ids))
     if isinstance(eval_cpus, bool) or not isinstance(eval_cpus, int) or eval_cpus < 1:
@@ -76,6 +80,8 @@ class AHCConnection:
             response = receive(connection)
         if response.get("timeout"):
             raise TimeoutError(response["error"])
+        if response.get("driver_failed"):
+            raise AHCDriverError(response["error"])
         if "error" in response:
             raise RuntimeError(response["error"])
         return response["result"]

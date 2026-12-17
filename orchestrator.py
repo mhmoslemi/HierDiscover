@@ -262,6 +262,9 @@ def _saved_evaluator_output(stdout):
 
 def _evaluated_rollout_meta(pending_meta, result):
     """Add one completed CPU evaluation to its provisional rollout metadata."""
+    if result.metrics.get("ahc_driver_failed"):
+        return {**pending_meta, "status": "evaluation_failed", "failure_kind": "infrastructure",
+                "exception_type": "AHCDriverError", "msg": result.msg}
     return {
         **pending_meta,
         "status": "evaluated",
@@ -1154,6 +1157,22 @@ def _print_best_ever_raw(sampler, step_idx, cfg, problem, previous_best_value):
     return best_seen_result
 
 
+def _exclude_ahc_driver_failures(group_responses, reward_futures):
+    """Remove unscored infrastructure failures before reward/KL reductions."""
+    skipped = 0
+    for group, records in group_responses.items():
+        retained_records, retained_futures = [], []
+        for record, future in zip(records, reward_futures[group], strict=True):
+            if future.result().metrics.get("ahc_driver_failed"):
+                skipped += 1
+                continue
+            retained_records.append(record)
+            retained_futures.append(future)
+        group_responses[group] = retained_records
+        reward_futures[group] = retained_futures
+    return skipped
+
+
 def _prepare_hinge_batch(group_results, frontier, cfg):
     """Compute one step's advantages using the frontier entering that step."""
     rewards, valid = [], []
@@ -1206,6 +1225,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         pending_artifacts = saved_step_pool.rows
     local_replay = saved_step_pool is not None and cfg.evaluation_backend == "local"
     pending_evaluations = saved_step_pool.pending_count if local_replay else 0
+    skipped_evaluation_count = saved_step_pool.skipped_count if local_replay else 0
     next_recovered_order = (len(saved_step_pool.rows) - pending_evaluations) if local_replay else 0
     step_t0 = time.time()
     active_advantage_mode = str(getattr(cfg, "advantage_mode", "entropic")).lower()
@@ -1518,9 +1538,10 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         if (training_enabled and cfg.generation_backend == "vllm" and token_ids):
             vllm_logprob_records.append(record)
         if local_replay and saved_meta.get("status") == "evaluated":
-            from evaluation.resume import saved_ac2_result, saved_denoising_result
+            from evaluation.resume import saved_ac2_result, saved_ahc_result, saved_denoising_result
             record["evaluation_order"] = saved_meta["evaluation_order"]
-            restore_result = saved_ac2_result if cfg.problem == "ac2" else saved_denoising_result
+            restore_result = {"ac2": saved_ac2_result, "ahc039": saved_ahc_result,
+                              "ahc058": saved_ahc_result}.get(cfg.problem, saved_denoising_result)
             _submit_rollout(record, restore_result(saved_meta, final_text))
         elif defer_gpu_evaluation:
             deferred_rollouts.append(record)
@@ -1554,6 +1575,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     behavior_path = path.with_suffix(".behavior_logprobs.zlib")
                     if bool(row.get("context_short", False)) != bool(getattr(cfg, "context_short", False)):
                         raise RuntimeError(f"Saved rollout context_short differs from this launch: {path}")
+                    if local_replay and cfg.problem in {"ahc039", "ahc058"}:
+                        from evaluation.resume import skipped_ahc_evaluation
+                        if skipped_ahc_evaluation(row):
+                            queued_by_parent[group] += 1
+                            continue
                     span = ((row["injected_token_start"], row["injected_token_end"])
                             if row.get("injected_token_start") is not None else None)
                     record = _queue_rollout(
@@ -1574,7 +1600,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                                 path.with_suffix(".reference_logprobs.zlib"))
                 if local_replay:
                     print(f"[step {step_idx}] restored {len(saved_rows)} rollouts; "
-                          f"reusing {len(saved_rows) - pending_evaluations} evaluations, "
+                          f"reusing {len(saved_rows) - pending_evaluations - saved_step_pool.skipped_count} evaluations, "
+                          f"skipping {saved_step_pool.skipped_count} infrastructure failures, "
                           f"running {pending_evaluations} missing evaluations. Skipping generation.", flush=True)
                 else:
                     print(f"[step {step_idx}] restored {len(saved_rows)} saved coder rollouts", flush=True)
@@ -1671,10 +1698,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                         if score_pairs else [])
                     for record, values in zip(missing_reference, reference_scores, strict=True):
                         record["reference_logprobs"] = values
-                        if local_replay:
-                            path = trimul_evaluation.rollout_path(exp_dir, step_idx, {
-                                "group": record["group_id"], "rollout": record["rollout_index"]})
-                            save_rollout_logprobs(path.with_suffix(".reference_logprobs.zlib"), values)
+                        path = trimul_evaluation.rollout_path(exp_dir, step_idx, {
+                            "group": record["group_id"], "rollout": record["rollout_index"]})
+                        save_rollout_logprobs(path.with_suffix(".reference_logprobs.zlib"), values)
                 behavior_count = sum(record["behavior_logprobs"] is not None for record in vllm_logprob_records)
                 reference_count = sum(record["reference_logprobs"] is not None for record in vllm_logprob_records)
                 eval_done_after = sum(future.done() for futures in reward_futures.values() for future in futures)
@@ -1734,11 +1760,18 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
 
         all_futs = [f for g in range(num_groups) for f in reward_futures[g]]
         try:
+            if cfg.problem in {"ahc039", "ahc058"}:
+                skipped_evaluation_count += _exclude_ahc_driver_failures(group_responses, reward_futures)
+                if skipped_evaluation_count:
+                    print(f"[step {step_idx}] excluding {skipped_evaluation_count} unscored driver failures "
+                          "from reward advantages, KL centering, and training", flush=True)
+                if not any(reward_futures.values()):
+                    raise RuntimeError("AHC has no completed evaluations to train on; saved rollouts were preserved")
             if training_enabled and True:
                 # Upstream filters raw rewards before advantages and the batch KL center.
                 training_groups = nonconstant_reward_group_ids({
                     g: [float(future.result().reward) for future in reward_futures[g]]
-                    for g in range(num_groups)
+                    for g in range(num_groups) if reward_futures[g]
                 })
                 print(f"[step {step_idx}] reward-group filter retained "
                       f"{len(training_groups)}/{num_groups} groups for training", flush=True)
@@ -1902,7 +1935,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             res = outs[r_idx]
             job = prompt_jobs[job_idx]
             artifact_rollout_index = int(record.get("rollout_index", r_idx))
-            if artifact_rollout_index != r_idx:
+            if artifact_rollout_index != r_idx and not skipped_evaluation_count:
                 raise RuntimeError(
                     f"rollout persistence order changed for group {g}: "
                     f"generated index {artifact_rollout_index}, final index "
@@ -1922,7 +1955,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 "step": step_idx,
                 "group": g,
                 "parent_group": parent_group,
-                "rollout": r_idx,
+                "rollout": artifact_rollout_index,
                 "node_id": child.id,
                 **parent_fields[parent_group],
                 "reward": float(rewards[r_idx]),
@@ -2029,11 +2062,11 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 "reference_logprobs": reference_logprobs,
                 "reward_constant": constant,
                 "group_id": g,
-                "rollout_index": r_idx,
+                "rollout_index": record.get("rollout_index", r_idx),
                 "prompt_job_id": job_idx,
             }
             example["reference_logprob_mean"] = batch_reference_mean
-            example["_overlap_key"] = (g, r_idx)
+            example["_overlap_key"] = (g, record.get("rollout_index", r_idx))
             all_examples.append(example)
 
     # Persistence barrier: every response/prompt/meta file is on disk before the
@@ -2129,6 +2162,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         "best_seen_snapshot": (str(Path(best_snapshot_path).relative_to(exp_dir))
                                if best_snapshot_path is not None else None),
         "planned_rollouts": total_rollouts,
+        "unscored_evaluations_skipped": skipped_evaluation_count,
         "advantage_plot_rollouts": advantage_plot_rollouts,
         "result_metric_name": str(problem.metric_name),
         "result_maximize": bool(problem.maximize),
@@ -2248,8 +2282,8 @@ def _main(trainer_startup, run_resources):
         if resume_pending_evaluations and (cfg.problem != "denoising" or cfg.evaluation_backend != "local"):
             raise ValueError("--resume-pending-evaluations requires local denoising")
         local_replay = finish_pending_step and cfg.evaluation_backend == "local"
-        if local_replay and (cfg.problem not in {"denoising", "ac2"} or cfg.no_train):
-            raise ValueError("Local --finish-pending-step requires denoising or AC2 with training enabled")
+        if local_replay and (cfg.problem not in {"denoising", "ac2", "ahc039", "ahc058"} or cfg.no_train):
+            raise ValueError("Local --finish-pending-step requires denoising, AC2, or AHC with training enabled")
         from runtime.gpu_runtime import GPU_PROBLEM_NAMES
         is_trimul = (str(cfg.problem).lower() in GPU_PROBLEM_NAMES
                      and str(getattr(cfg, "problem_type", "trimul")).lower() == "trimul")
@@ -2298,7 +2332,7 @@ def _main(trainer_startup, run_resources):
                 from evaluation.resume import SavedStepPool
                 saved_step_pool = run_resources.enter_context(SavedStepPool(
                     resume_dir, restart_step, cfg, allow_pending=resume_pending_evaluations))
-                if local_replay and cfg.problem == "ac2":
+                if local_replay and cfg.problem in {"ac2", "ahc039", "ahc058"}:
                     merged.update(groups_per_step=cfg.groups_per_step, group_size=cfg.group_size)
             elif os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") != "1":
                 from evaluation.resume import restart_from_checkpoint

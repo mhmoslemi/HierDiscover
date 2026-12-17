@@ -544,6 +544,66 @@ def test_worker_transport_and_watchdog_use_real_child_processes(monkeypatch, tmp
     assert not list(tmp_path.glob("candidate-*"))
 
 
+def test_driver_exit_preserves_actual_stderr_without_killing_the_service(monkeypatch, tmp_path):
+    from evaluation.ahc_worker import run_job
+    original = subprocess.Popen
+
+    def launch(command, **kwargs):
+        return original([sys.executable, "-c",
+                         "import sys; sys.stderr.write('Address already in use\\n'); sys.exit(1)"], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    response = run_job({"problem": "ahc058", "code": "valid", "timeout_s": 10}, "unused", tmp_path,
+                       {"benchmark": {"problem": "ahc058"}})
+    assert response["driver_failed"] is True
+    assert "exit 1" in response["error"] and "Address already in use" in response["error"]
+
+
+@pytest.mark.parametrize("ephemeral", [(32768, 60999), (10000, 50000), (20000, 65535)])
+def test_ray_worker_ports_do_not_overlap_ephemeral_connections(tmp_path, ephemeral):
+    from evaluation.ahc_ray import worker_port_range
+    path = tmp_path / "ip_local_port_range"
+    path.write_text(f"{ephemeral[0]} {ephemeral[1]}")
+    first, last = worker_port_range(path)
+    assert 1024 <= first <= last <= 65535
+    assert last < ephemeral[0] or first > ephemeral[1]
+    assert last - first >= 1023
+
+
+def test_owned_ray_head_receives_explicit_ports_and_is_cleaned_up(monkeypatch, tmp_path):
+    import ray
+    from ray._private import node
+    from evaluation import ahc_ray
+
+    events = []
+
+    class Head:
+        def __init__(self, parameters, **options):
+            assert parameters.min_worker_port == 10000 and parameters.max_worker_port == 32767
+            assert parameters.num_cpus == 212 and parameters.num_gpus == 0
+            assert options == dict(head=True, shutdown_at_exit=True, spawn_reaper=True)
+            self.address_info = {"gcs_address": "owned-head"}
+            events.append("head")
+
+        def kill_all_processes(self, **options):
+            events.append("stop head")
+
+    def connect(**options):
+        assert options == dict(address="owned-head", log_to_driver=False)
+        events.append("connect")
+        return SimpleNamespace(address_info={"gcs_address": "owned-head"})
+
+    monkeypatch.setattr(node, "Node", Head)
+    monkeypatch.setattr(ray, "init", connect)
+    monkeypatch.setattr(ray, "shutdown", lambda: events.append("disconnect"))
+    monkeypatch.setattr(ahc_ray, "worker_port_range", lambda: (10000, 32767))
+    with pytest.raises(RuntimeError, match="service stopped"):
+        with ahc_ray.ray_pool(212, tmp_path) as address:
+            assert address == "owned-head"
+            raise RuntimeError("service stopped")
+    assert events == ["head", "connect", "disconnect", "stop head"]
+
+
 def test_client_json_transport(tmp_path):
     # Use /tmp to stay inside the Unix socket path limit on macOS.
     import tempfile

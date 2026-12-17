@@ -79,7 +79,7 @@ class AHC(Problem):
         if "int main" not in code.lower() and "void main" not in code.lower():
             return RewardResult(reward=self.fail_score, parsed=True, code=code, raw_score=0.0,
                                 msg="Invalid code: missing main function", failure_kind="code")
-        from evaluation.ahc import get_evaluator
+        from evaluation.ahc import AHCDriverError, get_evaluator
 
         evaluator = self._evaluator or get_evaluator(self.cfg, cpu_id=cpu_id)
         if on_sandbox_deadline is not None:
@@ -90,6 +90,10 @@ class AHC(Problem):
         except TimeoutError as error:
             return RewardResult(reward=self.fail_score, parsed=True, code=code, raw_score=0.0,
                                 msg=str(error), failure_kind="timeout")
+        except AHCDriverError as error:
+            return RewardResult(reward=self.fail_score, parsed=True, code=code,
+                                msg=str(error), failure_kind="infrastructure",
+                                metrics={"ahc_driver_failed": True})
         finally:
             if on_sandbox_deadline is not None:
                 on_sandbox_deadline(None)

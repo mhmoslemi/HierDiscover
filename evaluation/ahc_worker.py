@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from contextlib import ExitStack
 
 from evaluation.ahc_assets import ROOT, cache_directory, require_environment
 from evaluation.ahc_processes import stop_owned_processes
@@ -66,23 +67,29 @@ def run_job(request, address, directory, identity):
     with tempfile.TemporaryDirectory(prefix="candidate-", dir=directory) as temporary:
         request_path, result_path = Path(temporary, "request.json"), Path(temporary, "result.json")
         request_path.write_text(json.dumps(request))
-        process = subprocess.Popen(
-            [sys.executable, "-m", "evaluation.ahc_worker", "--evaluate", str(request_path),
-             str(result_path), "--address", address], cwd=ROOT, env=environment,
-            stdout=subprocess.DEVNULL, stderr=None, start_new_session=True)
-        try:
-            process.wait(timeout=timeout)
-            if process.returncode or not result_path.is_file():
-                raise RuntimeError(f"AHC evaluation driver failed (exit {process.returncode}); see worker log")
-            result = json.loads(result_path.read_text())
-            result["identity"] = identity
-            return {"result": result}
-        except subprocess.TimeoutExpired:
-            return {"error": f"AHC candidate exceeded its {timeout:g}s infrastructure watchdog", "timeout": True}
-        finally:
-            # Includes native descendants, which Ray task cancellation alone
-            # does not reliably reap. Tokens are unique to this candidate.
-            stop_owned_processes("TTT_AHC_JOB_TOKEN", token, process)
+        with tempfile.TemporaryFile() as errors:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "evaluation.ahc_worker", "--evaluate", str(request_path),
+                 str(result_path), "--address", address], cwd=ROOT, env=environment,
+                stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)
+            try:
+                process.wait(timeout=timeout)
+                if process.returncode or not result_path.is_file():
+                    errors.seek(0, os.SEEK_END)
+                    errors.seek(max(0, errors.tell() - 12000))
+                    detail = errors.read().decode(errors="replace")
+                    message = f"AHC evaluation driver failed (exit {process.returncode})\n{detail}"
+                    print(message, file=sys.stderr, flush=True)
+                    return {"error": message, "driver_failed": True}
+                result = json.loads(result_path.read_text())
+                result["identity"] = identity
+                return {"result": result}
+            except subprocess.TimeoutExpired:
+                return {"error": f"AHC candidate exceeded its {timeout:g}s infrastructure watchdog", "timeout": True}
+            finally:
+                # Includes native descendants, which Ray task cancellation alone
+                # does not reliably reap. Tokens are unique to this candidate.
+                stop_owned_processes("TTT_AHC_JOB_TOKEN", token, process)
 
 
 def _watch_parent(fd, owner):
@@ -112,14 +119,10 @@ def serve(settings):
         os.environ["TTT_CPU_BROKER_SOCKET"] = settings["cpu_broker_socket"]
     identity = require_environment(settings["problem"])
     directory = Path(settings["directory"])
-    import ray
+    from evaluation.ahc_ray import ray_pool
 
-    # Ray rewrites loopback bootstrap addresses to the detected node IP in new
-    # drivers. Let the head bind that same IP, and always start our own pool.
-    context = ray.init(address="local", num_cpus=len(ids), num_gpus=0, include_dashboard=False,
-                       object_store_memory=256 * 1024 * 1024, log_to_driver=False,
-                       _temp_dir=str(directory / "ray"))
-    address = context.address_info["gcs_address"]
+    resources = ExitStack()
+    address = resources.enter_context(ray_pool(len(ids), directory))
     slots = threading.BoundedSemaphore(settings["workers"])
 
     class Handler(socketserver.BaseRequestHandler):
@@ -147,7 +150,7 @@ def serve(settings):
             temporary.replace(directory / "ready.json")
             server.serve_forever()
     finally:
-        ray.shutdown()
+        resources.close()
 
 
 def main():
