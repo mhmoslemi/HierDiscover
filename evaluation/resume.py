@@ -11,7 +11,7 @@ import zlib
 from evaluation.nibi_worker import InfrastructureError, read
 
 
-def _validate_denoising_batch(rows, cfg, *, allow_pending=False):
+def _validate_local_batch(rows, cfg, *, allow_pending=False):
     """Check all saved inputs before starting the trainer or rewriting any results."""
     from experiment_io import load_rollout_logprobs
 
@@ -29,15 +29,17 @@ def _validate_denoising_batch(rows, cfg, *, allow_pending=False):
         if (meta.get("model_name") != cfg.coder_model_name
                 or meta.get("advantage_mode", "entropic") != cfg.advantage_mode
                 or bool(meta.get("context_short", False)) != cfg.context_short):
-            raise InfrastructureError(f"Saved denoising policy settings changed: {path}")
+            raise InfrastructureError(f"Saved local policy settings changed: {path}")
         if evaluated and (any(type(meta.get(key)) is not bool for key in ("valid", "parsed", "ran"))
                 or not {"raw_score", "poisson", "failure_kind", "msg", "sandbox_stdout"} <= meta.keys()):
-            raise InfrastructureError(f"Incomplete saved denoising evaluation: {path}")
+            raise InfrastructureError(f"Incomplete saved local evaluation: {path}")
         scores = ["reward"] if evaluated else []
         if evaluated and meta["valid"]:
-            scores.extend(("raw_score", "poisson", "mse", "mse_normalized", "poisson_normalized"))
+            scores.append("raw_score")
+            if cfg.problem == "denoising":
+                scores.extend(("poisson", "mse", "mse_normalized", "poisson_normalized"))
         if any(type(meta.get(key)) not in (int, float) or not math.isfinite(meta[key]) for key in scores):
-            raise InfrastructureError(f"Invalid saved denoising scores: {path}")
+            raise InfrastructureError(f"Invalid saved local scores: {path}")
         base = path.with_suffix("").with_suffix("")
         behavior = base.with_suffix(".behavior_logprobs.zlib")
         try:
@@ -46,6 +48,14 @@ def _validate_denoising_batch(rows, cfg, *, allow_pending=False):
             raise InfrastructureError(f"Cannot load saved behavior logprobs: {behavior}") from error
         if not values or len(values) != meta["n_response_tokens"]:
             raise InfrastructureError(f"Saved behavior logprobs do not match response tokens: {behavior}")
+        reference = base.with_suffix(".reference_logprobs.zlib")
+        if reference.is_file():
+            try:
+                values = load_rollout_logprobs(reference)
+            except (OSError, ValueError, zlib.error) as error:
+                raise InfrastructureError(f"Cannot load saved reference logprobs: {reference}") from error
+            if len(values) != meta["n_response_tokens"]:
+                raise InfrastructureError(f"Saved reference logprobs do not match response tokens: {reference}")
     if order != set(range(len(order))):
         raise InfrastructureError("Saved evaluations must have a contiguous completion order")
 
@@ -65,6 +75,24 @@ def saved_denoising_result(meta, code):
         valid=meta["valid"], parsed=meta["parsed"], ran=meta["ran"],
         failure_kind=meta["failure_kind"], msg=meta["msg"], stdout=meta["sandbox_stdout"],
         code=code or "", construction=[] if meta["valid"] else None, metrics=metrics)
+
+
+def saved_ac2_result(meta, code):
+    """Recover the recorded reward without rerunning or rescoring a construction."""
+    from problems.base import RewardResult
+
+    if meta["parsed"] != bool(code):
+        raise InfrastructureError(
+            f"Saved AC2 code differs at group {meta['group']} rollout {meta['rollout']}")
+    construction = meta.get("construction")
+    metrics = {key: meta[key] for key in ("sandbox_stderr", "manual_recovery") if key in meta}
+    if meta["valid"] and not construction:
+        metrics["recovered_without_construction"] = True
+    return RewardResult(
+        reward=meta["reward"], raw_score=meta["raw_score"], valid=meta["valid"],
+        parsed=meta["parsed"], ran=meta["ran"], poisson=meta.get("poisson"),
+        failure_kind=meta["failure_kind"], msg=meta["msg"], stdout=meta["sandbox_stdout"],
+        code=code or "", construction=construction, metrics=metrics)
 
 
 class SavedStepPool:
@@ -91,18 +119,30 @@ class SavedStepPool:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as error:
                     raise InfrastructureError("Stop the running trainer before finishing its pending step") from error
+            path = self.run / f"step{self.step:02d}" / f"step{self.step:02d}.parents.json"
+            saved = read(path).get("rollout_config", {})
+            if self.cfg.evaluation_backend == "local" and self.cfg.problem == "ac2":
+                if self.allow_pending:
+                    raise InfrastructureError("AC2 replay requires every evaluation to have a recorded outcome")
+                for key in ("groups_per_step", "group_size"):
+                    if type(saved.get(key)) is not int or saved[key] < 1:
+                        raise InfrastructureError(f"Invalid saved AC2 batch setting: {key}")
+                    setattr(self.cfg, key, saved[key])
             rows = partial_rollouts(self.run, self.step, self.cfg)
             if (rows is None or len(rows) != self.cfg.groups_per_step * self.cfg.group_size
                     or (not self.allow_pending and any(row["meta"].get("status") != "evaluated" for row in rows))):
                 raise InfrastructureError("--finish-pending-step requires every rollout to be saved and evaluated")
-            path = self.run / f"step{self.step:02d}" / f"step{self.step:02d}.parents.json"
-            saved = read(path).get("rollout_config", {})
             saved.setdefault("context_short", False)
             for key in (*ROLLOUT_CONFIG_KEYS, "rollout_prompt_revision"):
                 if key not in saved or saved[key] != getattr(self.cfg, key):
                     raise InfrastructureError(f"Saved pending-step setting changed: {key}; restore the original launch config")
             if self.cfg.evaluation_backend == "local":
-                _validate_denoising_batch(rows, self.cfg, allow_pending=self.allow_pending)
+                _validate_local_batch(rows, self.cfg, allow_pending=self.allow_pending)
+                if self.cfg.problem == "ac2":
+                    missing = sum(bool(row["meta"]["valid"]) and not row["meta"].get("construction") for row in rows)
+                    if missing:
+                        print(f"[resume] {missing} saved AC2 results have code and scores but no saved height arrays; "
+                              "reusing those results without reconstructing or reevaluating them", flush=True)
             elif self.allow_pending:
                 raise InfrastructureError("Pending evaluation recovery requires local denoising")
             self.rows = rows

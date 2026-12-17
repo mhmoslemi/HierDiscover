@@ -1363,7 +1363,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             raw_score=result.raw_score, construction=result.construction,
             observation=result.stdout, poisson=result.poisson,
             construction_length=construction_length,
-            metrics=result.metrics if problem.name in {"hadamard", "optical_fiber", "sums_diffs"} else None,
+            metrics=result.metrics if (problem.name in {"hadamard", "optical_fiber", "sums_diffs"}
+                                       or result.metrics.get("recovered_without_construction")) else None,
         )
         return child
 
@@ -1517,9 +1518,10 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
         if (training_enabled and cfg.generation_backend == "vllm" and token_ids):
             vllm_logprob_records.append(record)
         if local_replay and saved_meta.get("status") == "evaluated":
-            from evaluation.resume import saved_denoising_result
+            from evaluation.resume import saved_ac2_result, saved_denoising_result
             record["evaluation_order"] = saved_meta["evaluation_order"]
-            _submit_rollout(record, saved_denoising_result(saved_meta, final_text))
+            restore_result = saved_ac2_result if cfg.problem == "ac2" else saved_denoising_result
+            _submit_rollout(record, restore_result(saved_meta, final_text))
         elif defer_gpu_evaluation:
             deferred_rollouts.append(record)
         else:
@@ -1559,6 +1561,10 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                         load_rollout_logprobs(behavior_path) if behavior_path.is_file() else None,
                         span,
                         saved_meta=row)
+                    if local_replay:
+                        reference_path = path.with_suffix(".reference_logprobs.zlib")
+                        if reference_path.is_file():
+                            record["reference_logprobs"] = load_rollout_logprobs(reference_path)
                     if isolated_batch is not None:
                         if (record["_final_answer_text"] != row["final_answer"]
                                 or record["output_format_issue"] != row["format_issue"]):
@@ -1653,15 +1659,22 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                 elif cfg.kl_penalty_coef:
                     prompt_token_ids = {}
                     score_pairs = []
-                    for record in vllm_logprob_records:
+                    missing_reference = [record for record in vllm_logprob_records
+                                         if record["reference_logprobs"] is None]
+                    for record in missing_reference:
                         job_idx = record["job_idx"]
                         if job_idx not in prompt_token_ids:
                             prompt_token_ids[job_idx] = tokenizer(prompt_jobs[job_idx]["prompt_text"]).input_ids
                         score_pairs.append((prompt_token_ids[job_idx], record["token_ids"]))
-                    reference_scores = gen_pool.score_token_logprobs(
+                    reference_scores = (gen_pool.score_token_logprobs(
                         score_pairs, adapter_path=reference_adapter_path, show_progress=True, require_complete=True)
-                    for record, values in zip(vllm_logprob_records, reference_scores):
+                        if score_pairs else [])
+                    for record, values in zip(missing_reference, reference_scores, strict=True):
                         record["reference_logprobs"] = values
+                        if local_replay:
+                            path = trimul_evaluation.rollout_path(exp_dir, step_idx, {
+                                "group": record["group_id"], "rollout": record["rollout_index"]})
+                            save_rollout_logprobs(path.with_suffix(".reference_logprobs.zlib"), values)
                 behavior_count = sum(record["behavior_logprobs"] is not None for record in vllm_logprob_records)
                 reference_count = sum(record["reference_logprobs"] is not None for record in vllm_logprob_records)
                 eval_done_after = sum(future.done() for futures in reward_futures.values() for future in futures)
@@ -2235,8 +2248,8 @@ def _main(trainer_startup, run_resources):
         if resume_pending_evaluations and (cfg.problem != "denoising" or cfg.evaluation_backend != "local"):
             raise ValueError("--resume-pending-evaluations requires local denoising")
         local_replay = finish_pending_step and cfg.evaluation_backend == "local"
-        if local_replay and (cfg.problem != "denoising" or cfg.no_train):
-            raise ValueError("Local --finish-pending-step requires a denoising run with training enabled")
+        if local_replay and (cfg.problem not in {"denoising", "ac2"} or cfg.no_train):
+            raise ValueError("Local --finish-pending-step requires denoising or AC2 with training enabled")
         from runtime.gpu_runtime import GPU_PROBLEM_NAMES
         is_trimul = (str(cfg.problem).lower() in GPU_PROBLEM_NAMES
                      and str(getattr(cfg, "problem_type", "trimul")).lower() == "trimul")
@@ -2277,7 +2290,7 @@ def _main(trainer_startup, run_resources):
                 except FileNotFoundError:
                     restart_step = 0
             if local_replay and checkpoint is None:
-                raise FileNotFoundError("Finishing a local denoising step requires training_state.pt")
+                raise FileNotFoundError("Finishing a local step requires training_state.pt")
             del checkpoint
             if finish_pending_step:
                 if restart_step >= cfg.num_steps:
@@ -2285,6 +2298,8 @@ def _main(trainer_startup, run_resources):
                 from evaluation.resume import SavedStepPool
                 saved_step_pool = run_resources.enter_context(SavedStepPool(
                     resume_dir, restart_step, cfg, allow_pending=resume_pending_evaluations))
+                if local_replay and cfg.problem == "ac2":
+                    merged.update(groups_per_step=cfg.groups_per_step, group_size=cfg.group_size)
             elif os.environ.get("TTT_SUPERVISOR_CONTINUE_STEP") != "1":
                 from evaluation.resume import restart_from_checkpoint
                 run_resources.enter_context(restart_from_checkpoint(
@@ -2452,7 +2467,7 @@ def _main(trainer_startup, run_resources):
                        else cfg.evaluation_gpu_id)
     print(f"Evaluation GPU:     {evaluation_gpus if evaluation_gpus is not None else 'none'}")
     if local_replay:
-        evaluation_mode = f"saved denoising results; {saved_step_pool.pending_count} missing evaluations"
+        evaluation_mode = f"saved {cfg.problem} results; {saved_step_pool.pending_count} missing evaluations"
     elif cfg.evaluation_backend == "shared":
         if shared_evaluator is not None and shared_evaluator.mode == "weighted":
             evaluation_mode = (f"shared {shared_evaluator.cpu_count}-CPU budget; "

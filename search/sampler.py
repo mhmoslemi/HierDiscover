@@ -226,6 +226,8 @@ class PUCTSampler:
         return ("code", state.code) if state.code else None
 
     def _accepts_construction(self, state):
+        if state.metrics.get("recovered_without_construction"):
+            return False
         if self.construction_limits is None:
             return True
         length = state.construction_length
