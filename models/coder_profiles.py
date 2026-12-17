@@ -53,10 +53,15 @@ def _resolve_coder_token_limits(merged):
     through config.json; reading that small file does not load any weights or
     initialize CUDA. No RoPE scaling or context extension is enabled here.
     """
+    # Recomputed on every launch; only tasks with their own TTT budget carry it.
+    merged.pop("phase1_context", None)
     if merged.get("context_short", False):
-        from generation.short_context import CONTEXT_WINDOW
+        from generation.short_context import CONTEXT_WINDOW, PHASE1_CONTEXT, PHASE1_CONTEXT_BY_PROBLEM
         merged["max_seq_length"] = merged["max_new_tokens"] = CONTEXT_WINDOW
-        print("[config] context_short: 32768 context; 26000 prompt + thinking; "
+        limit = PHASE1_CONTEXT_BY_PROBLEM.get(merged.get("problem"))
+        if limit is not None:
+            merged["phase1_context"] = limit
+        print(f"[config] context_short: 32768 context; {limit or PHASE1_CONTEXT} prompt + thinking; "
               "forced final continuation with a 50-token reserve")
         return
     keys = ("max_seq_length", "max_new_tokens")

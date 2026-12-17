@@ -41,7 +41,49 @@ GMP, Eigen, Boost, and `/opt/ac-library`. Setup checks these; it does not instal
 system packages or modify the model environment. The bundled tester binaries
 are Linux x86_64 binaries, so native macOS evaluation is rejected before model loading.
 
-## Launch
+## AHC039 and AHC058 together on one B300 server
+
+```sh
+sh run-commands/ahc039-ahc058-b300.sh --dry-run
+sh run-commands/ahc039-ahc058-b300.sh
+```
+
+AHC039 runs on GPUs **0,1,2,3** and AHC058 on GPUs **4,5,6,7**. Each run reads
+its own YAML (`configs/ahc039.yaml`, `configs/ahc058.yaml`) and has its own vLLM
+engines, trainer, adapters, archive, checkpoints and logs. Both submit their
+candidates to **one FIFO queue served by 110 evaluation workers**; a free worker
+takes the oldest queued candidate, whichever run it came from.
+
+Each worker owns **one whole physical core** (both SMT threads), which is
+upstream's two CPUs per case. A worker compiles one candidate and runs its 150
+cases one after another on that core, through the pinned upstream runner's own
+sequential path. No Ray cluster, ports or CPU leases are involved, and no two
+timed cases ever share a core. The queue's broker runs on the model cores.
+`EVAL_WORKERS=64 sh run-commands/ahc039-ahc058-b300.sh` changes the pool size.
+
+On B300-new, 16 of the 128 cores run at 4.6 GHz and the other 112 at 2.3 GHz
+under load. A case's time limit must not depend on which worker runs it,
+so the script gives those 16 cores (`FAST_CORES`) to the two model jobs, 8 each
+(`MODEL_CORES_PER_RUN`), and every evaluation worker uses an equal 2.3 GHz
+core. Set `FAST_CORES=` on a host whose cores are all the same speed.
+
+At 2.3 GHz, work that fits upstream's 2 seconds on a faster judge does not fit
+here, so `configs/ahc039.yaml` uses `budget_s: 3`. That is both the enforced
+limit and the limit stated in the prompt. AHC058 keeps upstream's 2 seconds:
+TTT's published program reproduces within 0.25% on these cores. A program
+that hard-codes 2 seconds, such as the AHC039 seed, still stops at 2 seconds
+until the model changes that constant.
+
+The launcher checks the AHC cache and compiler before any model loads. A
+candidate's watchdog (`sandbox_timeout_s`) starts when a worker picks it up, not
+while it waits in the queue. A worker whose processes cannot be reaped (for
+example a child inside `sync`) is kept out of service until they exit; the other
+workers and both runs continue. Per-candidate scratch files live under
+`/dev/shm/ttt-ahc-<token>` (or `/tmp`) and are removed when the candidate ends.
+Resume one or both runs with `--ahc039-resume RUN_DIR` and `--ahc058-resume RUN_DIR`.
+See `run-commands/B300_SUITE.md` for the manifest, logs and RAM planning.
+
+## Launch one task
 
 Use the model/training environment for the launcher:
 
@@ -64,11 +106,14 @@ candidate-worker count; Ray case tasks still share the available evaluation CPUs
 The current YAML supplies rollout counts, evaluation budgets, and workers on resume.
 
 The ordinary YAML/CLI controls for training, generation, parent selection,
-`--local-eval-workers`, `--eval-python`, and `--resume` still apply. The default
-presets use `context_short: true` (32768 total context, 26000 first-phase tokens).
-They use the AHC initial states and evaluator, not the entire TTT training recipe.
-AHC currently uses the local evaluation backend; nonempty Nibi/Vulcan routes
-and the shared AC queue are rejected rather than silently using a wrong interpreter.
+`--local-eval-workers`, `--eval-python`, and `--resume` still apply. The
+presets use `context_short: true`: 32768 total context and TTT's first-phase
+allowance for each task, **22000 tokens for AHC039 and 25000 for AHC058**
+(`PHASE1_CONTEXT_BY_PROBLEM` in `generation/short_context.py`; every other task
+keeps 26000). They also use TTT's AHC rollout budget: 8 groups of 64 for 50
+steps, 8 initial copies of the seed, the two best children per parent, and an
+archive of 1000. Nonempty Nibi/Vulcan routes are rejected rather than silently
+using a wrong interpreter.
 
 ## Evaluation contract
 
@@ -105,6 +150,10 @@ and the shared AC queue are rejected rather than silently using a wrong interpre
   the CPU allocation by 150. Candidate Ray jobs and
   native descendants are reaped separately; the pool exits when its trainer exits
   or replaces itself during a restart.
+- In the shared AHC suite each candidate instead runs on one whole-core
+  worker, with its cases in seed order on that core. Scoring is the same: the
+  runner stops at the first case that is not accepted, and the cases after it
+  count as zero.
 - Resume verifies evaluator/input/toolchain identity. Best source exports as
   `best_code.cpp`; plots use the raw mean score. Timing and the starter's own
   randomness can change measured scores across runs and CPUs.

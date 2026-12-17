@@ -2,8 +2,9 @@
 
 from math import isfinite
 from pathlib import Path
+import re
 
-from config_validation import AC_MAX_POINTS
+from config_validation import AC1_MAX_POINTS, AC2_MAX_POINTS
 
 
 def fft_seed_program(problem_type, budget_s):
@@ -15,8 +16,9 @@ def fft_seed_program(problem_type, budget_s):
         raise ValueError("AC search budget must be positive and finite")
     source = Path(__file__).with_name(f"fft_{problem_type}.py").read_text()
     default = 1000.0 if problem_type == "ac1" else 1400.0
-    return (source.replace(f"BUDGET_SECONDS = {default}", f"BUDGET_SECONDS = {budget_s!r}")
-            .replace("MAX_POINTS = 600_000", f"MAX_POINTS = {AC_MAX_POINTS}"))
+    limit = AC1_MAX_POINTS if problem_type == "ac1" else AC2_MAX_POINTS
+    source = source.replace(f"BUDGET_SECONDS = {default}", f"BUDGET_SECONDS = {budget_s!r}")
+    return re.sub(r"(?m)^MAX_POINTS = [\d_]+$", f"MAX_POINTS = {limit}", source, count=1)
 
 
 # Historical seed programs retained for inspecting earlier experiments.

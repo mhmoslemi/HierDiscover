@@ -175,7 +175,8 @@ def generate_responses(model, tokenizer, prompt_text: str, group_size: int, cfg)
         from generation.gen_workers import _hf_short_result
         options = dict(temperature=cfg.temperature, top_p=cfg.top_p,
                        top_k=getattr(cfg, "sampling_top_k", 0),
-                       min_p=getattr(cfg, "sampling_min_p", 0))
+                       min_p=getattr(cfg, "sampling_min_p", 0),
+                       phase1_context=getattr(cfg, "phase1_context", None))
         return ([_hf_short_result(model, tokenizer, inputs.input_ids[0].tolist(),
                                   model.device, options) for _ in range(group_size)], input_len)
 
@@ -1624,6 +1625,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     "full_policy_sampling": True,
                     "context_short": getattr(cfg, "context_short", False),
                 }
+                if getattr(cfg, "phase1_context", None) is not None:
+                    # Only tasks with their own TTT phase-1 budget pass one.
+                    generation_options["phase1_context"] = cfg.phase1_context
                 if cfg.generation_backend == "vllm":
                     generation_options["return_logprobs"] = training_enabled
                 if seed_epoch:
@@ -3024,7 +3028,7 @@ def _main(trainer_startup, run_resources):
                                    adapter_path,
                                    max_new_tokens, temperature, top_p,
                                    step_idx, top_k=None, min_p=None, seed_epoch=0,
-                                   context_short=False):
+                                   context_short=False, phase1_context=None):
                 backend.set_inference_mode()
                 if run_seed is not None:
                     local_seed = (worker_seed(run_seed, step_idx, 0) + seed_epoch * 32_452_843) % (2**31 - 1)

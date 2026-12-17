@@ -808,7 +808,7 @@ def test_explicit_resume_applies_new_budget_and_reference_only(monkeypatch, tmp_
     monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--config", str(ROOT / "configs/ahc058.yaml")])
     _, saved = configuration.load_config()
     saved.update(group_size=20, target_print=6500000, learning_rate=1e-5,
-                 budget_s=2, sandbox_timeout_s=530, local_eval_workers=140,
+                 budget_s=4, sandbox_timeout_s=530, local_eval_workers=140,
                  evaluation_backend="shared", evaluation={"local": False, "nibi": [], "vulcan": []})
     snapshot = json.dumps(saved)
     (tmp_path / "config.json").write_text(snapshot)
@@ -825,3 +825,168 @@ def test_explicit_resume_applies_new_budget_and_reference_only(monkeypatch, tmp_
     assert resumed.target == 6500000 and resumed.learning_rate == 1e-5
     assert resumed.rollout_prompt_revision == saved["rollout_prompt_revision"]
     assert (tmp_path / "config.json").read_text() == snapshot
+
+
+def test_phase1_budget_is_the_pinned_upstream_value_for_each_task():
+    from generation.short_context import PHASE1_CONTEXT, PHASE1_CONTEXT_BY_PROBLEM, phase1_budget
+    from models.coder_profiles import _resolve_coder_token_limits
+
+    # examples/ahc/env.py: ahc039 first, then ahc058. Other tasks keep the default.
+    pinned = re.findall(r"phase1_max_tokens=(\d+)", (SOURCE / "env.py").read_text())
+    assert pinned == ["22000", "25000"]
+    assert PHASE1_CONTEXT_BY_PROBLEM == {"ahc039": 22_000, "ahc058": 25_000}
+    assert PHASE1_CONTEXT == 26_000
+    assert phase1_budget(2_000) == 24_000 and phase1_budget(2_000, 22_000) == 20_000
+    with pytest.raises(ValueError, match="phase1_max_tokens 22000"):
+        phase1_budget(22_000, 22_000)
+    for problem, expected in (("ahc039", 22_000), ("ahc058", 25_000), ("erdos", None), ("ac1", None)):
+        merged = {"problem": problem, "context_short": True, "phase1_context": 1}
+        _resolve_coder_token_limits(merged)
+        assert merged.get("phase1_context") == expected
+        assert merged["max_seq_length"] == merged["max_new_tokens"] == 32_768
+    merged = {"problem": "ahc039", "context_short": False, "phase1_context": 1,
+              "max_seq_length": 7, "max_new_tokens": 7}
+    _resolve_coder_token_limits(merged)
+    assert "phase1_context" not in merged
+    for name in ("ahc039", "ahc058"):
+        assert load_config(name)["context_short"] is True
+
+
+@pytest.mark.parametrize("limit,expected", [(None, 26_000), (22_000, 22_000), (25_000, 25_000)])
+def test_two_phase_sampling_leaves_the_rest_of_the_context_for_the_answer(limit, expected):
+    import asyncio
+    from generation.short_context import CONTEXT_BUFFER, CONTEXT_WINDOW, complete_short_context
+
+    class Tokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return [7] if text == "<|return|>" else [8, 9]
+
+    prompt, calls = [1] * 3_000, []
+
+    async def sample(ids, budget):
+        calls.append((len(ids), budget))
+        return ([5] * budget if len(calls) == 1 else [6, 7]), None
+
+    tokens, _, span = asyncio.run(complete_short_context(Tokenizer(), prompt, sample, limit))
+    thinking = expected - len(prompt)
+    prefix = expected + 2  # prompt + exhausted thinking + the injected final-channel marker
+    assert calls == [(len(prompt), thinking), (prefix, CONTEXT_WINDOW - prefix - CONTEXT_BUFFER)]
+    assert span == (thinking, thinking + 2) and tokens[-2:] == [6, 7]
+
+
+def fake_driver(tmp_path, body):
+    interpreter = tmp_path / f"driver-python-{len(list(tmp_path.glob('driver-python-*')))}"
+    # Invoked as: python -m evaluation.ahc_direct REQUEST RESULT
+    interpreter.write_text("#!/bin/sh\n" + body)
+    interpreter.chmod(0o755)
+    return str(interpreter)
+
+
+def test_direct_evaluator_returns_cases_and_removes_its_scratch(tmp_path, monkeypatch):
+    from evaluation.ahc import AHCDirectEvaluator
+    monkeypatch.setenv("ALE_BENCH_CACHE", str(tmp_path / "cache"))
+    python = fake_driver(tmp_path, 'cp "$3" "$3.seen"\nmv "$3.seen" "$(dirname "$4")/../seen.json"\n'
+                                   'echo "$CUDA_VISIBLE_DEVICES|$ALE_BENCH_CACHE" > "$(dirname "$4")/../env"\n'
+                                   'echo \'{"case_results": []}\' > "$4"\n')
+    scratch = tmp_path / "scratch" / "ttt-ahc-token"
+    evaluator = AHCDirectEvaluator(python, budget_s=2, scratch=scratch)
+    assert evaluator.evaluate("ahc039", "int main(){}", 30) == {"case_results": []}
+    assert json.loads((tmp_path / "scratch" / "seen.json").read_text()) == {
+        "problem": "ahc039", "code": "int main(){}", "budget_s": 2,
+        "cache": str((tmp_path / "cache").resolve()), "scratch": str(scratch / "work")}
+    assert (tmp_path / "scratch" / "env").read_text() == f"|{(tmp_path / 'cache').resolve()}\n"
+    assert not scratch.exists()
+
+
+def test_direct_evaluator_reports_driver_errors_and_its_watchdog(tmp_path):
+    from evaluation.ahc import AHCDirectEvaluator, AHCDriverError
+    scratch = tmp_path / "ttt-ahc-token"
+    broken = AHCDirectEvaluator(fake_driver(tmp_path, "echo 'g++-12: not found' >&2\nexit 3\n"),
+                                budget_s=2, scratch=scratch)
+    with pytest.raises(AHCDriverError, match=r"exit 3\)\n.*g\+\+-12: not found"):
+        broken.evaluate("ahc058", "int main(){}", 30)
+    assert not scratch.exists()
+    silent = AHCDirectEvaluator(fake_driver(tmp_path, "exit 0\n"), budget_s=2, scratch=scratch)
+    with pytest.raises(AHCDriverError, match="exit 0"):
+        silent.evaluate("ahc058", "int main(){}", 30)
+    stuck = AHCDirectEvaluator(fake_driver(tmp_path, "exec sleep 60\n"), budget_s=2, scratch=scratch)
+    with pytest.raises(TimeoutError, match="0.2s infrastructure watchdog"):
+        stuck.evaluate("ahc058", "int main(){}", 0.2)
+    assert not scratch.exists()
+    problem = get_problem("ahc058", load_config("ahc058"))
+    problem._evaluator = stuck
+    timed_out = problem.compute_reward("```cpp\nint main(){}\n```", ParentContext(), 0.2)
+    assert timed_out.failure_kind == "timeout" and timed_out.reward == 0 and not timed_out.valid
+    problem._evaluator = broken
+    failed = problem.compute_reward("```cpp\nint main(){}\n```", ParentContext(), 30)
+    assert failed.failure_kind == "infrastructure" and failed.metrics == {"ahc_driver_failed": True}
+
+
+@pytest.mark.parametrize("name,budget", [("ahc039", 2), ("ahc058", 2), ("ahc039", 3.5)])
+def test_direct_driver_runs_upstreams_sequential_branch(monkeypatch, tmp_path, name, budget):
+    ray = pytest.importorskip("ray")
+    import tempfile
+    from evaluation import ahc_direct
+    # run_candidate replaces these for its one-shot process; restore them here.
+    monkeypatch.setattr(ray, "is_initialized", ray.is_initialized)
+    monkeypatch.setattr(ray, "init", lambda **kwargs: pytest.fail("the direct driver must not start Ray"))
+    monkeypatch.setattr(tempfile, "mkdtemp", tempfile.mkdtemp)
+    cache = tmp_path / "cache"
+    (cache / "tester_binaries").mkdir(parents=True)
+    (cache / "tester_binaries" / f"{name}_tester").touch()
+    monkeypatch.setenv("ALE_BENCH_CACHE", str(cache))
+    ray.is_initialized = lambda: True  # as the driver does, before upstream's import-time ray.init()
+    from examples.ahc.lib import eval_task
+    from examples.ahc.lib.result import CaseResult, JudgeResult
+    from examples.ahc.lib.tool_wrappers import case_runner
+
+    cases, directories = [], []
+
+    def run_case(*args, **kwargs):
+        cases.append((args[0], args[1], args[4]))  # problem, time limit, case index
+        directories.append(tempfile.mkdtemp(prefix="ahc_local_", dir="/tmp"))
+        accepted = len(cases) < 4
+        return CaseResult(judge_result=JudgeResult.ACCEPTED if accepted else JudgeResult.TIME_LIMIT_EXCEEDED,
+                          message="", absolute_score=100 if accepted else 0,
+                          execution_time=0.01, memory_usage=1024)
+
+    monkeypatch.setattr(eval_task, "load_cached_public_inputs", lambda **kwargs: ["input"] * 150)
+    monkeypatch.setattr(case_runner, "run_compile_container", lambda *args, **kwargs: None)
+    monkeypatch.setattr(case_runner, "case_iter_func", run_case)
+    monkeypatch.setattr(ray, "remote", lambda **kwargs: pytest.fail("no Ray task may be created"))
+    scratch = tmp_path / "work"
+    scratch.mkdir()
+    output = ahc_direct.run_candidate({"problem": name, "code": "int main(){}", "budget_s": budget}, scratch)
+    # Upstream stops at the first failed case and scores the rest as zero.
+    assert cases == [(name, budget, index) for index in range(4)]
+    statuses = [case["judge_result"] for case in output["case_results"]]
+    assert len(statuses) == 150 == output["num_public_cases"]
+    assert statuses.count("ACCEPTED") == 3 and statuses.count("TIME_LIMIT_EXCEEDED") == 1
+    assert statuses.count("INTERNAL_ERROR") == 146
+    assert sum(case["absolute_score"] for case in output["case_results"]) == 300
+    # Upstream's per-case /tmp directories land in the candidate's scratch.
+    assert all(Path(directory).parent == scratch for directory in directories)
+
+
+@pytest.mark.skipif(os.environ.get("TTT_TEST_AHC_LINUX") != "1", reason="requires provisioned Linux x86_64 evaluator")
+@pytest.mark.parametrize("name", ["ahc039", "ahc058"])
+def test_real_direct_evaluator_compiles_and_runs_150_cases(name, tmp_path):
+    from evaluation.ahc import AHCDirectEvaluator, check_environment, scratch_root
+    cfg = load_config(name)
+    check_environment(cfg["eval_python"], name)
+    scratch = scratch_root() / f"ttt-ahc-test-{os.getpid()}-{name}"
+    before = set(Path("/tmp").glob("ahc_local_*"))
+    problem = get_problem(name, cfg)
+    problem._evaluator = AHCDirectEvaluator(cfg["eval_python"], budget_s=cfg["budget_s"], scratch=scratch)
+    code = ('#include <iostream>\nint main(){std::cout << "4\\n0 0\\n100000 0\\n100000 100000\\n0 100000\\n";}'
+            if name == "ahc039" else '#include <iostream>\nint main(){for(int i=0;i<500;i++)std::cout<<"-1\\n";}')
+    result = problem.compute_reward(f"```cpp\n{code}\n```", ParentContext(), cfg["sandbox_timeout_s"])
+    assert result.valid, result.msg
+    assert len(result.metrics["ahc_case_results"]) == 150
+    assert result.metrics["ahc_status_counts"] == {"ACCEPTED": 150}
+    bad = problem.compute_reward("```cpp\nint main(){ invalid syntax }\n```", ParentContext(), cfg["sandbox_timeout_s"])
+    assert not bad.valid and bad.reward == 0 and bad.failure_kind == "code"
+    assert bad.metrics["ahc_status_counts"] == {"COMPILATION_ERROR": 150}
+    slow = problem.compute_reward("```cpp\nint main(){ for(;;); }\n```", ParentContext(), cfg["sandbox_timeout_s"])
+    assert slow.failure_kind == "timeout" and slow.metrics["ahc_status_counts"]["TIME_LIMIT_EXCEEDED"] == 1
+    assert not scratch.exists() and set(Path("/tmp").glob("ahc_local_*")) == before

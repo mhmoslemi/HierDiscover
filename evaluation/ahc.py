@@ -1,9 +1,10 @@
-"""CPU-only AHC client. The dedicated interpreter owns a single bounded Ray pool."""
+"""CPU-only AHC clients: a bounded Ray pool, or one pinned worker per candidate."""
 
 import atexit
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -152,6 +153,81 @@ class AHCEvaluator(AHCConnection):
             finally:
                 self.process.stdin.close()
                 self.temporary.cleanup()
+
+
+def _scratch_roots():
+    configured = os.environ.get("TTT_AHC_SCRATCH")
+    return (configured,) if configured else ("/dev/shm", "/tmp")
+
+
+def scratch_root():
+    """RAM-backed when it allows execution: upstream fsyncs every case file."""
+    for root in _scratch_roots():
+        try:
+            with tempfile.TemporaryDirectory(prefix="ttt-ahc-probe-", dir=root) as directory:
+                probe = Path(directory, "probe")
+                probe.write_text("#!/bin/sh\nexit 0\n")
+                probe.chmod(0o700)
+                subprocess.run([str(probe)], check=True, timeout=10)
+            return Path(root)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    raise RuntimeError("AHC needs a writable scratch directory that allows execution: "
+                       + ", ".join(_scratch_roots()))
+
+
+def remove_scratch(token):
+    """Also used by the queue for a worker that was killed before its own cleanup."""
+    for root in _scratch_roots():
+        shutil.rmtree(Path(root, f"ttt-ahc-{token}"), ignore_errors=True)
+
+
+class AHCDirectEvaluator:
+    """Compile and run one candidate's 150 cases, in order, on the caller's CPUs.
+
+    The shared pair queue pins each candidate worker to one whole physical
+    core. Everything this evaluator starts inherits that mask, so no second
+    scheduler (Ray) decides where a timed case runs.
+    """
+
+    job_token = None
+
+    def __init__(self, python, *, budget_s, scratch):
+        self.python = resolve_evaluation_python(python)
+        self.budget_s = budget_s
+        self.scratch = Path(scratch)
+
+    def evaluate(self, problem, code, timeout_s):
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        request_path, result_path, log_path = (
+            self.scratch / name for name in ("request.json", "result.json", "driver.log"))
+        cache = str(cache_directory())
+        request_path.write_text(json.dumps({
+            "problem": problem, "code": code, "budget_s": self.budget_s,
+            "cache": cache, "scratch": str(self.scratch / "work")}))
+        environment = evaluation_environment(self.python)
+        environment.update(CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="",
+                           ROCR_VISIBLE_DEVICES="", ALE_BENCH_CACHE=cache)
+        try:
+            with log_path.open("wb") as log:
+                process = subprocess.Popen(
+                    [self.python, "-m", "evaluation.ahc_direct", str(request_path), str(result_path)],
+                    cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=log)
+                try:
+                    process.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    # The queue reaps the remaining case processes by job token.
+                    process.kill()
+                    process.wait()
+                    raise TimeoutError(
+                        f"AHC candidate exceeded its {timeout_s:g}s infrastructure watchdog") from None
+            if process.returncode or not result_path.is_file():
+                detail = log_path.read_bytes()[-12000:].decode(errors="replace")
+                raise AHCDriverError(f"AHC evaluation driver failed (exit {process.returncode})\n{detail}")
+            return json.loads(result_path.read_text())
+        finally:
+            shutil.rmtree(self.scratch, ignore_errors=True)
 
 
 _evaluators = {}

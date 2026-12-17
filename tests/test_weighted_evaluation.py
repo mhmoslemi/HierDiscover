@@ -541,11 +541,17 @@ def test_b200_plan_uses_yaml_and_200_evaluation_cpus(ahc_problem):
         cfg = yaml.safe_load(Path(job["config"]).read_text())
         assert job["budget_s"] == cfg["budget_s"]
         assert job["sandbox_timeout_s"] == cfg["sandbox_timeout_s"]
-        for key in ("budget_s", "sandbox_timeout_s", "eval_cpus", "local_eval_workers"):
+        for key in ("budget_s", "sandbox_timeout_s", "local_eval_workers"):
             assert plan["evaluator"]["task_configs"][name][key] == cfg[key]
+        # The AHC YAML's two CPUs are for standalone and whole-core runs; this
+        # suite leases one CPU per case and says so on the command line.
+        assert plan["evaluator"]["task_configs"][name]["eval_cpus"] == (2 if name == "erdos" else 1)
+        assert ("--eval-cpus" in job["command"]) == (name != "erdos")
+        if name != "erdos":
+            assert cfg["eval_cpus"] == 2
+            assert job["command"][job["command"].index("--eval-cpus") + 1] == "1"
         assert "--hardware-profile" not in job["command"]
         assert "--coder-model-name" not in job["command"]
-        assert "--eval-cpus" not in job["command"]
         assert "--local-eval-workers" not in job["command"]
     assert plan["jobs"]["erdos"]["environment"]["TMPDIR"] != plan["jobs"][ahc_problem]["environment"]["TMPDIR"]
     assert plan["evaluator"]["workers"] == 103
@@ -640,6 +646,255 @@ def test_b300_pair_mode_still_uses_56_workers_and_112_cpus():
     assert plan["evaluator"]["workers"] == 56
     assert plan["jobs"]["ac1"]["gpu_ids"] == [0, 1]
     assert plan["jobs"]["ac2"]["gpu_ids"] == [2, 3]
+
+
+AHC_PAIR_ARGUMENTS = ["--tasks", "ahc039,ahc058", "--workers", "110", "--model-cores-per-run", "9",
+                      "--ahc039-gpus", "0,1,2,3", "--ahc058-gpus", "4,5,6,7"]
+
+
+def test_ahc_pair_suite_gives_every_worker_one_whole_core():
+    plan = simulated_plan(AHC_PAIR_ARGUMENTS)
+    evaluator = plan["evaluator"]
+    assert evaluator["mode"] == "pairs" and evaluator["workers"] == 110
+    assert plan["total_evaluation_workers"] == 110 and evaluator["task_configs"] == {}
+    cpus = evaluator["cpu_ids"]
+    assert len(cpus) == len(set(cpus)) == 220
+    # Consecutive IDs are the two threads of one physical core (n and n + 128 here).
+    assert all(cpus[index + 1] == cpus[index] + 128 for index in range(0, 220, 2))
+    assert shared_service.cpu_pairs(cpus, 110) == [(core, core + 128) for core in range(18, 128)]
+    models = {name: set(job["cpu_ids"]) for name, job in plan["jobs"].items()}
+    assert all(len(model) == 18 for model in models.values())
+    assert not models["ahc039"] & models["ahc058"]
+    assert not (models["ahc039"] | models["ahc058"]) & set(cpus)
+    assert len(models["ahc039"] | models["ahc058"] | set(cpus)) == 256
+    # The broker itself stays on the model cores, off every timed core.
+    assert set(evaluator["service_cpu_ids"]) == models["ahc039"] | models["ahc058"]
+    command = evaluator["command"]
+    assert command[command.index("--workers") + 1] == "110"
+    assert command[command.index("--service-cpu-ids") + 1] == ",".join(map(str, evaluator["service_cpu_ids"]))
+    assert "--cpu-budget" not in command and "--task-configs" not in command
+    assert plan["jobs"]["ahc039"]["gpu_ids"] == [0, 1, 2, 3]
+    assert plan["jobs"]["ahc058"]["gpu_ids"] == [4, 5, 6, 7]
+    for name, job in plan["jobs"].items():
+        cfg = yaml.safe_load(Path(job["config"]).read_text())
+        assert cfg["problem"] == name and cfg["eval_cpus"] == 2
+        # Each run keeps its own time limit: 3 s for AHC039 on this host, upstream's 2 s for AHC058.
+        assert cfg["budget_s"] == job["budget_s"] == {"ahc039": 3, "ahc058": 2}[name]
+        # The whole-candidate watchdog must outlast 150 full-length cases plus compilation.
+        assert cfg["sandbox_timeout_s"] > 150 * (cfg["budget_s"] + 0.6) + 60
+        assert job["evaluation_backend"] == "shared" and job["evaluation_workers"] == 110
+        assert job["environment"]["CUDA_VISIBLE_DEVICES"] == ",".join(map(str, job["gpu_ids"]))
+        command = job["command"]
+        assert command[command.index("--config") + 1] == str(ROOT / "configs" / f"{name}.yaml")
+        assert command[command.index("--shared-eval-socket") + 1] == evaluator["socket"]
+        assert command[command.index("--hardware-profile") + 1] == "B300_full_ram"
+        assert command[command.index("--coder-model-name") + 1] == "/home/mhm/models/gpt-oss-120b"
+        # Rollout counts, learning rate, time limit and CPUs per case all come from the YAML.
+        assert "--eval-cpus" not in command and "--local-eval-workers" not in command
+    assert (plan["jobs"]["ahc039"]["environment"]["TMPDIR"]
+            != plan["jobs"]["ahc058"]["environment"]["TMPDIR"])
+
+
+def test_ahc_pair_suite_rejects_layouts_it_cannot_isolate(tmp_path):
+    with pytest.raises(ValueError, match="whole two-thread cores"):
+        simulated_plan([*AHC_PAIR_ARGUMENTS[:3], "111", *AHC_PAIR_ARGUMENTS[4:]])
+    with pytest.raises(ValueError, match="GPU assignments overlap"):
+        simulated_plan([*AHC_PAIR_ARGUMENTS[:-1], "3,4,5,6"])
+    # A mixed suite still needs the weighted CPU budget.
+    with pytest.raises(ValueError, match="require --cpu-budget"):
+        simulated_plan(["--tasks", "erdos,ahc039", "--workers", "110"])
+    single = yaml.safe_load((ROOT / "configs" / "ahc039.yaml").read_text())
+    single["eval_cpus"] = 1
+    (tmp_path / "ahc039.yaml").write_text(yaml.safe_dump(single))
+    with pytest.raises(ValueError, match="eval_cpus=2"):
+        simulated_plan([*AHC_PAIR_ARGUMENTS, "--ahc039-config", str(tmp_path / "ahc039.yaml")])
+    # One AHC run alone uses the same pool.
+    plan = simulated_plan(["--tasks", "ahc039", "--workers", "64", "--ahc039-gpus", "0,1,2,3"])
+    assert plan["evaluator"]["workers"] == 64 and len(plan["evaluator"]["cpu_ids"]) == 128
+
+
+FAST_CORES = [0, 1, 16, 17, 32, 33, 48, 49, 64, 65, 80, 81, 96, 97, 112, 113]
+
+
+@pytest.mark.parametrize("environment,workers,cores,fast", [
+    ({}, 110, 8, FAST_CORES),
+    ({"EVAL_WORKERS": "64", "MODEL_CORES_PER_RUN": "12"}, 64, 12, FAST_CORES),
+    ({"FAST_CORES": "", "MODEL_CORES_PER_RUN": "9"}, 110, 9, [])])
+def test_ahc_pair_shell_runner(tmp_path, environment, workers, cores, fast):
+    interpreter = tmp_path / "capture-python"
+    interpreter.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    interpreter.chmod(0o755)
+    captured = subprocess.run(
+        ["sh", str(ROOT / "run-commands" / "ahc039-ahc058-b300.sh"), "--dry-run"],
+        env={**os.environ, "PYTHON": str(interpreter), **environment}, cwd=tmp_path,
+        check=True, capture_output=True, text=True).stdout.splitlines()
+    assert captured[:2] == ["-m", "runtime.run_b300_suite"]
+    args = parser().parse_args(captured[2:])
+    assert args.tasks == "ahc039,ahc058" and args.dry_run and args.cpu_budget is None
+    assert (args.workers, args.model_cores_per_run) == (workers, cores)
+    assert (args.ahc039_gpus, args.ahc058_gpus) == ("0,1,2,3", "4,5,6,7")
+    assert args.model_core_ids == (",".join(map(str, fast)) or None)
+    plan = simulated_plan(captured[2:])
+    evaluation = plan["evaluator"]["cpu_ids"]
+    assert plan["evaluator"]["workers"] == workers and len(evaluation) == 2 * workers
+    # The host's faster cores serve the models; no timed case runs on one.
+    models = {cpu for job in plan["jobs"].values() for cpu in job["cpu_ids"]}
+    assert set(fast) <= models and not set(fast) & set(evaluation)
+    assert not {cpu + 128 for cpu in fast} & set(evaluation)
+    assert all(len(job["cpu_ids"]) == 2 * cores for job in plan["jobs"].values())
+
+
+def test_model_core_ids_must_fit_the_model_reservation():
+    from runtime.run_b300_suite import allocate_cpus
+    # B300 order: sockets interleaved, so each job's cores share a socket.
+    groups = [[core, core + 128] for pair in zip(range(64), range(64, 128)) for core in pair]
+    models, evaluation = allocate_cpus(groups, ["ahc039", "ahc058"], 8, 110, whole_cores=True,
+                                       model_core_ids=FAST_CORES)
+    assert models["ahc039"] == sorted(FAST_CORES[:8] + [core + 128 for core in FAST_CORES[:8]])
+    assert models["ahc058"] == sorted(FAST_CORES[8:] + [core + 128 for core in FAST_CORES[8:]])
+    assert len(evaluation) == 220 and not set(FAST_CORES) & set(evaluation)
+    with pytest.raises(ValueError, match="more cores than the model jobs reserve"):
+        allocate_cpus(groups, ["ahc039", "ahc058"], 7, 110, whole_cores=True, model_core_ids=FAST_CORES)
+    with pytest.raises(ValueError, match="outside the allowed set"):
+        allocate_cpus(groups, ["ahc039", "ahc058"], 8, 110, whole_cores=True, model_core_ids=[999])
+    with pytest.raises(ValueError, match="whole two-thread cores"):
+        allocate_cpus(groups, ["ahc039", "ahc058"], 8, 113, whole_cores=True, model_core_ids=FAST_CORES)
+
+
+def ahc_pair_payload(name="ahc039", eval_cpus=2):
+    return {"config": {"problem": name, "eval_cpus": eval_cpus, "budget_s": 2, "sandbox_timeout_s": 900,
+                       "eval_python": sys.executable},
+            "text": "```cpp\nint main(){}\n```", "parent": {}, "final_answer": None}
+
+
+def test_pair_queue_serves_both_ahc_runs_in_arrival_order(monkeypatch, tmp_path):
+    launched = []
+    monkeypatch.setattr(shared_service, "stop_job", lambda token, process=None: None)
+    monkeypatch.setenv("TTT_AHC_SCRATCH", str(tmp_path / "scratch"))
+    (tmp_path / "scratch").mkdir()
+
+    def launch(row, cpus):
+        launched.append((json.loads(row["payload"])["config"]["problem"], tuple(cpus), Process(), dict(row)))
+        return launched[-1][2]
+
+    queue = SharedQueue(tmp_path / "pairs", [(18, 146), (19, 147)], launch=launch, start_dispatch=False)
+    try:
+        assert set(queue.health()["supported_problems"]) >= {"ac1", "ac2", "ahc039", "ahc058"}
+        # One candidate owns a whole pair: single-CPU case leases belong to the weighted queue.
+        with pytest.raises(ValueError, match="one 2-CPU worker"):
+            queue.submit("run-a", "x", ahc_pair_payload(eval_cpus=1))
+        for namespace, identity, name in (("run-a", "a0", "ahc039"), ("run-b", "b0", "ahc058"),
+                                          ("run-a", "a1", "ahc039")):
+            queue.submit(namespace, identity, ahc_pair_payload(name))
+        queue.thread.start()
+        eventually(lambda: len(launched) == 2)
+        assert [(name, cpus) for name, cpus, _, _ in launched] == [("ahc039", (18, 146)), ("ahc058", (19, 147))]
+        row = launched[0][3]
+        assert queue._worker_environment(row) == {
+            "TTT_AHC_SCRATCH_DIR": str(tmp_path / "scratch" / f"ttt-ahc-{row['token']}")}
+        # Each worker removes its own scratch; the queue does it for a killed worker.
+        leftover = tmp_path / "scratch" / f"ttt-ahc-{row['token']}" / "work"
+        leftover.mkdir(parents=True)
+        launched[0][2].returncode = -9
+        eventually(lambda: len(launched) == 3)
+        assert launched[2][:2] == ("ahc039", (18, 146)) and not leftover.parent.exists()
+        assert queue.result("run-a", "a0") == {"error": "Evaluation worker exited without a result (status -9)"}
+    finally:
+        queue.close()
+
+
+def test_pair_queue_keeps_serving_while_one_worker_cannot_be_reaped(monkeypatch, tmp_path):
+    from evaluation import ahc_processes
+    launched, stuck = [], set()
+    monkeypatch.setenv("TTT_AHC_SCRATCH", str(tmp_path))
+
+    def stop(token, process=None):
+        if token in stuck:
+            raise RuntimeError("Evaluation processes did not exit within 10s; CPU ownership retained")
+
+    monkeypatch.setattr(shared_service, "stop_job", stop)
+    monkeypatch.setattr(ahc_processes, "stop_owned_processes",
+                        lambda variable, token, process=None, *, timeout_s=10: stop(token, process))
+
+    def launch(row, cpus):
+        launched.append((row["identity"], tuple(cpus), Process(), row["token"], row["sequence"]))
+        return launched[-1][2]
+
+    queue = SharedQueue(tmp_path / "pairs", [(18, 146), (19, 147)], launch=launch, start_dispatch=False)
+    try:
+        for identity in ("first", "second", "third", "fourth"):
+            queue.submit("run", identity, ahc_pair_payload())
+        queue.thread.start()
+        eventually(lambda: len(launched) == 2)
+        # The first candidate finished, but a child is stuck in uninterruptible I/O.
+        stuck.add(launched[0][3])
+        (queue.directory / f"job-{launched[0][4]}.result.json").write_text(json.dumps({
+            "reward": asdict(RewardResult(reward=1, valid=True))}))
+        launched[0][2].returncode = 0
+        eventually(lambda: queue.health()["draining"] == 1)
+        health = queue.health()
+        assert health["failure"] is None and health["workers"] == 2
+        assert queue.result("run", "first")["reward"]["valid"]
+        # Its core is not reused; the other worker carries on with the queue.
+        launched[1][2].returncode = 1
+        eventually(lambda: len(launched) == 3)
+        assert launched[2][:2] == ("third", (19, 147))
+        assert queue.health()["draining"] == 1 and queue.health()["queued"] == 1
+        stuck.clear()
+        eventually(lambda: len(launched) == 4, timeout=10)
+        assert launched[3][:2] == ("fourth", (18, 146)) and queue.health()["draining"] == 0
+        assert queue.health()["failure"] is None
+    finally:
+        queue.close()
+
+
+def test_pair_worker_runs_ahc_through_the_direct_evaluator(monkeypatch, tmp_path):
+    from evaluation import ahc
+    for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS"):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+    monkeypatch.delenv("TTT_SHARED_AHC_SOCKET", raising=False)
+    monkeypatch.setenv("TTT_AHC_SCRATCH_DIR", str(tmp_path / "ttt-ahc-token"))
+    calls = []
+
+    def evaluate(self, problem, code, timeout_s):
+        calls.append((self.python, self.budget_s, str(self.scratch), problem, code, timeout_s))
+        return {"case_results": [{"absolute_score": 5, "judge_result": "ACCEPTED"}] * 150}
+
+    monkeypatch.setattr(ahc.AHCDirectEvaluator, "evaluate", evaluate)
+    result = execute_payload(ahc_pair_payload("ahc058"), [18, 146], enforce_affinity=False)
+    assert result["valid"] and result["raw_score"] == 5 and result["code"] == "int main(){}"
+    assert calls == [(sys.executable, 2, str(tmp_path / "ttt-ahc-token"), "ahc058", "int main(){}", 900)]
+    assert os.environ["OMP_NUM_THREADS"] == "2"
+
+
+def test_pair_client_sends_the_evaluation_interpreter_for_ahc_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(shared_service, "stop_job", lambda token, process=None: None)
+    queue = SharedQueue(tmp_path / "pairs", [(18, 146)], launch=lambda row, cpus: Process())
+    with tempfile.TemporaryDirectory(prefix="hd-pairs-", dir="/tmp") as directory:
+        with SharedServer(str(Path(directory) / "broker.sock"), queue) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            clients = []
+            try:
+                for name in ("ahc039", "ac2"):
+                    cfg = SimpleNamespace(problem=name, eval_cpus=2, budget_s=2, local_eval_workers=110,
+                                          sandbox_timeout_s=900, eval_python="../env_cpp/bin/python3",
+                                          shared_eval_socket=str(server.server_address))
+                    clients.append(SharedEvaluator(cfg, tmp_path / name))
+                    assert clients[-1].capacity == 1 and clients[-1].mode == "pairs"
+                    assert ("eval_python" in clients[-1].config) == (name == "ahc039")
+                    assert "local_eval_workers" not in clients[-1].config
+                single = SimpleNamespace(problem="ahc058", eval_cpus=1, sandbox_timeout_s=900,
+                                         shared_eval_socket=str(server.server_address))
+                with pytest.raises(ValueError, match="two CPUs per worker"):
+                    SharedEvaluator(single, tmp_path / "single")
+            finally:
+                for client in clients:
+                    client.close()
+                server.shutdown()
+                thread.join(5)
+                queue.close()
 
 
 @pytest.mark.parametrize("name", ["erdos", "ahc039", "ahc058"])

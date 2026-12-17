@@ -37,14 +37,14 @@ import uuid
 import numpy as np
 from dataclasses import asdict, dataclass, field, replace
 
-from config_validation import AC_ARCHIVE_MAX_POINTS, PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
+from config_validation import AC1_MAX_POINTS, AC2_ARCHIVE_MAX_POINTS, PARENT_SELECTION_MODES, UPSTREAM_ARCHIVE_PROBLEMS
 
 
-AC1_CONSTRUCTION_LIMITS = (1, AC_ARCHIVE_MAX_POINTS)
+AC1_CONSTRUCTION_LIMITS = (1, AC1_MAX_POINTS)
 CONSTRUCTION_LIMITS = {
     "hadamard": (841, 841),
     "sums_diffs": (2, 512),
-    "ac2": (1, AC_ARCHIVE_MAX_POINTS),
+    "ac2": (1, AC2_ARCHIVE_MAX_POINTS),
     "erdos": (1, 5_000),
 }
 
@@ -132,8 +132,9 @@ class PUCTSampler:
         self.ac1_archive = ac1_ttt_rollouts or ac1_archive_seed is not None
         self.problem_name = problem_name
         self.upstream_archive = problem_name in UPSTREAM_ARCHIVE_PROBLEMS
+        self._is_ac1 = self.ac1_archive or problem_name == "ac1"
         self.construction_limits = (
-            AC1_CONSTRUCTION_LIMITS if self.ac1_archive else CONSTRUCTION_LIMITS.get(problem_name))
+            AC1_CONSTRUCTION_LIMITS if self._is_ac1 else CONSTRUCTION_LIMITS.get(problem_name))
         self._refresh_seed = refresh_seed
         self._last_seed_refresh_step = None
         self._last_seed_refresh_picks = []
@@ -231,7 +232,7 @@ class PUCTSampler:
         if self.construction_limits is None:
             return True
         length = state.construction_length
-        if length is None and state.construction is not None:
+        if state.construction is not None and (length is None or self._is_ac1):
             length = len(state.construction)
         low, high = self.construction_limits
         return not length or low <= length <= high
@@ -586,6 +587,11 @@ class PUCTSampler:
         seed_ids = set(payload.get("seed_ids", ()))
         if not seed_ids.issubset(restored_ids):
             raise ValueError("sampler checkpoint references missing seed states")
+        if self._is_ac1:
+            # Older AC1 checkpoints may contain parents above the current limit.
+            restored = [s for s in restored if self._accepts_construction(s)]
+            if not restored or not seed_ids.issubset(s.id for s in restored):
+                raise ValueError("AC1 checkpoint has no usable archive or an oversized seed")
         previous_archive = archive_problem is None and self.upstream_archive
         if previous_archive and self.construction_limits is not None:
             keys = {self._archive_key(s) for s in restored if s.id in seed_ids}

@@ -85,6 +85,11 @@ def stop_job(token, process=None):
     stop_owned_processes("TTT_SHARED_JOB_TOKEN", token, process)
 
 
+def _remove_job_scratch(token):
+    from evaluation.ahc import remove_scratch
+    remove_scratch(token)
+
+
 def reap_service_jobs(state_dir):
     """Reap abandoned workers without starting a queue or disturbing a live broker."""
     directory = Path(state_dir)
@@ -106,9 +111,11 @@ def _validate_payload(payload):
     cfg = payload["config"]
     if cfg.get("problem") not in SUPPORTED_PROBLEMS:
         raise ValueError(f"Shared evaluation supports {sorted(SUPPORTED_PROBLEMS)}")
-    expected = 1 if cfg.get("problem") in AHC_PROBLEMS else 2
-    if cfg.get("eval_cpus") != expected:
-        raise ValueError(f"Shared {cfg['problem']} evaluations require eval_cpus={expected}")
+    # AHC: one leased CPU per case in the weighted suite, or one whole
+    # two-CPU pair worker per candidate. Each queue enforces its own value.
+    allowed = (1, 2) if cfg.get("problem") in AHC_PROBLEMS else (2,)
+    if cfg.get("eval_cpus") not in allowed:
+        raise ValueError(f"Shared {cfg['problem']} evaluations require eval_cpus in {allowed}")
     timeout = cfg.get("sandbox_timeout_s")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Each request needs its own positive finite sandbox timeout")
@@ -136,11 +143,17 @@ def execute_payload(payload, pair, status_path=None, *, enforce_affinity=True):
     cfg = dict(payload["config"])
     cfg["os_scheduled_cpu_evaluation"] = False
     problem = get_problem(cfg["problem"], cfg)
-    if cfg["problem"] in AHC_PROBLEMS:
+    if cfg["problem"] in AHC_PROBLEMS and os.environ.get("TTT_SHARED_AHC_SOCKET"):
         from evaluation.ahc import AHCConnection
         problem._evaluator = AHCConnection(
             os.environ["TTT_SHARED_AHC_SOCKET"], budget_s=cfg["budget_s"],
             eval_cpus=cfg["eval_cpus"], job_token=os.environ["TTT_SHARED_JOB_TOKEN"])
+    elif cfg["problem"] in AHC_PROBLEMS:
+        # Pair queue: this process already owns its two CPUs. Compile and run
+        # the 150 cases here, in order, instead of through a Ray pool.
+        from evaluation.ahc import AHCDirectEvaluator
+        problem._evaluator = AHCDirectEvaluator(
+            cfg["eval_python"], budget_s=cfg["budget_s"], scratch=os.environ["TTT_AHC_SCRATCH_DIR"])
 
     def report(deadline):
         if status_path is not None:
@@ -165,7 +178,8 @@ def _execute_file(request_path, result_path, status_path, pair):
 class SharedQueue:
     """Durable admission order and exactly one owner for every CPU pair."""
 
-    supported_problems = PAIRED_PROBLEMS
+    supported_problems = PAIRED_PROBLEMS | AHC_PROBLEMS
+    pair_cpus = 2  # Every request owns one whole pair; the weighted queue leases CPUs itself.
 
     def __init__(self, state_dir, pairs, *, launch=None, start_dispatch=True):
         self.directory = Path(state_dir).resolve()
@@ -177,6 +191,10 @@ class SharedQueue:
             self.lock_file.close()
             raise RuntimeError("Another evaluator owns this queue") from None
         self.pairs = list(pairs)
+        # slot -> [job token, worker process, next retry]: the job has ended but
+        # part of its process tree has not exited, so its CPU pair is not free.
+        self.draining = {}
+        self.scratch = None
         self.condition = threading.Condition(threading.RLock())
         self.db = sqlite3.connect(self.directory / "queue.sqlite3", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -191,9 +209,9 @@ class SharedQueue:
         self.db.execute("CREATE TABLE IF NOT EXISTS retired_namespaces(namespace TEXT PRIMARY KEY)")
         self.db.execute("CREATE INDEX IF NOT EXISTS jobs_state_sequence ON jobs(state,sequence)")
         # An old broker must have released its lock before we touch old workers.
-        for row in self.db.execute("SELECT sequence,token,state FROM jobs WHERE state IN ('queued','running')").fetchall():
+        for row in self.db.execute("SELECT sequence,token,state,slot FROM jobs WHERE state IN ('queued','running')").fetchall():
             if row["state"] == "running":
-                stop_job(row["token"])
+                self._reap(row["slot"], row, None)
             result_path = self.directory / f"job-{row['sequence']}.result.json"
             try:
                 completed = json.loads(result_path.read_text())
@@ -222,7 +240,7 @@ class SharedQueue:
                     "mode": "pairs", "supported_problems": sorted(self.supported_problems),
                     "cpu_ids": [cpu for pair in self.pairs for cpu in pair],
                     "queued": counts.get("queued", 0), "running": counts.get("running", 0),
-                    "failure": self.failure}
+                    "draining": len(self.draining), "failure": self.failure}
 
     def submit(self, namespace, identity, payload):
         if (not isinstance(namespace, str) or not namespace or len(namespace) > 128
@@ -231,6 +249,8 @@ class SharedQueue:
         _validate_payload(payload)
         if payload["config"]["problem"] not in self.supported_problems:
             raise ValueError(f"This service supports {sorted(self.supported_problems)}")
+        if self.pair_cpus is not None and payload["config"]["eval_cpus"] != self.pair_cpus:
+            raise ValueError(f"This service runs each evaluation on one {self.pair_cpus}-CPU worker")
         encoded = canonical(payload)
         digest = hashlib.sha256(encoded.encode()).hexdigest()
         with self.condition:
@@ -290,8 +310,8 @@ class SharedQueue:
             for row in rows:
                 for slot, (sequence, process, _deadline) in list(self.active.items()):
                     if sequence == row["sequence"]:
-                        stop_job(row["token"], process)
-                        self._release_resources(row)
+                        if self._reap(slot, row, process):
+                            self._release_resources(row)
                         del self.active[slot]
             sequences = [row[0] for row in self.db.execute(
                 "SELECT sequence FROM jobs WHERE namespace=? AND state IN ('queued','running')", (namespace,))]
@@ -311,7 +331,42 @@ class SharedQueue:
     def _release_resources(self, row, response=None):
         """Called only after the candidate's process tree has been reaped."""
 
+    def _reap(self, slot, row, process):
+        """True once the job's whole process tree is gone and its CPUs are free."""
+        try:
+            stop_job(row["token"], process)
+        except RuntimeError as error:
+            if not self.pairs:
+                raise  # The weighted queue has no per-slot ownership to retain.
+            # A child inside sync(2) or other uninterruptible I/O ignores SIGKILL
+            # until that call returns. Keep this pair out of service and go on
+            # with the others, instead of failing every run on the queue.
+            self.draining[slot] = [row["token"], process, time.monotonic() + 1.0]
+            print(f"[shared-eval] worker {slot} is draining: {error}", flush=True)
+            return False
+        _remove_job_scratch(row["token"])
+        return True
+
+    def _retry_draining(self):
+        from evaluation.ahc_processes import stop_owned_processes
+        for slot, (token, process, due) in list(self.draining.items()):
+            if time.monotonic() < due:
+                continue
+            try:
+                stop_owned_processes("TTT_SHARED_JOB_TOKEN", token, process, timeout_s=0.05)
+            except RuntimeError:
+                self.draining[slot][2] = time.monotonic() + 1.0
+                continue
+            del self.draining[slot]
+            _remove_job_scratch(token)
+            print(f"[shared-eval] worker {slot} finished draining", flush=True)
+
     def _worker_environment(self, row):
+        if json.loads(row["payload"])["config"]["problem"] in AHC_PROBLEMS:
+            if self.scratch is None:
+                from evaluation.ahc import scratch_root
+                self.scratch = scratch_root()
+            return {"TTT_AHC_SCRATCH_DIR": str(self.scratch / f"ttt-ahc-{row['token']}")}
         return {}
 
     def _launch(self, row, pair):
@@ -342,14 +397,15 @@ class SharedQueue:
             if code is None and time.monotonic() < deadline:
                 continue
             row = self.db.execute("SELECT * FROM jobs WHERE sequence=?", (sequence,)).fetchone()
-            stop_job(row["token"], process)
+            reaped = self._reap(slot, row, process)
             path = self.directory / f"job-{sequence}.result.json"
             try:
                 response = json.loads(path.read_text())
             except (OSError, ValueError):
                 response = {"error": "Evaluation worker exceeded its infrastructure watchdog"
                             if code is None else f"Evaluation worker exited without a result (status {code})"}
-            self._release_resources(row, response)
+            if reaped:
+                self._release_resources(row, response)
             state = "done" if "reward" in response else "failed"
             self.db.execute("UPDATE jobs SET state=?,result=?,payload='',finished=? WHERE sequence=?",
                             (state, canonical(response), time.time(), sequence))
@@ -364,8 +420,9 @@ class SharedQueue:
                     if self.stopping:
                         return
                     self._collect_completed()
+                    self._retry_draining()
                     for slot, pair in enumerate(self.pairs):
-                        if slot in self.active:
+                        if slot in self.active or slot in self.draining:
                             continue
                         row = self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY sequence LIMIT 1").fetchone()
                         if row is None:
@@ -401,10 +458,10 @@ class SharedQueue:
         if self.thread.ident is not None:
             self.thread.join(timeout=10)
         with self.condition:
-            for sequence, process, _deadline in self.active.values():
+            for slot, (sequence, process, _deadline) in self.active.items():
                 row = self.db.execute("SELECT * FROM jobs WHERE sequence=?", (sequence,)).fetchone()
-                stop_job(row["token"], process)
-                self._release_resources(row)
+                if self._reap(slot, row, process):
+                    self._release_resources(row)
             self.active.clear()
             self.db.execute("UPDATE jobs SET state='queued',slot=NULL WHERE state='running'")
             self.db.commit()
@@ -464,6 +521,9 @@ def main():
     parser.add_argument("--state-dir")
     parser.add_argument("--workers", type=int, default=75)
     parser.add_argument("--cpu-ids", required=True)
+    parser.add_argument("--service-cpu-ids",
+                        help="CPUs for this broker itself, outside the worker pairs, so its queue "
+                             "and status traffic never shares a core with a timed evaluation.")
     parser.add_argument("--cpu-budget", type=int,
                         help="Weighted evaluation CPU budget; requires --task-configs.")
     parser.add_argument("--task-configs", type=Path,
@@ -482,6 +542,12 @@ def main():
         parser.error("The shared evaluator requires Linux CPU affinity")
     if args.cpu_budget is None:
         pairs = cpu_pairs(ids, args.workers, allowed=os.sched_getaffinity(0))
+        if args.service_cpu_ids:
+            own = {int(value) for value in args.service_cpu_ids.split(",")}
+            if own & set(ids):
+                parser.error("--service-cpu-ids must not overlap the worker pairs")
+            # Workers start here and then pin themselves to their own pair.
+            os.sched_setaffinity(0, own)
     elif (args.cpu_budget < 2 or len(ids) != args.cpu_budget or len(set(ids)) != len(ids)
           or not set(ids) <= os.sched_getaffinity(0) or not args.task_configs):
         parser.error("Weighted evaluation needs distinct allowed CPUs matching --cpu-budget and --task-configs")

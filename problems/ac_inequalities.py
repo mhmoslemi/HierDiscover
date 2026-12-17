@@ -12,82 +12,76 @@ from __future__ import annotations
 
 import inspect
 import json
+from dataclasses import replace
 from typing import Any, List
 
 import numpy as np
 
-from config_validation import AC_MAX_POINTS
+from config_validation import AC1_MAX_POINTS, AC2_MAX_POINTS
 from evaluation.sandbox import run_code
-from examples.ac_inequalities.seeds import fft_seed_program
+from examples.ac_inequalities.seeds import fft_seed_program, upstream_ac1_seed_program
 from problems.base import ParentContext, Problem, RewardResult, SeedState
 from prompts.task import ac1, ac2, ac_common
 from prompts.utils import render_state_context
 
 
-def evaluate_sequence(sequence: list) -> float:
-    """
-    Evaluates a sequence of coefficients with enhanced security checks.
-    Returns np.inf if the input is invalid.
-    """
-    if not isinstance(sequence, list):
-        return np.inf
-    if not sequence:
-        return np.inf
-    for x in sequence:
-        if isinstance(x, bool) or not isinstance(x, (int, float)):
-            return np.inf
-        if np.isnan(x) or np.isinf(x):
-            return np.inf
-    sequence = [float(x) for x in sequence]
-    sequence = [max(0, x) for x in sequence]
-    sequence = [min(1000.0, x) for x in sequence]
-    n = len(sequence)
-    b_sequence = np.convolve(sequence, sequence)
-    max_b = max(b_sequence)
-    sum_a = np.sum(sequence)
-    if sum_a < 0.01:
-        return np.inf
-    return float(2 * n * max_b / (sum_a**2))
-
-
-evaluate_sequence_ac1 = evaluate_sequence
-
-
-def evaluate_sequence(sequence: list) -> float:
+def _ac_heights(sequence: list) -> np.ndarray:
     if not isinstance(sequence, list):
         raise ValueError("Invalid sequence type")
     if not sequence:
         raise ValueError("Empty sequence")
-    for x in sequence:
-        if isinstance(x, bool) or not isinstance(x, (int, float)):
-            raise ValueError("Invalid sequence element type")
-        if np.isnan(x) or np.isinf(x):
-            raise ValueError("Invalid sequence element value")
-    sequence = [float(x) for x in sequence]
-    sequence = [max(0, x) for x in sequence]
-    if np.sum(sequence) < 0.01:
+    if not all(isinstance(x, float) or (isinstance(x, int) and not isinstance(x, bool))
+               for x in sequence):
+        raise ValueError("Invalid sequence element type")
+    try:
+        heights = np.asarray(sequence, dtype=np.float64)
+    except OverflowError as exc:
+        raise ValueError("Invalid sequence element value") from exc
+    if not np.isfinite(heights).all():
+        raise ValueError("Invalid sequence element value")
+    return np.clip(heights, 0.0, 1000.0, out=heights)
+
+
+def _ac_self_convolution(heights: np.ndarray) -> np.ndarray:
+    """Full linear self-convolution, using one FFT worker per evaluation."""
+    from scipy.fft import irfft, next_fast_len, rfft
+
+    size = 2 * heights.size - 1
+    nfft = next_fast_len(size, real=True)
+    spectrum = rfft(heights, n=nfft, workers=1)
+    spectrum *= spectrum
+    return irfft(spectrum, n=nfft, workers=1, overwrite_x=True)[:size]
+
+
+def evaluate_sequence_ac1(sequence: list) -> float:
+    try:
+        heights = _ac_heights(sequence)
+    except ValueError:
+        return np.inf
+    mass = heights.sum()
+    if mass < 0.01:
+        return np.inf
+    peak = _ac_self_convolution(heights).max()
+    return float(2 * heights.size * peak / mass**2)
+
+
+def _ac2_bound(heights: np.ndarray) -> float:
+    mass = heights.sum()
+    if mass < 0.01:
         raise ValueError("Sum of sequence is too close to zero.")
-    sequence = [min(1000.0, x) for x in sequence]
-
-    convolution_2 = np.convolve(sequence, sequence)
-    num_points = len(convolution_2)
-    x_points = np.linspace(-0.5, 0.5, num_points + 2)
-    x_intervals = np.diff(x_points)
-    y_points = np.concatenate(([0], convolution_2, [0]))
-    l2_norm_squared = 0.0
-    for i in range(len(convolution_2) + 1):
-        y1 = y_points[i]
-        y2 = y_points[i + 1]
-        h = x_intervals[i]
-        interval_l2_squared = (h / 3) * (y1**2 + y1 * y2 + y2**2)
-        l2_norm_squared += interval_l2_squared
-    norm_1 = np.sum(np.abs(convolution_2)) / (len(convolution_2) + 1)
-    norm_inf = np.max(np.abs(convolution_2))
-    C_lower_bound = l2_norm_squared / (norm_1 * norm_inf)
-    return C_lower_bound
+    c = _ac_self_convolution(heights)
+    # With zero endpoints each square occurs twice and each adjacent product
+    # once. Grid spacing cancels against the L1 norm, and sum(c) = mass**2.
+    # Elementwise reductions avoid starting a BLAS thread pool per candidate.
+    energy = 2 * np.sum(c * c) + np.sum(c[:-1] * c[1:])
+    return float(energy / (3 * mass**2 * c.max()))
 
 
-evaluate_sequence_ac2 = evaluate_sequence
+def evaluate_sequence_ac2(sequence: list) -> float:
+    return _ac2_bound(_ac_heights(sequence))
+
+
+evaluate_sequence = evaluate_sequence_ac2
 
 
 class ACInequalities(Problem):
@@ -107,33 +101,43 @@ class ACInequalities(Problem):
             self.maximize = False
             if self.target is None:
                 self.target = ac1.TARGET
-            self._evaluate = evaluate_sequence_ac1
-            self._eval_src = inspect.getsource(evaluate_sequence_ac1)
+            evaluators = (evaluate_sequence_ac1,)
         else:
             self.entrypoint = "construct_function"
             self.metric_name = "lower bound"
             self.maximize = True
             if self.target is None:
                 self.target = ac2.TARGET
-            self._evaluate = evaluate_sequence_ac2
-            self._eval_src = inspect.getsource(evaluate_sequence_ac2)
+            evaluators = (_ac2_bound, evaluate_sequence_ac2)
+
+        # The standalone sandbox and the independent verifier use the same math.
+        self._eval_src = "\n".join(inspect.getsource(fn) for fn in (
+            _ac_heights, _ac_self_convolution, *evaluators))
+        self._eval_src += f"\nevaluate_sequence = {evaluators[-1].__name__}\n"
 
     # ------------------------------------------------------------------
     def build_prompt(self, parent: ParentContext) -> List[dict]:
-        task = ac1 if self.problem_type == "ac1" else ac2
-        state_ctx = render_state_context(
-            self.metric_name, self.target, parent, maximize=self.maximize,
-            score_precision=12, starter_program=bool(parent.metrics.get("ac_starter_program")),
-        )
-        if parent.construction is not None and len(parent.construction):
-            state_ctx += ac_common.CONSTRUCTION_LENGTH.format(size=len(parent.construction))
+        is_ac1 = self.problem_type == "ac1"
+        task = ac1 if is_ac1 else ac2
         budget_s = self.budget_s
         sandbox_timeout_s = self.cfg.get("sandbox_timeout_s")
         if sandbox_timeout_s is not None:
             budget_s = min(budget_s, float(sandbox_timeout_s))
+        starter = bool(parent.metrics.get("ac_starter_program"))
+        if is_ac1 and starter:
+            # Show TTT's LP example without replacing the archived seed.
+            parent = replace(parent, code=upstream_ac1_seed_program(budget_s))
+        state_ctx = render_state_context(
+            self.metric_name, self.target, parent, maximize=self.maximize,
+            score_precision=15 if is_ac1 else 12, starter_program=starter,
+        )
+        if parent.construction is not None and len(parent.construction):
+            state_ctx += ac_common.CONSTRUCTION_LENGTH.format(size=len(parent.construction))
         return [{"role": "user", "content": task.TASK_PROMPT.format(
             evaluator=task.EVALUATOR, literature=task.LITERATURE, state_ctx=state_ctx,
-            budget_s=budget_s, max_cpus=self.sandbox_max_cpus, max_points=AC_MAX_POINTS,
+            budget_s=budget_s, max_cpus=self.sandbox_max_cpus,
+            max_points=AC1_MAX_POINTS if is_ac1 else AC2_MAX_POINTS,
+            focus=ac1.search_focus(parent.raw_score) if is_ac1 else "",
         )}]
 
     # ------------------------------------------------------------------
@@ -153,25 +157,26 @@ class ACInequalities(Problem):
             res.msg = "bad_return_sequence"
             res.failure_kind = "code"
             return res
-        if any(isinstance(x, bool) or not isinstance(x, (int, float))
-               or not np.isfinite(x) for x in output):
+        if self.problem_type == "ac1" and len(output) > AC1_MAX_POINTS:
+            res.msg = f"AC1 returned {len(output):,} heights, limit {AC1_MAX_POINTS:,}"
+            res.failure_kind = "constraint"
+            return res
+        try:
+            heights = _ac_heights(output)
+        except ValueError:
             res.msg = "bad_return_values"
             res.failure_kind = "code"
             return res
-        # AC entrypoints return only the construction, not a model-reported
-        # score. Unlike Erdos there is therefore no claimed-vs-computed scalar
-        # and no numerical comparison tolerance to tune: independently run the
-        # authoritative evaluator once and trust only that result.
+        # Independently score the returned construction, ignoring any printed score.
         try:
             if self.problem_type == "ac1":
                 timeout_s = 30 * 60
                 if self.cfg.get("verification_timeout_s") is not None:
                     timeout_s = min(timeout_s, self.cfg["verification_timeout_s"])
                 verification = run_code(
-                    f"import numpy as np\n\n{self._eval_src}\n\ndef verify():\n"
-                    f"    return evaluate_sequence({json.dumps(output, allow_nan=False)})\n",
-                    "verify", timeout_s=timeout_s, hard_timeout=True,
-                    max_cpus=self.sandbox_max_cpus,
+                    f"import json\nimport numpy as np\n\n{self._eval_src}\n\ndef verify():\n"
+                    f"    return evaluate_sequence(json.loads({json.dumps(output, allow_nan=False)!r}))\n",
+                    "verify", timeout_s=timeout_s, hard_timeout=True, max_cpus=1,
                     memory_limit_bytes=(int(self.cfg["eval_memory_mb"]) * 1024**2
                                         if "eval_memory_mb" in self.cfg else None))
                 if not verification["ok"]:
@@ -185,7 +190,7 @@ class ACInequalities(Problem):
                     raise ValueError(verification["error"])
                 result = float(verification["value"])
             else:
-                result = float(self._evaluate(output))
+                result = _ac2_bound(heights)
         except Exception as exc:
             if "verification_timeout_s" in self.cfg:
                 from evaluation.nibi_worker import InfrastructureError
@@ -194,11 +199,7 @@ class ACInequalities(Problem):
             res.msg = f"invalid_solution: {exc}"
             res.failure_kind = "constraint"
             return res
-        invalid_score = (
-            not np.isfinite(result) or result <= 0.0
-            if self.problem_type == "ac1" else result == np.inf
-        )
-        if invalid_score:
+        if not np.isfinite(result) or result <= 0.0:
             res.msg = f"invalid_score: {result}"
             res.failure_kind = "constraint"
             return res

@@ -45,6 +45,27 @@ standalone B300 launcher; `--rna-eval-python` changes that path. The manifest
 records both evaluation pools. RNA's log is `rna.log`; it never connects to the
 shared AC evaluator. A shared-service restart does not restart the RNA job.
 
+## AHC039 and AHC058
+
+```sh
+sh run-commands/ahc039-ahc058-b300.sh --dry-run
+sh run-commands/ahc039-ahc058-b300.sh
+```
+
+| Job | GPUs | Evaluation workers | Reserved logical CPUs |
+| --- | --- | --- | --- |
+| AHC039 | 0,1,2,3 | Shares the 110-worker FIFO with AHC058 | 220 shared with AHC058 |
+| AHC058 | 4,5,6,7 | Shares the 110-worker FIFO with AHC039 | Same 220 CPUs |
+
+A suite of only AHC tasks gives every worker one whole physical core, and each
+worker runs one candidate's 150 cases in order on it. The host's 16 faster
+cores (`FAST_CORES` in the script, passed as `--model-core-ids`) go to the model
+jobs, 8 per run, so all evaluation workers run at the same speed. Set
+`EVAL_WORKERS`, `MODEL_CORES_PER_RUN` or `FAST_CORES` in the environment to
+change the split. Rollout counts, learning rate, time limit and watchdog come from
+`configs/ahc039.yaml` and `configs/ahc058.yaml`; details are in
+`run-commands/ahc/README.md`. Task console logs are `ahc039.log` and `ahc058.log`.
+
 ## AC1, AC2, and Hadamard
 
 From the repository root, inspect this host's launch plan, then start it:

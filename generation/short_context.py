@@ -2,17 +2,21 @@
 
 CONTEXT_WINDOW = 32_768
 PHASE1_CONTEXT = 26_000
+# TTT-Discover sets phase1_max_tokens per task (examples/ahc/env.py). Tasks
+# that are not listed keep PHASE1_CONTEXT.
+PHASE1_CONTEXT_BY_PROBLEM = {"ahc039": 22_000, "ahc058": 25_000}
 CONTEXT_BUFFER = 50
 PHASE2_PREFILL = "\n\n... okay, I am out of thinking tokens. I need to send my final message now."
 FINAL_CHANNEL = "<|channel|>final<|message|>"
 FINAL_MARKER = "<|end|><|start|>assistant" + FINAL_CHANNEL
 
 
-def phase1_budget(prompt_length):
-    budget = PHASE1_CONTEXT - prompt_length
+def phase1_budget(prompt_length, limit=None):
+    limit = PHASE1_CONTEXT if limit is None else int(limit)
+    budget = limit - prompt_length
     if budget <= 0:
         raise ValueError(
-            f"Prompt length {prompt_length} exceeds phase1_max_tokens {PHASE1_CONTEXT}.")
+            f"Prompt length {prompt_length} exceeds phase1_max_tokens {limit}.")
     return budget
 
 
@@ -21,10 +25,10 @@ def _contains(tokens, pattern):
                for i in range(len(tokens) - len(pattern) + 1))
 
 
-def phase2_request(tokenizer, prompt_ids, tokens):
+def phase2_request(tokenizer, prompt_ids, tokens, limit=None):
     """Return the continuation prefix, budget and injected response span, if needed."""
     stop = tokenizer.encode("<|return|>", add_special_tokens=False)
-    if (len(tokens) < phase1_budget(len(prompt_ids))
+    if (len(tokens) < phase1_budget(len(prompt_ids), limit)
             or (stop and tokens[-len(stop):] == stop)):
         return None
     injected = []
@@ -38,12 +42,16 @@ def phase2_request(tokenizer, prompt_ids, tokens):
     return prefix, CONTEXT_WINDOW - len(prefix) - CONTEXT_BUFFER, span
 
 
-async def complete_short_context(tokenizer, prompt_ids, sample):
-    """Sample both phases; sample(ids, budget) returns tokens and optional logprobs."""
-    tokens, logprobs = await sample(prompt_ids, phase1_budget(len(prompt_ids)))
+async def complete_short_context(tokenizer, prompt_ids, sample, limit=None):
+    """Sample both phases; sample(ids, budget) returns tokens and optional logprobs.
+
+    limit is the task's phase-1 token allowance (prompt + thinking); None
+    selects PHASE1_CONTEXT.
+    """
+    tokens, logprobs = await sample(prompt_ids, phase1_budget(len(prompt_ids), limit))
     tokens = list(tokens)
     logprobs = list(logprobs) if logprobs is not None else None
-    continuation = phase2_request(tokenizer, prompt_ids, tokens)
+    continuation = phase2_request(tokenizer, prompt_ids, tokens, limit)
     if continuation is None:
         return tokens, logprobs, None
     prefix, budget, span = continuation

@@ -31,6 +31,7 @@ def ahc_admission(cpu_count, cfg):
 
 class WeightedQueue(SharedQueue):
     supported_problems = WEIGHTED_EVALUATION_PROBLEMS
+    pair_cpus = None  # CPUs are leased per request here, not owned as a fixed pair.
 
     def __init__(self, state_dir, cpu_ids, configs, *, ahc_evaluator=None,
                  launch=None, start_dispatch=True):

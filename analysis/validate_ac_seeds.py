@@ -29,12 +29,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 from scipy.fft import next_fast_len
 
+from config_validation import AC1_MAX_POINTS, AC2_MAX_POINTS, AC2_ARCHIVE_MAX_POINTS
 from examples.ac_inequalities import fft_ac1, fft_ac2
-from examples.ac_inequalities.seeds import fft_seed_program
+from examples.ac_inequalities.seeds import fft_seed_program, upstream_ac1_seed_program
 from problems.ac_inequalities import (
     ACInequalities, evaluate_sequence_ac1, evaluate_sequence_ac2,
 )
 from problems.base import ParentContext
+from prompts.task import ac1, ac2
 from prompts.utils import render_state_context
 from search.sampler import PUCTSampler, State
 
@@ -51,7 +53,61 @@ def parent_context(seed):
     return ParentContext(**asdict(seed))
 
 
+def reference_evaluator(task):
+    """Use the original direct-convolution formula shown in the prompt."""
+    namespace = {}
+    exec(task.EVALUATOR.strip().removeprefix("```python").removesuffix("```"), namespace)
+    return namespace["evaluate_sequence"]
+
+
 class SeedNumerics(unittest.TestCase):
+    def test_verifiers_match_direct_convolution(self):
+        rng = np.random.default_rng(42)
+        cases = [
+            [0.01], [0, 2, 0, 0, 5], [0.25, 1.5, -4, 1100, 750, 0],
+            [0] * 19 + [3.0], [1.0, 0, 1.0, 0, 1.0],
+            *(rng.uniform(-0.3, 1.5, n).tolist() for n in (7, 32, 137, 1021, 4096)),
+        ]
+        for task, evaluator in ((ac1, evaluate_sequence_ac1), (ac2, evaluate_sequence_ac2)):
+            direct = reference_evaluator(task)
+            for values in cases:
+                with self.subTest(task=task.__name__, size=len(values)):
+                    self.assertAlmostEqual(evaluator(values), direct(values), places=12)
+
+    def test_invalid_sequences_keep_original_failure_modes(self):
+        for values in (None, [], (1,), [True], ["1"], [1j], [np.nan], [np.inf],
+                       [-np.inf], [0.0], [-1, 0.009]):
+            with self.subTest(values=values):
+                self.assertEqual(evaluate_sequence_ac1(values), np.inf)
+                with self.assertRaises(ValueError):
+                    evaluate_sequence_ac2(values)
+        for name in ("ac1", "ac2"):
+            problem = ACInequalities(problem_config(name))
+            for values in ([True], ["1"], [np.inf], [np.nan]):
+                result = problem.score(values, "")
+                self.assertFalse(result.valid)
+                self.assertEqual(result.msg, "bad_return_values")
+                self.assertEqual(result.failure_kind, "code")
+
+    def test_full_size_sandbox_and_independent_score(self):
+        # Repeating all cells equally leaves the piecewise-constant function unchanged.
+        base = [0.25, 0.0, 1.0, 0.8, 0.2]
+        for name, task, size in (("ac1", ac1, AC1_MAX_POINTS), ("ac2", ac2, AC2_MAX_POINTS)):
+            with self.subTest(name=name):
+                problem = ACInequalities(problem_config(name))
+                direct = reference_evaluator(task)(base)
+                code = (f"```python\ndef {problem.entrypoint}():\n"
+                        f"    values = np.repeat({base!r}, {size // len(base)}).tolist()\n"
+                        "    print(evaluate_sequence(values))\n"
+                        "    return values\n```")
+                result = problem.compute_reward(code, ParentContext(), timeout_s=20)
+                self.assertTrue(result.valid, result.msg + result.stdout)
+                self.assertEqual(len(result.construction), size)
+                self.assertAlmostEqual(float(result.stdout), direct, places=12)
+                self.assertAlmostEqual(result.raw_score, direct, places=12)
+                expected = 1 / (1e-8 + direct) if name == "ac1" else direct
+                self.assertAlmostEqual(result.reward, expected, places=12)
+
     def test_fft_matches_authoritative_formula(self):
         rng = np.random.default_rng(2026)
         for module, official in ((fft_ac1, evaluate_sequence_ac1), (fft_ac2, evaluate_sequence_ac2)):
@@ -86,7 +142,7 @@ class SeedNumerics(unittest.TestCase):
 
     def test_zero_budget_keeps_parent_and_does_not_resize_it(self):
         for module, entrypoint in ((fft_ac1, "propose_candidate"), (fft_ac2, "construct_function")):
-            parent = np.linspace(0, 3, 524_288)
+            parent = np.linspace(0, 3, 300_000 if module is fft_ac1 else 524_288)
             module.height_sequence_1 = parent.copy()
             answer = getattr(module, entrypoint)(budget_s=0)
             self.assertIsInstance(answer, list)
@@ -111,17 +167,28 @@ class SeedNumerics(unittest.TestCase):
             self.assertGreaterEqual(answer.min(), 0)
             self.assertLessEqual(answer.max(), 1000)
 
-    def test_seed_prompt_and_refresh_use_current_program(self):
+    def test_seed_prompt_and_refresh(self):
         for name in ("ac1", "ac2"):
             problem = ACInequalities(problem_config(name, 7))
             seed = problem.seed_states()[0]
             self.assertEqual(len(set(seed.construction)), 1)
             self.assertAlmostEqual(seed.raw_score, 2 if name == "ac1" else 2 / 3, places=12)
             prompt = problem.build_prompt(parent_context(seed))[0]["content"]
-            self.assertIn("600,000", prompt)
             self.assertIn("not yet run on this starting construction", prompt)
-            self.assertIn("BUDGET_SECONDS = 7.0", prompt)
             self.assertNotIn("last code we ran", prompt)
+            if name == "ac1":
+                self.assertIn(upstream_ac1_seed_program(7), prompt)
+                self.assertIn("within 7 seconds", prompt)
+                self.assertIn("at most 300,000", prompt)
+                self.assertIn("MAX_POINTS = 300000", seed.code)
+                self.assertIn("Starting construction's upper bound (lower is better)", prompt)
+                self.assertIn("Target: 1.5027.", prompt)
+                self.assertIn("asymmetric shapes", prompt)
+                self.assertNotIn("BUDGET_SECONDS", prompt)
+            else:
+                self.assertIn("600,000", prompt)
+                self.assertIn("BUDGET_SECONDS = 7.0", prompt)
+                self.assertNotIn("Suggested focus", prompt)
             refresh = problem.refresh_ac1_seed if name == "ac1" else problem.refresh_ac2_seed
             sampler = PUCTSampler(num_seeds=1, seed_states=[seed], problem_name=name,
                                   ac1_ttt_rollouts=name == "ac1", refresh_seed=refresh)
@@ -130,9 +197,55 @@ class SeedNumerics(unittest.TestCase):
             selected = sampler.sample_states(1, step_idx=0)[0]
             self.assertEqual(selected.code, seed.code)
             self.assertTrue(selected.metrics["ac_starter_program"])
+            limit = AC1_MAX_POINTS if name == "ac1" else AC2_ARCHIVE_MAX_POINTS
             children = [State.make(1, seed.value, f"candidate_{length}", raw_score=seed.raw_score,
-                                   construction_length=length) for length in (524_288, 600_000, 600_001)]
+                                   construction_length=length)
+                        for length in (262_144, limit, limit + 1)]
             self.assertEqual(sampler.update([(child, selected) for child in children], prune=False)["unique_new"], 2)
+
+    def test_ac1_limit_applies_to_scoring_and_restored_parents(self):
+        self.assertEqual(fft_ac1.MAX_POINTS, AC1_MAX_POINTS)
+        self.assertEqual(fft_ac2.MAX_POINTS, AC2_MAX_POINTS)
+        problem = ACInequalities(problem_config("ac1"))
+        result = problem.score([1.] * 300_001, "")
+        self.assertFalse(result.valid)
+        self.assertEqual(result.failure_kind, "constraint")
+        self.assertIn("300,001", result.msg)
+        for ttt in (True, False):
+            sampler = PUCTSampler(num_seeds=1, problem_name="ac1", ac1_ttt_rollouts=ttt,
+                                  seed_states=problem.seed_states())
+            parent = sampler.sample_states(1)[0]
+            good = State.make(1, 0.65, "good", raw_score=1.53, construction=[1.] * 300_000)
+            large = State.make(1, 0.66, "large", raw_score=1.52, construction=[1.] * 300_001)
+            self.assertEqual(sampler.update([(good, parent), (large, parent)])["unique_new"], 1)
+            checkpoint = sampler.state_dict()
+            checkpoint["states"].append(asdict(large))
+            sampler.load_state_dict(checkpoint)
+            self.assertEqual(sampler.archive_size(), 2)
+            self.assertEqual(sampler.best_state().id, good.id)
+            self.assertEqual(len(sampler.best_state().construction), 300_000)
+
+    def test_ac1_guidance_uses_raw_score_and_previous_feedback(self):
+        cfg = dict(problem_config("ac1"), sandbox_timeout_s=90, eval_cpus=1, target=1.50268)
+        problem = ACInequalities(cfg)
+        for score, focus in (
+            (1.53, "asymmetric shapes"), (1.515, "coarse-grid restarts"),
+            (1.5051333792676864, "Alternate smooth minimax"), (1.504, "Track the active lags"),
+            (1.5028, "Reduce near-tied peaks"), (1.5026682671361564, "small verified improvements"),
+        ):
+            with self.subTest(score=score):
+                parent = ParentContext(code="def propose_candidate(): return [1.]",
+                                       construction=[1.], raw_score=score, previous_raw_score=1.7,
+                                       observation="x"*600 + "final feedback")
+                prompt = problem.build_prompt(parent)[0]["content"]
+                self.assertIn(focus, prompt)
+                self.assertIn(f"{1.7:.15f} -> {score:.15f}", prompt)
+                self.assertIn("Target: 1.50268.", prompt)
+                self.assertIn("final feedback", prompt)
+                self.assertIn(parent.code, prompt)
+                self.assertNotIn("solve_convolution_lp", prompt)
+                self.assertIn("within 90 seconds", prompt)
+                self.assertIn("at most 1 CPU", prompt)
 
     def test_default_prompt_precision_is_unchanged(self):
         parent = ParentContext(code="pass", raw_score=1.23456789123)
@@ -176,7 +289,7 @@ class SeedNumerics(unittest.TestCase):
             result = problem.compute_reward(selected.code, initial, timeout_s=15)
             self.assertTrue(result.valid, result.msg + "\n" + result.stdout)
             self.assertIsInstance(result.construction, list)
-            self.assertLessEqual(len(result.construction), 600_000)
+            self.assertLessEqual(len(result.construction), AC1_MAX_POINTS if name == "ac1" else AC2_MAX_POINTS)
             child = State.make(1, result.reward, result.code,
                                parents=[{"id": selected.id, "timestep": selected.timestep}],
                                raw_score=result.raw_score, construction=result.construction,

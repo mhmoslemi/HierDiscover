@@ -10,9 +10,17 @@ evaluate those programs, update the archive and train, then repeat. These files
 provide the initial example for the model to modify. Evaluated children carry
 their own program, construction, and feedback into later iterations.
 
-`fft_ac1.py` and `fft_ac2.py` are standalone programs included in the prompt by
-`seeds.fft_seed_program`. The host fills in the configured time budget and the
-shared 600,000-point limit. Candidate programs receive the current parent as
+The AC1 prompt shows TTT-Discover's linear programming example on a fresh
+seed. The accompanying guidance changes with the parent's raw score, from
+exploring asymmetric shapes to refining many nearly tied convolution peaks.
+AC1 accepts up to 300,000 heights. The scorer rejects longer lists before
+verification. The sampler excludes oversized parents when loading older
+checkpoints and preserves historical best-score records.
+
+The archive stores the standalone FFT starters from `seeds.fft_seed_program`.
+The benchmark below runs those starters. AC2 shows its FFT starter in the
+initial prompt and keeps a 600,000-point prompt limit and a 2,000,000-point
+archive limit. Candidate programs receive the current parent as
 `height_sequence_1`, without file or network access.
 
 - AC1 uses float64 FFT minimax gradients, coarse-grid convolution LP refinement
@@ -22,13 +30,23 @@ shared 600,000-point limit. Candidate programs receive the current parent as
   padding can be removed without changing its score.
 - Both check time inside optimizer callbacks and preserve the best unsmoothed
   score, including the supplied parent. The numerical starter never needs a GPU.
-- Final evaluation and reward conversion remain in `problems/ac_inequalities.py`.
-  The internal FFT objective is floating-point numerical scoring, not an exact
-  integer certificate.
+
+## Scoring
+
+The sandbox's `evaluate_sequence` and the independent scorer in
+`problems/ac_inequalities.py` use a single-worker float64 FFT. Padding to at
+least `2*n - 1` points and squaring the complex spectrum gives the full linear
+self-convolution. AC1 takes its peak. AC2 sums the squared values and adjacent
+products to integrate the piecewise-linear curve, including both zero endpoints.
+Neither scorer needs a GPU or a multithreaded BLAS reduction.
+
+The prompts retain the direct formulas as references. FFT roundoff can change
+the last few digits. The checks below compare both scorers with those formulas
+and exercise the full 300,000-point AC1 and 600,000-point AC2 sandbox paths.
 
 Initial prompts identify the code as an unrun starter. Later prompts show the
-actual parent program and its evaluated score. AC feedback uses twelve decimal
-places; other problems retain their existing display precision. Selected seeds
+actual parent program and its evaluated score. AC1 feedback uses fifteen decimal
+places and AC2 uses twelve. Selected seeds
 are refreshed with the current program, while saved-parent replay retains the
 checkpoint's program.
 

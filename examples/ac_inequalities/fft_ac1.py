@@ -6,7 +6,7 @@ from scipy.fft import rfft, irfft, next_fast_len
 from scipy.optimize import Bounds, linprog, minimize, minimize_scalar
 
 BUDGET_SECONDS = 1000.0
-MAX_POINTS = 600_000
+MAX_POINTS = 300_000
 
 
 class SearchDeadline(Exception):

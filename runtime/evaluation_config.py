@@ -32,9 +32,12 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
         merged["evaluation_backend"] = "shared"
         merged["shared_eval_socket"] = str(Path(shared_socket).expanduser().resolve())
         if merged["problem"] in WEIGHTED_EVALUATION_PROBLEMS:
-            expected = 2 if merged["problem"] == "erdos" else 1
-            if merged.get("eval_cpus") != expected:
-                raise ValueError(f"Shared {merged['problem']} evaluation requires eval_cpus={expected}")
+            # AHC: 2 = one whole-core pair worker per candidate (upstream's two
+            # CPUs per case); 1 = single-CPU case leases in the weighted suite.
+            # The service rejects the value that does not match its own mode.
+            allowed = (2,) if merged["problem"] == "erdos" else (1, 2)
+            if merged.get("eval_cpus") not in allowed:
+                raise ValueError(f"Shared {merged['problem']} evaluation requires eval_cpus in {allowed}")
             print("[config] shared CPU budget: YAML execution limits and candidate caps retained")
         else:
             merged["eval_cpus"] = 2

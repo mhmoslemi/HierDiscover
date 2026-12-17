@@ -54,7 +54,8 @@ def parser():
         result.add_argument(f"--{task}-resume", default=None, metavar="RUN_DIR")
         result.add_argument(f"--{task}-gpus", default=gpu_ids)
     result.add_argument("--workers", type=_positive_int, default=None,
-                        help="Legacy two-CPU worker budget (default: 75); includes RNA's private workers.")
+                        help="Two-CPU worker budget (default: 75); includes RNA's private workers. "
+                             "A suite of only AHC tasks gets one whole physical core per worker.")
     result.add_argument("--cpu-budget", type=_positive_int, default=None,
                         help="Total evaluation CPUs for Erdős and one AHC problem, independent of model CPUs.")
     result.add_argument("--rna-workers", type=_positive_int, default=15,
@@ -65,6 +66,9 @@ def parser():
                         help="Whole physical CPU cores reserved for each GPU job (default: 6).")
     result.add_argument("--cpu-ids", default=None,
                         help="Optional allowed CPU subset, e.g. 0-191 (Linux affinity still applies).")
+    result.add_argument("--model-core-ids", default=None,
+                        help="CPUs whose physical cores go to the model jobs first, e.g. a host's "
+                             "higher-frequency cores. Keeps timed AHC evaluation on equal cores.")
     result.add_argument("--coder-model-name", default=None,
                         help="Optional checkpoint override; Erdős/AHC otherwise use their YAMLs.")
     result.add_argument("--suite-dir", default=None,
@@ -126,8 +130,18 @@ def physical_core_groups(cpu_ids, topology_root=Path("/sys/devices/system/cpu"))
             for group in row if group is not None]
 
 
-def allocate_cpus(groups, tasks, model_cores, workers, *, cpu_budget=None):
+def allocate_cpus(groups, tasks, model_cores, workers, *, cpu_budget=None, whole_cores=False,
+                  model_core_ids=()):
     groups = [list(group) for group in groups]
+    if model_core_ids:
+        preferred = set(model_core_ids)
+        if not preferred <= {cpu for group in groups for cpu in group}:
+            raise ValueError("--model-core-ids contains CPUs outside the allowed set")
+        # Stable: the socket interleaving still alternates these between jobs.
+        groups.sort(key=lambda group: not preferred.intersection(group))
+        if sum(bool(preferred.intersection(group)) for group in groups) > len(tasks) * model_cores:
+            raise ValueError("--model-core-ids names more cores than the model jobs reserve; "
+                             "the rest would be used for evaluation. Raise --model-cores-per-run.")
     required_model_cores = len(tasks) * model_cores
     if len(groups) < required_model_cores:
         raise ValueError(f"Need {required_model_cores} physical CPU cores for the GPU jobs")
@@ -135,6 +149,16 @@ def allocate_cpus(groups, tasks, model_cores, workers, *, cpu_budget=None):
     model = {task: [] for task in tasks}
     for index, group in enumerate(groups[:required_model_cores]):
         model[tasks[index % len(tasks)]].extend(group)
+    if whole_cores:
+        # One worker per physical core, listed as thread, sibling, thread, ...
+        # so the service's consecutive pairs never split a core between two
+        # timed evaluations.
+        cores = [group for group in groups[required_model_cores:] if len(group) == 2][:workers]
+        if len(cores) < workers:
+            raise ValueError(f"Need {workers} whole two-thread cores for evaluation after reserving model "
+                             f"cores; only {len(cores)} remain. Adjust --workers or --model-cores-per-run.")
+        return ({task: sorted(cpus) for task, cpus in model.items()},
+                [cpu for core in cores for cpu in core])
     available = [cpu for group in groups[required_model_cores:] for cpu in group]
     needed = cpu_budget if cpu_budget is not None else workers * 2
     if len(available) < needed:
@@ -258,12 +282,15 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
     if not tasks or len(tasks) != len(set(tasks)) or any(task not in TASK_GPUS for task in tasks):
         raise ValueError(f"--tasks must contain distinct choices from {','.join(TASK_GPUS)}")
     weighted = args.cpu_budget is not None
+    # A suite of only AHC tasks shares one FIFO of whole-core pair workers.
+    ahc_pairs = not weighted and set(tasks) <= AHC_PROBLEMS
     if weighted and args.cpu_budget < 2:
         raise ValueError("--cpu-budget must provide at least two evaluation CPUs")
     if weighted and (set(tasks) - WEIGHTED_EVALUATION_PROBLEMS or args.workers is not None):
         raise ValueError("--cpu-budget is for Erdős/AHC and cannot be combined with --workers")
-    if set(tasks) & WEIGHTED_EVALUATION_PROBLEMS and not weighted:
-        raise ValueError("Erdős/AHC require --cpu-budget, e.g. --cpu-budget 200")
+    if set(tasks) & WEIGHTED_EVALUATION_PROBLEMS and not weighted and not ahc_pairs:
+        raise ValueError("Erdős/AHC require --cpu-budget, e.g. --cpu-budget 200 "
+                         "(a suite of only AHC tasks uses --workers)")
     if weighted:
         from evaluation.weighted_queue import select_ahc_problem
         select_ahc_problem(tasks)
@@ -286,9 +313,12 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
     if private_workers > worker_budget or (shared_tasks and shared_workers < 1):
         raise ValueError("--workers must cover RNA's private workers and at least one worker for shared tasks")
     total_workers = private_workers + shared_workers
-    model_cpus, eval_cpus = allocate_cpus(groups, tasks, args.model_cores_per_run, total_workers,
-                                         cpu_budget=args.cpu_budget)
-    eval_cpus, rna_cpus = partition_evaluation_cpus(groups, eval_cpus, private_workers)
+    model_cpus, eval_cpus = allocate_cpus(
+        groups, tasks, args.model_cores_per_run, total_workers, cpu_budget=args.cpu_budget,
+        whole_cores=ahc_pairs, model_core_ids=parse_ids(args.model_core_ids) if args.model_core_ids else ())
+    rna_cpus = []
+    if not ahc_pairs:  # Sorting here would break the thread/sibling pairing.
+        eval_cpus, rna_cpus = partition_evaluation_cpus(groups, eval_cpus, private_workers)
     if available_ram_gib is None:
         from runtime.host_memory import host_memory_info
         info = host_memory_info()
@@ -323,7 +353,10 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
             raise ValueError(f"{path} must select {task}")
         gpu_ids = parse_ids(getattr(args, f"{task}_gpus"))
         expected_gpus = 1 if task == "rna" or task in WEIGHTED_EVALUATION_PROBLEMS else 2
-        if len(gpu_ids) != expected_gpus:
+        if ahc_pairs:
+            if config["eval_cpus"] != 2:
+                raise ValueError(f"{task} YAML must use eval_cpus=2 for whole-core pair workers")
+        elif len(gpu_ids) != expected_gpus:
             raise ValueError(f"{task} requires exactly {expected_gpus} GPU(s)")
         if used_gpus.intersection(gpu_ids):
             raise ValueError("GPU assignments overlap between tasks")
@@ -345,9 +378,14 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         if weighted:
             from evaluation.weighted_queue import EXECUTION_KEYS, ahc_admission
             expected_cpus = 2 if task == "erdos" else 1
-            if config["eval_cpus"] != expected_cpus:
+            if task == "erdos" and config["eval_cpus"] != expected_cpus:
                 raise ValueError(f"{task} YAML must use eval_cpus={expected_cpus}")
             task_configs[task] = {key: config[key] for key in EXECUTION_KEYS}
+            if task in AHC_PROBLEMS:
+                # This suite leases one CPU per case. The YAML's two-CPU value
+                # belongs to standalone runs and to whole-core pair workers.
+                task_configs[task]["eval_cpus"] = expected_cpus
+                command.extend(["--eval-cpus", str(expected_cpus)])
             capacity = min(config["local_eval_workers"], len(eval_cpus) // expected_cpus)
             if task in AHC_PROBLEMS:
                 task_configs[task]["eval_python"] = os.path.abspath(os.path.join(
@@ -387,15 +425,21 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         shared_workers = total_workers = sum(job["evaluation_workers"] for job in jobs.values())
     service_command = [sys.executable, "-m", "evaluation.shared_service", "--socket", str(socket_path),
                        "--state-dir", str(suite_dir / "evaluation"), "--cpu-ids", ",".join(map(str, eval_cpus))]
+    # AHC cases are timed: keep the broker's own queue and status traffic on
+    # the model cores, away from every worker's core.
+    service_cpus = sorted(cpu for cpus in model_cpus.values() for cpu in cpus) if ahc_pairs else []
     if weighted:
         service_command.extend(["--cpu-budget", str(args.cpu_budget), "--task-configs", str(suite_dir / "evaluation-configs.json")])
     else:
         service_command.extend(["--workers", str(shared_workers)])
+        if service_cpus:
+            service_command.extend(["--service-cpu-ids", ",".join(map(str, service_cpus))])
     return {"version": 1, "suite_id": suite_id, "directory": str(suite_dir),
             "service_restarts": args.service_restarts,
             "memory": memory, "gpu_inventory": inventory, "jobs": jobs,
             "total_evaluation_workers": total_workers,
             "evaluator": {"socket": str(socket_path), "workers": shared_workers, "cpu_ids": eval_cpus,
+                          "service_cpu_ids": service_cpus,
                           "mode": "weighted" if weighted else "pairs", "task_configs": task_configs,
                           "state_dir": str(suite_dir / "evaluation"),
                           "log": str(suite_dir / "evaluation.log"),
@@ -517,7 +561,8 @@ def run_plan(plan, startup_timeout_s):
 
     def start_service(evaluation, environment, log):
         nonlocal service
-        service = _spawn(evaluation["command"], evaluation["cpu_ids"], environment, log)
+        service = _spawn(evaluation["command"],
+                         evaluation["cpu_ids"] + evaluation.get("service_cpu_ids", []), environment, log)
         evaluation["pid"] = service.pid
         evaluation["status"] = "starting"
         _write_manifest(plan)
@@ -660,6 +705,13 @@ def main(argv=None):
             model_path = Path(job["coder_model_name"])
             if model_path.is_absolute() and not model_path.is_dir():
                 raise ValueError(f"Checkpoint not found: {model_path}")
+        if plan["evaluator"] is not None and plan["evaluator"]["mode"] == "pairs":
+            import yaml
+            from evaluation.ahc import check_environment
+            for task, job in plan["jobs"].items():
+                if task in AHC_PROBLEMS:
+                    # Find a missing cache or compiler before any model loads.
+                    check_environment(yaml.safe_load(Path(job["config"]).read_text())["eval_python"], task)
         return run_plan(plan, args.startup_timeout_s)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"[suite] {error}", file=sys.stderr, flush=True)

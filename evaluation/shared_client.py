@@ -105,7 +105,10 @@ class SharedEvaluator:
             identity["socket"] = self.socket_path
             atomic_json(path, identity)
             self.namespace = identity["namespace"]
-            keys = EVALUATION_CONFIG_KEYS + (WEIGHTED_CONFIG_KEYS if self.mode == "weighted" else ())
+            # A pair worker starts the AHC driver itself and needs its interpreter.
+            keys = EVALUATION_CONFIG_KEYS + (
+                WEIGHTED_CONFIG_KEYS if self.mode == "weighted"
+                else ("eval_python",) if cfg.problem in AHC_PROBLEMS else ())
             self.config = {key: getattr(cfg, key) for key in keys if hasattr(cfg, key)}
             self.pending = {}
             self.states = {}

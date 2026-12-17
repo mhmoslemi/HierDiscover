@@ -559,7 +559,8 @@ def _hf_short_result(model, tokenizer, prompt_ids, device, options):
         tokens = output[0, len(ids):].tolist()
         return tokens, None
 
-    tokens, logprobs, span = asyncio.run(complete_short_context(tokenizer, prompt_ids, sample))
+    tokens, logprobs, span = asyncio.run(complete_short_context(
+        tokenizer, prompt_ids, sample, options.get("phase1_context")))
     text = _canonical_generated_text(tokenizer, tokens, tokenizer.decode(tokens, skip_special_tokens=True))
     return text, tokens, logprobs, span
 
@@ -1427,7 +1428,8 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                       if return_logprobs else None)
             return tokens, values
 
-        tokens, values, span = await complete_short_context(tokenizer, tokenizer.encode(prompt), sample)
+        tokens, values, span = await complete_short_context(
+            tokenizer, tokenizer.encode(prompt), sample, options.get("phase1_context"))
         text = _canonical_generated_text(tokenizer, tokens, tokenizer.decode(tokens, skip_special_tokens=True))
         return text, tokens, array("f", values) if values is not None else None, span
 
@@ -1726,7 +1728,7 @@ def _vllm_worker_loop(rank, gpu_id, model_name, max_seq_length, load_in_4bit,
                 prompt_len = len(tokenizer.encode(prompt))
                 if gen_kwargs.get("context_short", False):
                     from generation.short_context import phase1_budget
-                    phase1_budget(prompt_len)
+                    phase1_budget(prompt_len, gen_kwargs.get("phase1_context"))
                 max_tokens = min(
                     int(gen_kwargs["max_new_tokens"]),
                     int(max_seq_length) - int(prompt_len),
@@ -2600,7 +2602,7 @@ class GenerationPool:
                         show_progress=True, counts_by_group=None,
                         return_logprobs=False, progress_desc="rollouts",
                         full_policy_sampling=False, top_k=None, min_p=None, seed_epoch=0,
-                        context_short=False):
+                        context_short=False, phase1_context=None):
         """
         Stream generation results as each worker result arrives.
 
@@ -2634,7 +2636,7 @@ class GenerationPool:
                 max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p,
                 return_logprobs=return_logprobs, full_policy_sampling=full_policy_sampling,
                 top_k=top_k, min_p=min_p, progress_desc=progress_desc, show_progress=show_progress,
-                seed_epoch=seed_epoch, context_short=context_short)
+                seed_epoch=seed_epoch, context_short=context_short, phase1_context=phase1_context)
             return
         gen_kwargs = {
             "max_new_tokens": max_new_tokens,
@@ -2646,6 +2648,8 @@ class GenerationPool:
             "seed_epoch": int(seed_epoch),
             "context_short": bool(context_short),
         }
+        if phase1_context is not None:
+            gen_kwargs["phase1_context"] = int(phase1_context)
         if top_k is not None:
             gen_kwargs["top_k"] = int(top_k)
         if min_p is not None:
@@ -2690,7 +2694,7 @@ class GenerationPool:
     def _iter_coder_jobs(self, jobs, *, step_idx, total_expected, adapter_path,
                          max_new_tokens, temperature, top_p, return_logprobs,
                          full_policy_sampling, top_k, min_p, progress_desc,
-                         show_progress, seed_epoch=0, context_short=False):
+                         show_progress, seed_epoch=0, context_short=False, phase1_context=None):
         """Dispatch fixed coder jobs while the caller scores and saves results."""
         # Bound completed long-response buffering when the consumer is slow.
         outputs = queue.Queue(maxsize=max(2, 2 * self.num_workers))
@@ -2706,7 +2710,7 @@ class GenerationPool:
                         return_logprobs=return_logprobs,
                         full_policy_sampling=full_policy_sampling,
                         top_k=top_k, min_p=min_p, seed_epoch=seed_epoch,
-                        context_short=context_short)) as stream:
+                        context_short=context_short, phase1_context=phase1_context)) as stream:
                     for item in stream:
                         while not stopped.is_set():
                             try:
@@ -2747,7 +2751,7 @@ class GenerationPool:
     def _dispatch_coder_jobs(self, jobs, stopped, *, step_idx, total_expected,
                              adapter_path, max_new_tokens, temperature, top_p,
                              return_logprobs, full_policy_sampling, top_k, min_p, seed_epoch=0,
-                             context_short=False):
+                             context_short=False, phase1_context=None):
         """Feed the planned samples into available vLLM decoding slots."""
         pending = deque()
         inflight = {rank: set() for rank in range(self.num_workers)}
@@ -2764,6 +2768,8 @@ class GenerationPool:
             micro_batch=self.gen_micro_batch, return_logprobs=bool(return_logprobs),
             full_policy_sampling=bool(full_policy_sampling), seed_rank=0, seed_epoch=int(seed_epoch),
             context_short=bool(context_short))
+        if phase1_context is not None:
+            options["phase1_context"] = int(phase1_context)
         if top_k is not None:
             options["top_k"] = int(top_k)
         if min_p is not None:
@@ -3073,7 +3079,7 @@ class HybridHFGenerationPool:
                         show_progress=True, counts_by_group=None,
                         progress_desc="rollouts",
                         full_policy_sampling=False, top_k=None, min_p=None, seed_epoch=0,
-                        context_short=False):
+                        context_short=False, phase1_context=None):
         counts = ([int(group_size)] * len(prompts_by_group)
                   if counts_by_group is None
                   else [int(value) for value in counts_by_group])
@@ -3101,7 +3107,7 @@ class HybridHFGenerationPool:
                         counts_by_group=remote_counts,
                         full_policy_sampling=full_policy_sampling,
                         top_k=top_k, min_p=min_p, seed_epoch=seed_epoch,
-                        context_short=context_short):
+                        context_short=context_short, phase1_context=phase1_context):
                     events.put(("result", item))
             except BaseException as exc:
                 events.put(("error", exc))
@@ -3151,6 +3157,8 @@ class HybridHFGenerationPool:
                 "min_p": min_p,
                 "context_short": context_short,
             }
+            if phase1_context is not None:
+                local_kwargs["phase1_context"] = phase1_context
             for group_idx, results in self._local_iter(**local_kwargs):
                 yield from drain_remote(block=False)
                 if bar is not None:

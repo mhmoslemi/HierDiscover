@@ -8,6 +8,8 @@ from models.coder_profiles import PACKED_GPT_OSS_PROFILES
 
 
 B200_MODEL_DIR = Path("/root/nas/Mohammad/models")
+# Local checkpoint directories on the full-RAM hosts: B200, then B300.
+MODEL_DIRS = (B200_MODEL_DIR, Path("/home/mhm/models"))
 HOPPER_GPU_MEMORY_GIB = {"H100": 80.0, "H200": 140.0}
 
 
@@ -18,10 +20,15 @@ def uses_throughput_profile(profile):
 def local_checkpoint(model_name, profile):
     owner, _, name = str(model_name).lower().partition("/")
     if profile == "B200_full_ram" and owner == "openai" and name in PACKED_GPT_OSS_PROFILES:
-        path = B200_MODEL_DIR / name
-        if path.is_dir():
-            print(f"[hardware] local checkpoint: {path}")
-            return str(path)
+        for directory in MODEL_DIRS:
+            path = directory / name
+            try:
+                found = path.is_dir()
+            except OSError:  # e.g. /root is not searchable for the B300 user
+                found = False
+            if found:
+                print(f"[hardware] local checkpoint: {path}")
+                return str(path)
     return model_name
 
 
