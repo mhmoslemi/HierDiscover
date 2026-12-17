@@ -3,7 +3,7 @@
 import math
 from pathlib import Path
 
-from config_validation import SHARED_EVALUATION_PROBLEMS, normalize_evaluation
+from config_validation import SHARED_EVALUATION_PROBLEMS, WEIGHTED_EVALUATION_PROBLEMS, normalize_evaluation
 
 
 def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
@@ -31,7 +31,7 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
         merged["evaluation"] = {"local": False, "nibi": [], "vulcan": []}
         merged["evaluation_backend"] = "shared"
         merged["shared_eval_socket"] = str(Path(shared_socket).expanduser().resolve())
-        if merged["problem"] in {"erdos", "ahc039"}:
+        if merged["problem"] in WEIGHTED_EVALUATION_PROBLEMS:
             expected = 2 if merged["problem"] == "erdos" else 1
             if merged.get("eval_cpus") != expected:
                 raise ValueError(f"Shared {merged['problem']} evaluation requires eval_cpus={expected}")

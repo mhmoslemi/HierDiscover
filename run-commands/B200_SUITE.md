@@ -1,16 +1,16 @@
-# Erdős and AHC039 on B200
+# Erdős and AHC058 on B200
 
 From the repository root, using the training Python environment:
 
 ```sh
-sh run-commands/erdos-ahc039-b200.sh --dry-run
-sh run-commands/erdos-ahc039-b200.sh
+sh run-commands/erdos-ahc058-b200.sh --dry-run
+sh run-commands/erdos-ahc058-b200.sh
 ```
 
-The launcher assigns physical GPU 6 to Erdős and GPU 7 to AHC039. It reads
-`configs/erdos.yaml` and `configs/ahc039.yaml` on each explicit launch, retaining
+The launcher assigns physical GPU 6 to Erdős and GPU 7 to AHC058. It reads
+`configs/erdos.yaml` and `configs/ahc058.yaml` on each explicit launch, retaining
 their model/hardware profiles, prompts, training/search settings, evaluation
-budgets, timeouts, and interpreter. `--erdos-config` and `--ahc039-config` select
+budgets, timeouts, and interpreter. `--erdos-config` and `--ahc058-config` select
 different YAMLs. The existing B200 hardware profile resolves the local model.
 
 The shared evaluator has **200 logical CPUs exclusively for evaluation**.
@@ -42,8 +42,8 @@ and never interrupt an already running candidate.
 
 The scheduler keeps a small AHC allowance while that task is live so long Erdős
 evaluations cannot occupy all 200 CPUs before AHC produces its next answer. The
-allowance is derived from AHC's case budget and watchdog. With 10 seconds per
-case and a 530-second watchdog, it is 8 CPUs. When AHC exits, those CPUs become
+allowance is derived from AHC's case budget and watchdog. With AHC058's current
+2 seconds per case and 530-second watchdog, it is 2 CPUs. When AHC exits, those CPUs become
 available to Erdős. Larger allocation changes take effect as active work finishes.
 
 AHC candidate admission is bounded separately from case parallelism. At most
@@ -62,9 +62,9 @@ CPUs; the old `--workers` option is incompatible with this mode.
 Resume each run independently:
 
 ```sh
-sh run-commands/erdos-ahc039-b200.sh \
+sh run-commands/erdos-ahc058-b200.sh \
     --erdos-resume runs/ERDOS_RUN \
-    --ahc039-resume runs/AHC039_RUN
+    --ahc058-resume runs/AHC058_RUN
 ```
 
 Each run has its own supervisor, adapters, archive, logs and caches. The printed
@@ -74,4 +74,15 @@ and reap old candidate processes before reusing their CPUs. Automatic trainer
 restarts retain the launch snapshot; later YAML edits apply on the next explicit
 launch. A task failure does not stop the other task.
 
+Cleanup allows up to 10 seconds for killed native/Ray processes to exit and
+retains their CPUs until then. A stuck process is reported with its PID and
+state. Clients retain pending requests through a broker failure and allow the
+existing 120-second reconnect window for the suite to restart the service.
+
+To resume Erdős while starting a fresh AHC058 run, pass only `--erdos-resume`.
+Each resume directory must match its selected problem; an AHC039 run cannot
+be resumed as AHC058.
+
+The earlier `erdos-ahc039-b200.sh` runner remains available with its AHC039 YAML
+and `--ahc039-resume` option. Each suite supports one AHC problem at a time.
 The existing AC1/AC2 B300 launchers retain their fixed two-CPU FIFO mode.

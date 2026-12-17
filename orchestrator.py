@@ -2445,7 +2445,7 @@ def _main(trainer_startup, run_resources):
         if shared_evaluator is not None and shared_evaluator.mode == "weighted":
             evaluation_mode = (f"shared {shared_evaluator.cpu_count}-CPU budget; "
                                f"up to {shared_evaluator.capacity} {cfg.problem} candidates; "
-                               f"{cfg.eval_cpus} CPUs per " + ("case" if cfg.problem == "ahc039" else "evaluation"))
+                               f"{cfg.eval_cpus} CPUs per " + ("case" if cfg.problem in {"ahc039", "ahc058"} else "evaluation"))
         else:
             evaluation_mode = (f"shared FIFO, {shared_evaluator.capacity} total workers, "
                                f"{cfg.eval_cpus} CPUs per evaluation" if shared_evaluator is not None

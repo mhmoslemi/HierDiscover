@@ -299,17 +299,22 @@ worker.serve({'cpu_ids': [2, 3], 'eval_cpus': 2, 'problem': 'ahc039', 'cache': '
         process.stderr.close()
 
 
-def test_parent_eof_still_cleans_owned_processes_and_exits(tmp_path):
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_parent_eof_still_cleans_owned_processes_and_exits(tmp_path, cleanup_fails):
     marker = tmp_path / "cleanup.json"
     script = """
 import json
 import sys
 from pathlib import Path
 from evaluation import ahc_worker as worker
-worker.stop_owned_processes = lambda key, owner: Path(sys.argv[1]).write_text(json.dumps([key, owner]))
+def cleanup(key, owner):
+    Path(sys.argv[1]).write_text(json.dumps([key, owner]))
+    if sys.argv[2] == 'True':
+        raise RuntimeError('native child still exiting')
+worker.stop_owned_processes = cleanup
 worker._watch_parent(sys.stdin.fileno(), 'parent-eof-test')
 """
-    result = subprocess.run([sys.executable, "-B", "-c", script, str(marker)], cwd=ROOT,
+    result = subprocess.run([sys.executable, "-B", "-c", script, str(marker), str(cleanup_fails)], cwd=ROOT,
                             input="unexpected pipe data\n", capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert json.loads(marker.read_text()) == ["TTT_AHC_OWNER", "parent-eof-test"]

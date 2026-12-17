@@ -22,9 +22,11 @@ import sys
 import time
 import uuid
 
+from config_validation import AHC_PROBLEMS, WEIGHTED_EVALUATION_PROBLEMS
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS = ("ac1", "ac2", "hadamard")
-TASK_GPUS = {"ac1": "0,1", "ac2": "2,3", "hadamard": "4,5", "rna": "4", "erdos": "6", "ahc039": "7"}
+TASK_GPUS = {"ac1": "0,1", "ac2": "2,3", "hadamard": "4,5", "rna": "4", "erdos": "6", "ahc039": "7", "ahc058": "7"}
 TASK_PROBLEMS = {task: ("denoising" if task == "rna" else task) for task in TASK_GPUS}
 GIB = 1024 ** 3
 
@@ -46,7 +48,7 @@ def _positive_int(value):
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--tasks", default=",".join(DEFAULT_TASKS),
-                        help="Comma-separated tasks: ac1,ac2,hadamard,rna,erdos,ahc039 (default: ac1,ac2,hadamard).")
+                        help="Comma-separated tasks: ac1,ac2,hadamard,rna,erdos,ahc039,ahc058 (default: ac1,ac2,hadamard).")
     for task, gpu_ids in TASK_GPUS.items():
         result.add_argument(f"--{task}-config", default=str(ROOT / "configs" / f"{TASK_PROBLEMS[task]}.yaml"))
         result.add_argument(f"--{task}-resume", default=None, metavar="RUN_DIR")
@@ -54,7 +56,7 @@ def parser():
     result.add_argument("--workers", type=_positive_int, default=None,
                         help="Legacy two-CPU worker budget (default: 75); includes RNA's private workers.")
     result.add_argument("--cpu-budget", type=_positive_int, default=None,
-                        help="Total evaluation CPUs for erdos/ahc039, independent of model CPUs.")
+                        help="Total evaluation CPUs for Erdős and one AHC problem, independent of model CPUs.")
     result.add_argument("--rna-workers", type=_positive_int, default=15,
                         help="Private RNA workers, reserving two logical CPUs per worker (default: 15).")
     result.add_argument("--rna-eval-python", default="/home/mhm/unsloth_optical/bin/python",
@@ -64,7 +66,7 @@ def parser():
     result.add_argument("--cpu-ids", default=None,
                         help="Optional allowed CPU subset, e.g. 0-191 (Linux affinity still applies).")
     result.add_argument("--coder-model-name", default=None,
-                        help="Optional checkpoint override; erdos/ahc039 otherwise use their YAMLs.")
+                        help="Optional checkpoint override; Erdős/AHC otherwise use their YAMLs.")
     result.add_argument("--suite-dir", default=None,
                         help="New directory for the manifest, evaluator state, and task console logs.")
     result.add_argument("--runtime-root", default=None,
@@ -188,7 +190,7 @@ def gpu_inventory():
 
 
 def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir, memory):
-    family = "b200-suites" if task in {"erdos", "ahc039"} else "b300-suites"
+    family = "b200-suites" if task in WEIGHTED_EVALUATION_PROBLEMS else "b300-suites"
     persistent = ROOT / ".runtime" / family / suite_id / task
     fast = Path(runtime_root) / suite_id / task
     # vLLM appends a UUID to TMPDIR for its Unix sockets. The descriptive
@@ -204,7 +206,7 @@ def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir,
         "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpu_ids)),
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "TTT_LAUNCH_ADVANTAGE_DEFAULT": "hinge",
-        "TRIOUT": str({"ac1": 100, "ac2": 101, "hadamard": 102, "rna": 103, "erdos": 104, "ahc039": 105}[task]),
+        "TRIOUT": str({"ac1": 100, "ac2": 101, "hadamard": 102, "rna": 103, "erdos": 104, "ahc039": 105, "ahc058": 106}[task]),
         "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "1"),
         "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
         "TTT_FAST_RUNTIME_DIR": str(fast), "TMPDIR": str(temporary),
@@ -243,10 +245,13 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
     weighted = args.cpu_budget is not None
     if weighted and args.cpu_budget < 2:
         raise ValueError("--cpu-budget must provide at least two evaluation CPUs")
-    if weighted and (set(tasks) - {"erdos", "ahc039"} or args.workers is not None):
-        raise ValueError("--cpu-budget is for erdos/ahc039 and cannot be combined with --workers")
-    if set(tasks) & {"erdos", "ahc039"} and not weighted:
-        raise ValueError("erdos/ahc039 require --cpu-budget, e.g. --cpu-budget 200")
+    if weighted and (set(tasks) - WEIGHTED_EVALUATION_PROBLEMS or args.workers is not None):
+        raise ValueError("--cpu-budget is for Erdős/AHC and cannot be combined with --workers")
+    if set(tasks) & WEIGHTED_EVALUATION_PROBLEMS and not weighted:
+        raise ValueError("Erdős/AHC require --cpu-budget, e.g. --cpu-budget 200")
+    if weighted:
+        from evaluation.weighted_queue import select_ahc_problem
+        select_ahc_problem(tasks)
     if args.service_restarts < 0:
         raise ValueError("--service-restarts must be nonnegative")
     if allowed_cpus is None:
@@ -299,7 +304,7 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         if config.get("problem") != TASK_PROBLEMS[task] or (task in {"ac1", "ac2"} and config.get("problem_type") != task):
             raise ValueError(f"{path} must select {task}")
         gpu_ids = parse_ids(getattr(args, f"{task}_gpus"))
-        expected_gpus = 1 if task in {"rna", "erdos", "ahc039"} else 2
+        expected_gpus = 1 if task == "rna" or task in WEIGHTED_EVALUATION_PROBLEMS else 2
         if len(gpu_ids) != expected_gpus:
             raise ValueError(f"{task} requires exactly {expected_gpus} GPU(s)")
         if used_gpus.intersection(gpu_ids):
@@ -326,7 +331,7 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                 raise ValueError(f"{task} YAML must use eval_cpus={expected_cpus}")
             task_configs[task] = {key: config[key] for key in EXECUTION_KEYS}
             capacity = min(config["local_eval_workers"], len(eval_cpus) // expected_cpus)
-            if task == "ahc039":
+            if task in AHC_PROBLEMS:
                 task_configs[task]["eval_python"] = os.path.abspath(os.path.join(
                     ROOT, os.path.expandvars(os.path.expanduser(config["eval_python"]))))
                 floor = ahc_admission(len(eval_cpus), config)

@@ -25,11 +25,12 @@ import threading
 import time
 import uuid
 
+from config_validation import AHC_PROBLEMS, SHARED_EVALUATION_PROBLEMS
 
 PROTOCOL = "shared-evaluation-v1"
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 PAIRED_PROBLEMS = {"ac1", "ac2", "hadamard", "sums_diffs"}
-SUPPORTED_PROBLEMS = PAIRED_PROBLEMS | {"erdos", "ahc039"}
+SUPPORTED_PROBLEMS = SHARED_EVALUATION_PROBLEMS
 
 
 def canonical(value):
@@ -78,40 +79,10 @@ def cpu_pairs(cpu_ids, workers, *, allowed=None):
     return [tuple(ids[index:index + 2]) for index in range(0, len(ids), 2)]
 
 
-def _owned_processes(token):
-    """Find only children carrying this job's unique inherited marker on Linux."""
-    marker = f"TTT_SHARED_JOB_TOKEN={token}".encode()
-    owned = []
-    for path in Path("/proc").glob("[0-9]*/environ"):
-        try:
-            if marker in path.read_bytes().split(b"\0"):
-                owned.append(int(path.parent.name))
-        except (OSError, ValueError):
-            pass
-    return owned
-
-
 def stop_job(token, process=None):
     """Reap a job's sandbox groups too; sandboxes create their own sessions."""
-    for _ in range(3):
-        pids = _owned_processes(token)
-        if process is not None and process.poll() is None:
-            pids.append(process.pid)
-        for pid in set(pids):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if not pids:
-            break
-        time.sleep(0.03)
-    if process is not None:
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired as error:
-            raise RuntimeError("Could not reap a shared evaluation worker") from error
-    if _owned_processes(token):
-        raise RuntimeError("Shared evaluation descendants remain alive; refusing to reuse their CPU slot")
+    from evaluation.ahc_processes import stop_owned_processes
+    stop_owned_processes("TTT_SHARED_JOB_TOKEN", token, process)
 
 
 def reap_service_jobs(state_dir):
@@ -135,7 +106,7 @@ def _validate_payload(payload):
     cfg = payload["config"]
     if cfg.get("problem") not in SUPPORTED_PROBLEMS:
         raise ValueError(f"Shared evaluation supports {sorted(SUPPORTED_PROBLEMS)}")
-    expected = 1 if cfg.get("problem") == "ahc039" else 2
+    expected = 1 if cfg.get("problem") in AHC_PROBLEMS else 2
     if cfg.get("eval_cpus") != expected:
         raise ValueError(f"Shared {cfg['problem']} evaluations require eval_cpus={expected}")
     timeout = cfg.get("sandbox_timeout_s")
@@ -165,7 +136,7 @@ def execute_payload(payload, pair, status_path=None, *, enforce_affinity=True):
     cfg = dict(payload["config"])
     cfg["os_scheduled_cpu_evaluation"] = False
     problem = get_problem(cfg["problem"], cfg)
-    if cfg["problem"] == "ahc039":
+    if cfg["problem"] in AHC_PROBLEMS:
         from evaluation.ahc import AHCConnection
         problem._evaluator = AHCConnection(
             os.environ["TTT_SHARED_AHC_SOCKET"], budget_s=cfg["budget_s"],
@@ -264,7 +235,7 @@ class SharedQueue:
         digest = hashlib.sha256(encoded.encode()).hexdigest()
         with self.condition:
             if self.failure or self.stopping:
-                raise RuntimeError(self.failure or "Evaluator is stopping")
+                raise ConnectionError(self.failure or "Evaluator is stopping")
             if self.db.execute("SELECT 1 FROM retired_namespaces WHERE namespace=?", (namespace,)).fetchone():
                 raise RuntimeError("This evaluation attempt was retired")
             row = self.db.execute("SELECT * FROM jobs WHERE namespace=? AND identity=?",
@@ -469,7 +440,10 @@ class _Handler(socketserver.BaseRequestHandler):
             send(self.request, {"ok": response})
         except Exception as error:
             try:
-                send(self.request, {"error": f"{type(error).__name__}: {error}"})
+                response = {"error": f"{type(error).__name__}: {error}"}
+                if isinstance(error, ConnectionError):
+                    response["retryable"] = True
+                send(self.request, response)
             except (OSError, ValueError):
                 pass
 
@@ -524,14 +498,15 @@ def main():
                 parser.error(f"A service already owns {path}")
     ahc_evaluator = None
     if args.cpu_budget is not None:
-        from evaluation.weighted_queue import WeightedQueue
+        from evaluation.weighted_queue import WeightedQueue, select_ahc_problem
         configs = json.loads(args.task_configs.read_text())
+        ahc_problem = select_ahc_problem(configs)
         reap_service_jobs(args.state_dir)
-        if "ahc039" in configs:
+        if ahc_problem is not None:
             from evaluation.ahc import AHCEvaluator
-            cfg = configs["ahc039"]
+            cfg = configs[ahc_problem]
             ahc_evaluator = AHCEvaluator(
-                cfg["eval_python"], "ahc039", ids, min(4, cfg["local_eval_workers"]),
+                cfg["eval_python"], ahc_problem, ids, min(4, cfg["local_eval_workers"]),
                 budget_s=cfg["budget_s"], eval_cpus=cfg["eval_cpus"], cpu_broker_socket=path)
         try:
             broker = WeightedQueue(args.state_dir, ids, configs,

@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 
+from config_validation import AHC_PROBLEMS
 from evaluation.shared_service import PROTOCOL, atomic_json, receive, send
 
 
@@ -32,6 +33,8 @@ def rpc(socket_path, request, *, timeout=30):
         send(connection, request)
         response = receive(connection)
     if "error" in response:
+        if response.get("retryable"):
+            raise ConnectionError(response["error"])
         raise RuntimeError(response["error"])
     return response["ok"]
 
@@ -41,7 +44,9 @@ def service_status(socket_path):
     if result.get("protocol") != PROTOCOL:
         raise RuntimeError("Incompatible shared evaluator protocol")
     if result.get("failure"):
-        raise RuntimeError(result["failure"])
+        # The suite restarts failed brokers with the same durable queue.
+        # A reported dispatch failure needs the same reconnect window as EOF.
+        raise ConnectionError(result["failure"])
     return result
 
 
@@ -165,7 +170,7 @@ class SharedEvaluator:
                 if self.mode == "weighted":
                     if health.get("mode") != self.mode or health.get("cpu_ids") != self.health["cpu_ids"]:
                         raise RuntimeError("Shared CPU allocation changed after service recovery")
-                    if self.config["problem"] == "ahc039":
+                    if self.config["problem"] in AHC_PROBLEMS:
                         previous, current = self.health["ahc_identity"], health.get("ahc_identity", {})
                         if any(previous[key] != current.get(key) for key in ("benchmark", "tools", "dependencies")):
                             raise RuntimeError("AHC evaluator identity changed after service recovery")

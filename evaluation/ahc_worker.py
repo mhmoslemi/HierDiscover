@@ -82,10 +82,7 @@ def run_job(request, address, directory, identity):
         finally:
             # Includes native descendants, which Ray task cancellation alone
             # does not reliably reap. Tokens are unique to this candidate.
-            stop_owned_processes("TTT_AHC_JOB_TOKEN", token)
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=10)
+            stop_owned_processes("TTT_AHC_JOB_TOKEN", token, process)
 
 
 def _watch_parent(fd, owner):
@@ -95,8 +92,10 @@ def _watch_parent(fd, owner):
         while os.read(fd, 4096):
             pass
     finally:
-        stop_owned_processes("TTT_AHC_OWNER", owner)
-        os._exit(0)
+        try:
+            stop_owned_processes("TTT_AHC_OWNER", owner)
+        finally:
+            os._exit(0)
 
 
 def serve(settings):

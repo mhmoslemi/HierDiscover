@@ -6,6 +6,7 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import subprocess
 import sys
@@ -18,20 +19,20 @@ import pytest
 import yaml
 
 from evaluation import shared_service
-from evaluation.ahc import AHCConnection
 from evaluation.shared_client import SharedEvaluator, rpc
-from evaluation.shared_service import SharedQueue, SharedServer, execute_payload
+from evaluation.shared_service import SharedQueue, SharedServer, execute_payload, stop_job
 from evaluation.weighted_queue import WeightedQueue
 from problems.base import ParentContext, RewardResult
 from runtime.evaluation_config import configure_evaluation
 from runtime.run_b300_suite import ROOT, build_plan, parser
 
 
-def settings():
+def settings(ahc_problem="ahc039"):
     return {"erdos": {"eval_cpus": 2, "budget_s": 1100, "sandbox_timeout_s": 1200,
                       "local_eval_workers": 110},
-            "ahc039": {"eval_cpus": 1, "budget_s": 10, "sandbox_timeout_s": 530,
-                       "local_eval_workers": 139, "eval_python": sys.executable}}
+            ahc_problem: {"eval_cpus": 1, "budget_s": 10 if ahc_problem == "ahc039" else 2,
+                          "sandbox_timeout_s": 530, "local_eval_workers": 139,
+                          "eval_python": sys.executable}}
 
 
 def payload(name, configs=None):
@@ -96,6 +97,77 @@ def complete(queue, sequence):
     schedule(queue)
 
 
+def test_cleanup_matches_live_owner_and_ignores_zombies(tmp_path):
+    from evaluation.ahc_processes import owned_processes
+
+    for pid, token, state in ((910001, "candidate", "D"), (910002, "candidate", "Z"),
+                              (910003, "other-candidate", "S"), (910004, "candidate-extra", "R")):
+        process = tmp_path / str(pid)
+        process.mkdir()
+        (process / "environ").write_bytes(f"TTT_SHARED_JOB_TOKEN={token}\0".encode())
+        (process / "stat").write_text(f"{pid} (worker (case)) {state} 1 1 1")
+    assert owned_processes("TTT_SHARED_JOB_TOKEN", "candidate", proc_root=tmp_path) == {
+        910001: "worker (case), state=D"}
+
+
+def test_completed_ahc_keeps_cpu_until_delayed_descendant_exits(queues, monkeypatch):
+    from evaluation import ahc_processes
+
+    cfg = {"ahc039": {**settings()["ahc039"], "local_eval_workers": 1}}
+    queue = queues(cpus=12, configs=cfg)
+    first = queue.submit("ahc", "first", payload("ahc039", cfg))["sequence"]
+    second = queue.submit("ahc", "second", payload("ahc039", cfg))["sequence"]
+    schedule(queue)
+    token = queue.launched[first][0]["token"]
+    queue.leases["unfinished-case"] = {"sequence": first, "token": token, "pid": 910001,
+                                       "cpu": 0, "started": time.monotonic()}
+    elapsed = [0.0]
+    signals = []
+
+    def pause(duration):
+        assert first in queue.active and second not in queue.launched
+        assert 0 not in queue._free_cpus()
+        elapsed[0] += duration
+
+    monkeypatch.setattr(ahc_processes, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=pause))
+    monkeypatch.setattr(ahc_processes, "owned_processes", lambda *args: (
+        {910001: "sync, state=D"} if elapsed[0] < 0.35 else {}))
+    monkeypatch.setattr(ahc_processes.os, "kill", lambda pid, sig: signals.append(pid))
+    monkeypatch.setattr(shared_service, "stop_job", stop_job)
+    complete(queue, first)
+    assert elapsed[0] >= 0.35 and set(signals) == {910001}
+    assert queue.result("ahc", "first")["reward"]["valid"]
+    assert second in queue.launched and queue.failure is None
+    assert not queue.leases and len(queue._free_cpus()) == 12
+    queue.launched[second][2].returncode = 0
+
+
+def test_cleanup_reports_uninterruptible_process_without_releasing_it(monkeypatch):
+    from evaluation import ahc_processes
+
+    elapsed = [0.0]
+    monkeypatch.setattr(ahc_processes, "time", SimpleNamespace(
+        monotonic=lambda: elapsed[0], sleep=lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)))
+    monkeypatch.setattr(ahc_processes, "owned_processes", lambda *args: {910001: "sync, state=D"})
+    monkeypatch.setattr(ahc_processes.os, "kill", lambda *args: None)
+    with pytest.raises(RuntimeError, match=r"CPU ownership retained: 910001 \(sync, state=D\)"):
+        ahc_processes.stop_owned_processes("TTT_SHARED_JOB_TOKEN", "candidate", timeout_s=0.2)
+    assert elapsed[0] == pytest.approx(0.2)
+
+
+def test_cleanup_reaps_real_child_without_stopping_peer():
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as peer:
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as child:
+            try:
+                stop_job("isolated-cleanup-test", child)
+                assert child.poll() is not None
+                assert peer.poll() is None
+            finally:
+                peer.terminate()
+                if child.poll() is None:
+                    child.kill()
+
+
 def test_two_cpu_jobs_use_exactly_200_and_queue_excess(queues):
     cfg = {"erdos": settings()["erdos"]}
     queue = queues(configs=cfg)
@@ -112,32 +184,35 @@ def test_two_cpu_jobs_use_exactly_200_and_queue_excess(queues):
     assert queue.health()["queued"] == 9
 
 
-def test_ahc_headroom_is_available_until_task_retires(queues):
-    queue = queues()
+@pytest.mark.parametrize("name,floor", [("ahc039", 8), ("ahc058", 2)])
+def test_ahc_headroom_is_available_until_task_retires(queues, name, floor):
+    cfg = settings(name)
+    queue = queues(configs=cfg)
     for index in range(110):
-        queue.submit("erdos", str(index), payload("erdos"))
+        queue.submit("erdos", str(index), payload("erdos", cfg))
     schedule(queue)
-    assert queue.health()["erdos_running"] == 96
-    assert queue.health()["free_cpu_count"] == 8
-    queue.submit("ahc039", "0", payload("ahc039"))
+    assert queue.health()["erdos_running"] == (200 - floor) // 2
+    assert queue.health()["free_cpu_count"] == floor
+    queue.submit(name, "0", payload(name, cfg))
     schedule(queue)
     assert queue.health()["ahc_running"] == 1
-    queue.cancel("ahc039")
-    queue.retire_task("ahc039")
+    queue.cancel(name)
+    queue.retire_task(name)
     schedule(queue)
     assert queue.health()["erdos_running"] == 100
     assert queue.health()["free_cpu_count"] == 0
 
 
-def test_case_concurrency_is_separate_from_candidate_cap_and_watchdog(queues):
-    cfg = {"ahc039": settings()["ahc039"]}
+@pytest.mark.parametrize("name", ["ahc039", "ahc058"])
+def test_case_concurrency_is_separate_from_candidate_cap_and_watchdog(queues, name):
+    cfg = {name: settings(name)[name]}
     queue = queues(configs=cfg)
     for index in range(139):
-        queue.submit("ahc039", str(index), payload("ahc039", cfg))
+        queue.submit(name, str(index), payload(name, cfg))
     schedule(queue)
     assert queue.health()["ahc_running"] == 3
     assert queue.health()["queued"] == 136
-    waiting = queue.states("ahc039", ["138"])["138"]
+    waiting = queue.states(name, ["138"])["138"]
     assert waiting["state"] == "queued" and "deadline" not in waiting
     row = queue.db.execute("SELECT started FROM jobs WHERE identity='138'").fetchone()
     assert row[0] is None
@@ -153,17 +228,19 @@ def test_case_concurrency_is_separate_from_candidate_cap_and_watchdog(queues):
     assert queue.health()["free_cpu_count"] == 200
 
 
-def test_mixed_work_has_exclusive_cpus_and_cancel_releases_cases(queues):
-    queue = queues()
-    for name in ("erdos", "ahc039"):
+@pytest.mark.parametrize("ahc_problem", ["ahc039", "ahc058"])
+def test_mixed_work_has_exclusive_cpus_and_cancel_releases_cases(queues, ahc_problem):
+    cfg = settings(ahc_problem)
+    queue = queues(configs=cfg)
+    for name in ("erdos", ahc_problem):
         for index in range(200):
-            queue.submit(name, str(index), payload(name))
+            queue.submit(name, str(index), payload(name, cfg))
     schedule(queue)
     queue.thread.start()
     with queue.condition:
         erdos_cpus = {cpu for allocation in queue.allocations.values() for cpu in allocation}
         tokens = [token for token, sequence in queue.tokens.items()
-                  if queue.metadata[sequence]["problem"] == "ahc039"]
+                  if queue.metadata[sequence]["problem"] == ahc_problem]
         available = 200 - len(erdos_cpus)
     with ThreadPoolExecutor(max_workers=available) as threads:
         requests = [threads.submit(queue.cpu_lease, tokens[0], str(i), os.getpid()) for i in range(available)]
@@ -171,10 +248,10 @@ def test_mixed_work_has_exclusive_cpus_and_cancel_releases_cases(queues):
     assert len(set(assigned)) == available
     assert not set(assigned) & erdos_cpus
     assert len(assigned) + len(erdos_cpus) == 200
-    queue.cancel("ahc039")
+    queue.cancel(ahc_problem)
     assert not queue.leases
     assert queue.health()["ahc_running"] == 0
-    assert all(record["state"] == "cancelled" for record in queue.states("ahc039", ["0", "199"]).values())
+    assert all(record["state"] == "cancelled" for record in queue.states(ahc_problem, ["0", "199"]).values())
 
 
 def test_allocation_responds_to_measured_ahc_work(queues):
@@ -210,6 +287,65 @@ def test_recovery_keeps_results_and_requeues_unfinished_jobs(queues, tmp_path):
     assert restored.submit("run", "second", payload("erdos", cfg))["state"] == "queued"
     schedule(restored)
     assert set(restored.launched) == {second}
+
+
+@pytest.mark.parametrize("name", ["ahc039", "ahc058"])
+def test_ahc_client_keeps_pending_work_and_retries_during_broker_failure(queues, monkeypatch, tmp_path, name):
+    cfg = {name: {**settings(name)[name], "local_eval_workers": 1}}
+    queue = queues(cpus=12, configs=cfg)
+    queue.ahc_evaluator = SimpleNamespace(identity={"benchmark": {}, "tools": {}, "dependencies": {}})
+    health_failed, submit_failed = threading.Event(), threading.Event()
+    original_health, original_submit = queue.health, queue.submit
+
+    def health():
+        value = original_health()
+        if value["failure"]:
+            health_failed.set()
+        return value
+
+    def submit(*args):
+        if queue.failure:
+            submit_failed.set()
+        return original_submit(*args)
+
+    monkeypatch.setattr(queue, "health", health)
+    monkeypatch.setattr(queue, "submit", submit)
+    # Like `python -m`, load the entrypoint separately from WeightedQueue's
+    # import of shared_service; retry classification must survive both copies.
+    entrypoint = runpy.run_path(str(ROOT / "evaluation" / "shared_service.py"))
+    with tempfile.TemporaryDirectory(prefix="hd-recovery-", dir="/tmp") as directory:
+        with entrypoint["SharedServer"](str(Path(directory) / "broker.sock"), queue) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            client = SharedEvaluator(SimpleNamespace(problem=name, **cfg[name],
+                                     shared_eval_socket=str(server.server_address)), tmp_path / "run")
+            try:
+                first = client.submit("first", "candidate", ParentContext())
+                queue.failure = "Weighted evaluator dispatch failed: delayed process cleanup"
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    submission = executor.submit(client.submit, "second", "candidate", ParentContext())
+                    try:
+                        assert health_failed.wait(5) and submit_failed.wait(5)
+                        assert not first.done() and not submission.done()
+                        assert client.error is None
+                    finally:
+                        # Recovery exposes the same queue and evaluator identity.
+                        queue.failure = None
+                    second = submission.result(timeout=5)
+                schedule(queue)
+                complete(queue, min(queue.active))
+                complete(queue, min(queue.active))
+                assert first.result(timeout=5).valid and second.result(timeout=5).valid
+                assert client.error is None
+                assert queue.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 2
+                # Invalid requests are still fatal; they must never be retried.
+                with pytest.raises(RuntimeError, match="different inputs"):
+                    rpc(server.server_address, {"action": "submit", "namespace": client.namespace,
+                        "identity": "first", "payload": {**payload(name, cfg), "text": "changed"}})
+            finally:
+                client.close()
+                server.shutdown()
+                thread.join(5)
 
 
 def test_retired_ahc_does_not_reserve_cpus_after_service_restart(queues, tmp_path):
@@ -340,13 +476,14 @@ def simulated_plan(arguments, *, available_ram_gib=2048):
 
 
 @pytest.mark.parametrize("extra_args,headroom,budget", [([], 2, 110), (["--host-reserve-gib", "64"], 64, 79)])
-def test_b200_shell_runner_fits_reported_ram(tmp_path, extra_args, headroom, budget):
+@pytest.mark.parametrize("name", ["ahc039", "ahc058"])
+def test_b200_shell_runner_fits_reported_ram(tmp_path, extra_args, headroom, budget, name):
     # Capture the real wrapper's arguments without starting models or evaluators.
     interpreter = tmp_path / "capture-python"
     interpreter.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     interpreter.chmod(0o755)
     captured = subprocess.run(
-        ["sh", str(ROOT / "run-commands" / "erdos-ahc039-b200.sh"), "--dry-run", *extra_args],
+        ["sh", str(ROOT / "run-commands" / f"erdos-{name}-b200.sh"), "--dry-run", *extra_args],
         env={**os.environ, "PYTHON": str(interpreter)}, cwd=tmp_path,
         check=True, capture_output=True, text=True).stdout.splitlines()
     assert captured[:2] == ["-m", "runtime.run_b300_suite"]
@@ -354,6 +491,7 @@ def test_b200_shell_runner_fits_reported_ram(tmp_path, extra_args, headroom, bud
     assert plan["memory"]["host_reserve_gib"] == headroom
     assert plan["memory"]["activation_offload_per_run_gib"] == budget
     assert len(plan["evaluator"]["cpu_ids"]) == 200
+    assert set(plan["jobs"]) == {"erdos", name}
     assert [job["gpu_ids"] for job in plan["jobs"].values()] == [[6], [7]]
     for job in plan["jobs"].values():
         assert float(job["environment"]["TTT_ACTIVATION_OFFLOAD_BUDGET_GIB"]) == budget
@@ -361,12 +499,13 @@ def test_b200_shell_runner_fits_reported_ram(tmp_path, extra_args, headroom, bud
         simulated_plan([*captured[2:], "--host-reserve-gib", "128"], available_ram_gib=1062.5)
 
 
-def test_b200_plan_uses_yaml_and_200_evaluation_cpus():
-    plan = simulated_plan(["--tasks", "erdos,ahc039", "--cpu-budget", "200", "--model-cores-per-run", "4"])
+@pytest.mark.parametrize("ahc_problem", ["ahc039", "ahc058"])
+def test_b200_plan_uses_yaml_and_200_evaluation_cpus(ahc_problem):
+    plan = simulated_plan(["--tasks", f"erdos,{ahc_problem}", "--cpu-budget", "200", "--model-cores-per-run", "4"])
     assert not Path(plan["directory"]).exists()
     assert len(plan["evaluator"]["cpu_ids"]) == 200
     assert plan["jobs"]["erdos"]["gpu_ids"] == [6]
-    assert plan["jobs"]["ahc039"]["gpu_ids"] == [7]
+    assert plan["jobs"][ahc_problem]["gpu_ids"] == [7]
     models = [set(job["cpu_ids"]) for job in plan["jobs"].values()]
     assert not models[0] & models[1]
     assert not (models[0] | models[1]) & set(plan["evaluator"]["cpu_ids"])
@@ -374,14 +513,34 @@ def test_b200_plan_uses_yaml_and_200_evaluation_cpus():
         cfg = yaml.safe_load(Path(job["config"]).read_text())
         assert job["budget_s"] == cfg["budget_s"]
         assert job["sandbox_timeout_s"] == cfg["sandbox_timeout_s"]
+        for key in ("budget_s", "sandbox_timeout_s", "eval_cpus", "local_eval_workers"):
+            assert plan["evaluator"]["task_configs"][name][key] == cfg[key]
         assert "--hardware-profile" not in job["command"]
         assert "--coder-model-name" not in job["command"]
         assert "--eval-cpus" not in job["command"]
         assert "--local-eval-workers" not in job["command"]
-    assert plan["jobs"]["erdos"]["environment"]["TMPDIR"] != plan["jobs"]["ahc039"]["environment"]["TMPDIR"]
+    assert plan["jobs"]["erdos"]["environment"]["TMPDIR"] != plan["jobs"][ahc_problem]["environment"]["TMPDIR"]
     assert plan["evaluator"]["workers"] == 103
     with pytest.raises(ValueError, match="cannot be combined"):
-        simulated_plan(["--tasks", "erdos,ahc039", "--cpu-budget", "200", "--workers", "200"])
+        simulated_plan(["--tasks", f"erdos,{ahc_problem}", "--cpu-budget", "200", "--workers", "200"])
+
+
+def test_b200_ahc058_resume_and_problem_validation(tmp_path):
+    erdos_run, ahc_run = tmp_path / "erdos", tmp_path / "ahc"
+    for directory, name in ((erdos_run, "erdos"), (ahc_run, "ahc058")):
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps({"problem": name}))
+    arguments = ["--tasks", "erdos,ahc058", "--cpu-budget", "200", "--erdos-resume", str(erdos_run)]
+    plan = simulated_plan(arguments)
+    assert plan["jobs"]["erdos"]["command"][-2:] == ["--resume", str(erdos_run)]
+    assert "--resume" not in plan["jobs"]["ahc058"]["command"]
+    plan = simulated_plan([*arguments, "--ahc058-resume", str(ahc_run)])
+    assert plan["jobs"]["ahc058"]["command"][-2:] == ["--resume", str(ahc_run)]
+    (ahc_run / "config.json").write_text(json.dumps({"problem": "ahc039"}))
+    with pytest.raises(ValueError, match="resume directory belongs to 'ahc039'"):
+        simulated_plan([*arguments, "--ahc058-resume", str(ahc_run)])
+    with pytest.raises(ValueError, match="one AHC problem"):
+        simulated_plan(["--tasks", "erdos,ahc039,ahc058", "--cpu-budget", "200"])
 
 
 def test_b300_pair_mode_still_uses_56_workers_and_112_cpus():
@@ -393,7 +552,7 @@ def test_b300_pair_mode_still_uses_56_workers_and_112_cpus():
     assert plan["jobs"]["ac2"]["gpu_ids"] == [2, 3]
 
 
-@pytest.mark.parametrize("name", ["erdos", "ahc039"])
+@pytest.mark.parametrize("name", ["erdos", "ahc039", "ahc058"])
 def test_shared_configuration_preserves_task_execution_settings(name):
     cfg = yaml.safe_load((ROOT / "configs" / f"{name}.yaml").read_text())
     merged = dict(cfg)
@@ -420,7 +579,11 @@ def test_actual_erdos_reward_path_is_identical(monkeypatch):
     assert actual == asdict(expected)
 
 
-def test_ahc_connection_preserves_case_budget_and_candidate_identity():
+@pytest.mark.parametrize("name,budget", [("ahc039", 10), ("ahc058", 2)])
+def test_shared_ahc_reward_routes_case_budget_and_candidate_identity(monkeypatch, name, budget):
+    for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS"):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
     with tempfile.TemporaryDirectory(prefix="hd-ahc-", dir="/tmp") as directory:
         endpoint = str(Path(directory) / "worker.sock")
         observed = []
@@ -432,18 +595,24 @@ def test_ahc_connection_preserves_case_budget_and_candidate_identity():
                 connection, _ = server.accept()
                 with connection:
                     observed.append(shared_service.receive(connection))
-                    shared_service.send(connection, {"result": {"case_results": [{"absolute_score": 5}] * 150}})
+                    shared_service.send(connection, {"result": {"case_results": [
+                        {"absolute_score": 5, "judge_result": "ACCEPTED"}] * 150}})
 
             thread = threading.Thread(target=serve)
             thread.start()
-            client = AHCConnection(endpoint, budget_s=10, eval_cpus=1, job_token="candidate-token")
-            assert len(client.evaluate("ahc039", "int main(){}", 530)["case_results"]) == 150
+            monkeypatch.setenv("TTT_SHARED_AHC_SOCKET", endpoint)
+            monkeypatch.setenv("TTT_SHARED_JOB_TOKEN", "candidate-token")
+            request = {**payload(name, settings(name)), "text": "```cpp\nint main(){}\n```"}
+            result = execute_payload(request, [0], enforce_affinity=False)
+            assert result["valid"] and result["raw_score"] == 5
+            assert len(result["metrics"]["ahc_case_results"]) == 150
             thread.join(5)
-        assert observed == [{"problem": "ahc039", "code": "int main(){}", "budget_s": 10,
+        assert observed == [{"problem": name, "code": "int main(){}", "budget_s": budget,
                              "eval_cpus": 1, "timeout_s": 530, "shared_job_token": "candidate-token"}]
 
 
-def test_shared_ahc_executes_same_150_cases_with_cpu_admission(monkeypatch, tmp_path):
+@pytest.mark.parametrize("name,budget", [("ahc039", 10), ("ahc058", 2)])
+def test_shared_ahc_executes_same_150_cases_with_cpu_admission(monkeypatch, tmp_path, name, budget):
     import ray
     monkeypatch.setattr(ray, "init", lambda **kwargs: None)
     monkeypatch.setattr(ray, "shutdown", lambda: None)
@@ -497,7 +666,7 @@ def test_shared_ahc_executes_same_150_cases_with_cpu_admission(monkeypatch, tmp_
     monkeypatch.setattr(eval_task, "load_cached_public_inputs", lambda **kwargs: ["input"] * 150)
     cache = tmp_path / "cache"
     (cache / "tester_binaries").mkdir(parents=True)
-    (cache / "tester_binaries" / "ahc039_tester").touch()
+    (cache / "tester_binaries" / f"{name}_tester").touch()
     for key, value in {"ALE_BENCH_CACHE": str(cache), "TTT_AHC_JOB_TOKEN": "test-job",
                        "TTT_AHC_OWNER": "test-owner", "TTT_CPU_BROKER_SOCKET": "fixture",
                        "TTT_SHARED_JOB_TOKEN": "test-job"}.items():
@@ -506,11 +675,11 @@ def test_shared_ahc_executes_same_150_cases_with_cpu_admission(monkeypatch, tmp_
     monkeypatch.setattr(case_runner, "run_single_case_remote", run_case)
     monkeypatch.setattr(case_runner, "time", SimpleNamespace(perf_counter=time.perf_counter, sleep=lambda _: None))
     request, result = tmp_path / "request.json", tmp_path / "result.json"
-    request.write_text(json.dumps({"problem": "ahc039", "code": "int main(){}", "budget_s": 10, "eval_cpus": 1}))
+    request.write_text(json.dumps({"problem": name, "code": "int main(){}", "budget_s": budget, "eval_cpus": 1}))
     evaluate_file(request, result, "mocked-no-ray-server")
     assert reservations == [0, 1]
     assert len(compiled) == 1 and len(leases) == 151
-    assert sorted(cases) == [("ahc039", 10, i) for i in range(150)]
+    assert sorted(cases) == [(name, budget, i) for i in range(150)]
     output = json.loads(result.read_text())
     assert len(output["case_results"]) == 150
     assert all(case["judge_result"] == "ACCEPTED" for case in output["case_results"])

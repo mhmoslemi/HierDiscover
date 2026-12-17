@@ -132,15 +132,19 @@ class AHCEvaluator(AHCConnection):
             return
         self.closed = True
         from evaluation.ahc_processes import stop_owned_processes
-        stop_owned_processes("TTT_AHC_OWNER", self.owner)
-        if self.process.poll() is None:
+        try:
+            stop_owned_processes("TTT_AHC_OWNER", self.owner, self.process)
+        finally:
             try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        self.process.wait(timeout=10)
-        self.process.stdin.close()
-        self.temporary.cleanup()
+                if self.process.poll() is None:
+                    try:
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                self.process.wait(timeout=10)
+            finally:
+                self.process.stdin.close()
+                self.temporary.cleanup()
 
 
 _evaluators = {}

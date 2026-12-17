@@ -6,10 +6,18 @@ import math
 import os
 import time
 
+from config_validation import AHC_PROBLEMS, WEIGHTED_EVALUATION_PROBLEMS
 from evaluation.shared_service import SharedQueue, canonical
 
 
 EXECUTION_KEYS = ("eval_cpus", "budget_s", "sandbox_timeout_s", "local_eval_workers")
+
+
+def select_ahc_problem(configs):
+    names = AHC_PROBLEMS.intersection(configs)
+    if len(names) > 1:
+        raise ValueError("Weighted evaluation supports one AHC problem per suite")
+    return next(iter(names), None)
 
 
 def ahc_admission(cpu_count, cfg):
@@ -22,7 +30,7 @@ def ahc_admission(cpu_count, cfg):
 
 
 class WeightedQueue(SharedQueue):
-    supported_problems = {"erdos", "ahc039"}
+    supported_problems = WEIGHTED_EVALUATION_PROBLEMS
 
     def __init__(self, state_dir, cpu_ids, configs, *, ahc_evaluator=None,
                  launch=None, start_dispatch=True):
@@ -31,7 +39,8 @@ class WeightedQueue(SharedQueue):
                 or any(cpu < 0 for cpu in self.cpu_ids)):
             raise ValueError("Weighted evaluation needs at least two distinct nonnegative CPU IDs")
         if not configs or set(configs) - self.supported_problems:
-            raise ValueError("Weighted evaluation supports erdos and ahc039")
+            raise ValueError(f"Weighted evaluation supports {sorted(self.supported_problems)}")
+        self.ahc_problem = select_ahc_problem(configs)
         self.configs = {name: dict(cfg) for name, cfg in configs.items()}
         for name, cfg in self.configs.items():
             expected = 2 if name == "erdos" else 1
@@ -43,7 +52,7 @@ class WeightedQueue(SharedQueue):
                     raise ValueError(f"{name} needs a positive finite {key}")
             if not isinstance(cfg["local_eval_workers"], int):
                 raise ValueError("local_eval_workers must be an integer")
-        self.ahc_floor = ahc_admission(len(self.cpu_ids), configs["ahc039"]) if "ahc039" in configs else 0
+        self.ahc_floor = ahc_admission(len(self.cpu_ids), configs[self.ahc_problem]) if self.ahc_problem else 0
         if "erdos" in configs and len(self.cpu_ids) < self.ahc_floor + 2:
             raise ValueError("CPU budget must fit AHC's minimum allowance and one two-CPU Erdős evaluation")
         self.enabled = set(configs)
@@ -54,7 +63,7 @@ class WeightedQueue(SharedQueue):
         self.costs = Counter()
         self.started = {}
         self.metadata = {}
-        self.estimates = {name: cfg["budget_s"] * (150 if name == "ahc039" else cfg["eval_cpus"])
+        self.estimates = {name: cfg["budget_s"] * (150 if name == self.ahc_problem else cfg["eval_cpus"])
                           for name, cfg in configs.items()}
         super().__init__(state_dir, [], launch=launch, start_dispatch=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS cpu_costs (problem TEXT PRIMARY KEY, seconds REAL NOT NULL)")
@@ -77,7 +86,7 @@ class WeightedQueue(SharedQueue):
         for key in EXECUTION_KEYS:
             if cfg.get(key) != self.configs[name][key]:
                 raise ValueError(f"{name} {key} differs from the suite's launch snapshot")
-        if name == "ahc039":
+        if name == self.ahc_problem:
             if os.path.abspath(cfg.get("eval_python", "")) != os.path.abspath(self.configs[name]["eval_python"]):
                 raise ValueError("AHC interpreter differs from the suite's launch snapshot")
         with self.condition:
@@ -103,10 +112,10 @@ class WeightedQueue(SharedQueue):
         return result
 
     def _ahc_target(self, queued):
-        if "ahc039" not in self.configs:
+        if self.ahc_problem is None:
             return 0
-        active = self._running("ahc039")
-        minimum = self.ahc_floor * max(len(active), int("ahc039" in self.enabled))
+        active = self._running(self.ahc_problem)
+        minimum = self.ahc_floor * max(len(active), int(self.ahc_problem in self.enabled))
         remaining = {}
         now = time.monotonic()
         for name in self.configs:
@@ -115,7 +124,7 @@ class WeightedQueue(SharedQueue):
                 used = ((now - self.started[sequence]) * 2 if name == "erdos" else self.costs[sequence])
                 remaining[name] += max(self.estimates[name] * 0.1, self.estimates[name] - used)
         total = sum(remaining.values())
-        desired = round(len(self.cpu_ids) * remaining.get("ahc039", 0) / total) if total else minimum
+        desired = round(len(self.cpu_ids) * remaining.get(self.ahc_problem, 0) / total) if total else minimum
         maximum = len(self.cpu_ids) - (2 if remaining.get("erdos", 0) else 0)
         return min(maximum, max(minimum, desired))
 
@@ -124,15 +133,15 @@ class WeightedQueue(SharedQueue):
             result = super().health()
             capacities = {name: min(cfg["local_eval_workers"], len(self.cpu_ids) // cfg["eval_cpus"])
                           for name, cfg in self.configs.items()}
-            if "ahc039" in capacities:
-                capacities["ahc039"] = min(capacities["ahc039"], 4, len(self.cpu_ids) // self.ahc_floor,
-                                             1 + math.ceil(len(self.cpu_ids) / 150))
+            if self.ahc_problem in capacities:
+                capacities[self.ahc_problem] = min(capacities[self.ahc_problem], 4, len(self.cpu_ids) // self.ahc_floor,
+                                                   1 + math.ceil(len(self.cpu_ids) / 150))
             result.update(mode="weighted", workers=sum(capacities.values()), cpu_count=len(self.cpu_ids),
                           cpu_ids=list(self.cpu_ids), candidate_capacity=capacities,
                           supported_problems=sorted(self.configs), free_cpu_count=len(self._free_cpus()),
-                          erdos_running=len(self._running("erdos")), ahc_running=len(self._running("ahc039")),
+                          erdos_running=len(self._running("erdos")), ahc_running=len(self._running(self.ahc_problem)),
                           ahc_cpu_leases=sum(lease["cpu"] is not None for lease in self.leases.values()),
-                          ahc_reserved_minimum=self.ahc_floor if "ahc039" in self.enabled else 0,
+                          ahc_reserved_minimum=self.ahc_floor if self.ahc_problem in self.enabled else 0,
                           estimated_cpu_seconds=dict(self.estimates))
             if self.ahc_evaluator is not None:
                 result["ahc_identity"] = self.ahc_evaluator.identity
@@ -159,7 +168,7 @@ class WeightedQueue(SharedQueue):
             raise ValueError("Invalid CPU lease identity")
         with self.condition:
             sequence = self.tokens.get(token)
-            if (sequence not in self.active or self.metadata[sequence]["problem"] != "ahc039"
+            if (sequence not in self.active or self.metadata[sequence]["problem"] != self.ahc_problem
                     or self.failure or self.stopping):
                 raise RuntimeError("AHC candidate is no longer admitted")
             lease = self.leases.get(identity)
@@ -188,7 +197,7 @@ class WeightedQueue(SharedQueue):
         return {"released": True}
 
     def _worker_environment(self, row):
-        if json.loads(row["payload"])["config"]["problem"] == "ahc039":
+        if json.loads(row["payload"])["config"]["problem"] == self.ahc_problem:
             if self.ahc_evaluator is None:
                 raise RuntimeError("AHC case service is unavailable")
             return {"TTT_SHARED_AHC_SOCKET": str(self.ahc_evaluator.socket_path)}
@@ -237,11 +246,11 @@ class WeightedQueue(SharedQueue):
         self._collect_completed()
         queued = self._queued()
         target = self._ahc_target(queued)
-        if queued.get("ahc039"):
+        if queued.get(self.ahc_problem):
             capacity = min(target, len(self.cpu_ids) - sum(map(len, self.allocations.values())))
-            limit = min(self.configs["ahc039"]["local_eval_workers"], 4,
+            limit = min(self.configs[self.ahc_problem]["local_eval_workers"], 4,
                         capacity // self.ahc_floor, 1 + math.ceil(capacity / 150))
-            for sequence in queued["ahc039"][:max(0, limit - len(self._running("ahc039")))]:
+            for sequence in queued[self.ahc_problem][:max(0, limit - len(self._running(self.ahc_problem)))]:
                 self._start(sequence, self.cpu_ids)
         free = self._free_cpus()
         if queued.get("erdos"):
