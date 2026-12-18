@@ -122,6 +122,17 @@ Use the saved set to reproduce a score because a stochastic optimizer may
 return a different set on replay. Standard progress, parent-tree, and
 advantage plots are also produced.
 
+Each completed step also refreshes `sums_diffs_solution.pdf` and `.png` in the
+run root. The figure draws A, A+A and A−A as circles whose areas are
+proportional to their sizes, with the A+A / A−A overlap to scale (A's position
+is schematic), and marks the three sets on the number line. To plot any saved
+set:
+
+```sh
+python -m analysis.plot_sums_diffs runs/YOUR_RUN
+python -m analysis.plot_sums_diffs --json runs/YOUR_RUN/best_set.json --out set.pdf
+```
+
 Upstream sources are pinned to SimpleTES commit
 `47d3413da1d85dc24341219d47452d2601e56a57`. Hashes, the original task text,
 seed and AGPL-3.0-or-later license are under `examples/sums_diffs/`.

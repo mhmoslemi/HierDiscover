@@ -185,6 +185,19 @@ def test_seed_repeats_and_independent_roots_use_measured_values(monkeypatch):
     assert len(calls) == 16
 
 
+def test_solution_plot_scales_the_overlap_and_writes_both_files(tmp_path):
+    pytest.importorskip("matplotlib")
+    from analysis import plot_sums_diffs as plot
+
+    big, small = math.sqrt(59 / math.pi), math.sqrt(55 / math.pi)
+    distance = plot._centre_distance(big, small, 40)
+    assert plot._lens_area(big, small, distance) == pytest.approx(40, abs=1e-6)
+    assert plot._centre_distance(big, small, 55) == pytest.approx(big - small, abs=1e-6)
+    metrics = plot.render_set(SEED, tmp_path / "set.pdf")
+    assert metrics["c_value"] == SEED_SCORE
+    assert (tmp_path / "set.pdf").stat().st_size and (tmp_path / "set.png").stat().st_size
+
+
 def test_shared_seed_initialization_uses_the_shared_slots():
     problem = get_problem("sums_diffs", config())
     measured = problem.compute_reward(response(), ParentContext(), 10)

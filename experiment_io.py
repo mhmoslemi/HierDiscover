@@ -189,6 +189,8 @@ class StepPlotter:
             scripts.insert(0, ("analysis.plot_ac", []))
         elif self.problem == "optical_fiber":
             scripts.insert(0, ("analysis.plot_optical_fiber", []))
+        elif self.problem == "sums_diffs":
+            scripts.insert(0, ("analysis.plot_sums_diffs", []))
         self.executor.submit(self._refresh, int(step), scripts)
 
     def submit_advantages(self, step):
