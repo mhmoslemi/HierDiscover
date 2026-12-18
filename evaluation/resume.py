@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 import fcntl
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -99,6 +100,8 @@ def saved_ac2_result(meta, code):
         raise InfrastructureError(
             f"Saved AC2 code differs at group {meta['group']} rollout {meta['rollout']}")
     construction = meta.get("construction")
+    if isinstance(construction, str):
+        construction = json.loads(construction)
     metrics = {key: meta[key] for key in ("sandbox_stderr", "manual_recovery") if key in meta}
     if meta["valid"] and not construction:
         metrics["recovered_without_construction"] = True

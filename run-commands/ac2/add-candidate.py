@@ -3,6 +3,7 @@
 
 import argparse
 from dataclasses import asdict
+from contextlib import ExitStack
 import fcntl
 import json
 import math
@@ -33,8 +34,10 @@ def main():
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
     run = args.run_dir.resolve()
-    with (run / "manual-archive.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with ExitStack() as locks:
+        for name in (".resume.lock", "manual-archive.lock"):
+            lock = locks.enter_context((run / name).open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         add_candidate(run, args.rollout, args.timeout)
 
 
@@ -63,7 +66,7 @@ def add_candidate(run, rollout, timeout):
     if not all(math.isfinite(x) for x in construction):
         raise ValueError("The saved parent construction contains nonfinite values")
 
-    payload = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
+    payload = torch.load(str(checkpoint), map_location="cpu", weights_only=False, mmap=True)
     if payload.get("version") not in (1, 2, 3) or not all(
             key in payload for key in ("sampler", "optimizer", "next_step", "adapter_dir")):
         raise ValueError("Unsupported training checkpoint")
@@ -72,7 +75,8 @@ def add_candidate(run, rollout, timeout):
     sampler = make_sampler(
         parent_selection=payload["sampler"].get("selection_mode", cfg.get("parent_selection", "puct")),
         num_seeds=1, problem_name="ac2", puct_c=cfg["puct_c"],
-        max_buffer_size=cfg["max_buffer_size"], topk_children=cfg["topk_children_per_parent"],
+        # Recovery adds one result without applying potentially stale launch limits.
+        max_buffer_size=len(payload["sampler"]["states"]) + 1, topk_children=0,
     )
     sampler.load_state_dict(payload["sampler"])
     parent = next((state for state in sampler._states if state.id == meta["parent_id"]), None)
@@ -106,7 +110,7 @@ def add_candidate(run, rollout, timeout):
         raw_score=float(result.raw_score), construction=values, observation=result.stdout,
         construction_length=len(values),
     )
-    sampler.update([(child, parent)])
+    sampler.update([(child, parent)], prune=False)
     receipt = run / "manual_candidates" / f"{child.id}.json"
     receipt.parent.mkdir(exist_ok=True)
     receipt.write_text(json.dumps({"source": rollout, "timeout_s": timeout, "state": asdict(child)},

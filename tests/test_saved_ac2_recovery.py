@@ -10,6 +10,72 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_completed_ac2_keeps_heights_before_batch_processing(tmp_path):
+    from experiment_io import save_rollout
+    from orchestrator import _evaluated_rollout_meta
+    from problems.base import RewardResult
+    from evaluation.resume import saved_ac2_result
+    from search.sampler import CONSTRUCTION_LIMITS, PUCTSampler, State
+
+    heights = [0.25, 1.0, 0.0] * 400
+    result = RewardResult(reward=.95, raw_score=.95, valid=True, parsed=True,
+                          ran=True, code="saved code", construction=heights)
+    meta = _evaluated_rollout_meta({"step": 24, "group": 0, "rollout": 0}, result,
+                                   construction_limits=CONSTRUCTION_LIMITS["ac2"])
+    save_rollout(tmp_path, 24, 0, 0, "saved code", meta)
+    persisted = json.loads((tmp_path / "step24/step24_group00_rollout000.meta.json").read_text())
+    restored = saved_ac2_result(persisted, "saved code")
+    assert persisted["status"] == "evaluated"
+    assert restored.construction == heights
+    assert not restored.metrics.get("recovered_without_construction")
+    sampler = PUCTSampler(num_seeds=1, problem_name="ac2")
+    parent = sampler.sample_states(1)[0]
+    child = State.make(24, restored.reward, restored.code, raw_score=restored.raw_score,
+                       construction=restored.construction, metrics=restored.metrics)
+    assert sampler.update([(child, parent)])["unique_new"] == 1
+
+
+def test_manual_recovery_preserves_archive_despite_stale_config(tmp_path, monkeypatch):
+    import runpy
+    import torch
+    from problems.ac_inequalities import ACInequalities
+    from problems.base import RewardResult
+    from search.sampler import PUCTSampler, State
+
+    sampler = PUCTSampler(num_seeds=1, problem_name="ac2", topk_children=0)
+    seed = sampler.sample_states(1)[0]
+    siblings = [State.make(22, .90 + i / 100, "old", raw_score=.90 + i / 100,
+                          construction=[float(i + 1)] * 1200) for i in range(3)]
+    sampler.update([(child, seed) for child in siblings], prune=False)
+    original_ids = {s.id for s in sampler._states}
+    checkpoint = {"version": 2, "next_step": 24, "adapter_dir": "adapter_step023",
+                  "optimizer": {"momentum": torch.tensor([1., 2.])},
+                  "sampler": sampler.state_dict()}
+    torch.save(checkpoint, tmp_path / "training_state.pt")
+    (tmp_path / "config.json").write_text(json.dumps(dict(
+        problem="ac2", puct_c=1, max_buffer_size=1, topk_children_per_parent=1)))
+    base = tmp_path / "step23_group03_rollout001"
+    base.with_suffix(".meta.json").write_text(json.dumps(dict(
+        step=23, parent_id=siblings[0].id, parent_value=.9, parent_raw_score=.9,
+        parent_construction=json.dumps(siblings[0].construction), raw_score=.96)))
+    base.with_suffix(".txt").write_text("saved program")
+    heights = [0.25, 1., 0.] * 400
+    monkeypatch.setattr(ACInequalities, "compute_reward", lambda *args, **kwargs:
+        RewardResult(reward=.95, raw_score=.95, valid=True, parsed=True, ran=True,
+                     code="saved program", construction=heights))
+    script = runpy.run_path(str(ROOT / "run-commands/ac2/add-candidate.py"))
+    script["add_candidate"](tmp_path, base.name, 1600)
+    recovered = torch.load(tmp_path / "training_state.pt", weights_only=False)
+    states = recovered["sampler"]["states"]
+    assert original_ids < {s["id"] for s in states}
+    assert len(states) == len(original_ids) + 1
+    assert any(s["construction"] == heights and s["raw_score"] == .95 for s in states)
+    assert recovered["next_step"] == 24
+    assert torch.equal(recovered["optimizer"]["momentum"], checkpoint["optimizer"]["momentum"])
+    backup, = tmp_path.glob("training_state.before-manual-add-*.pt")
+    assert len(torch.load(backup, weights_only=False)["sampler"]["states"]) == len(original_ids)
+
+
 def _ac2_recovery_fixture(run):
     from experiment_io import save_rollout_token_ids, save_rollout_logprobs
 

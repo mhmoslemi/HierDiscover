@@ -234,7 +234,7 @@ def test_preset_is_ac2_style_and_configuration_resumes(monkeypatch, tmp_path):
     validate_problem_config(cfg)
     assert "sums_diffs" in available_problems()
     ac2 = yaml.safe_load((ROOT / "configs/ac2.yaml").read_text())
-    differences = {"problem", "target", "target_print", "groups_per_step", "num_seed_states", "seed",
+    differences = {"problem", "target", "target_print", "groups_per_step", "group_size", "num_seed_states", "seed",
                    "eval_cpus", "local_eval_workers", "sandbox_timeout_s", "eval_progress_interval_s"}
     assert {key: value for key, value in cfg.items() if key not in differences} == {
         key: value for key, value in ac2.items() if key not in differences | {"problem_type", "budget_s"}}

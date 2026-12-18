@@ -261,7 +261,7 @@ def _saved_evaluator_output(stdout):
     return text
 
 
-def _evaluated_rollout_meta(pending_meta, result):
+def _evaluated_rollout_meta(pending_meta, result, *, construction_limits=None):
     """Add one completed CPU evaluation to its provisional rollout metadata."""
     if result.metrics.get("ahc_driver_failed"):
         return {**pending_meta, "status": "evaluation_failed", "failure_kind": "infrastructure",
@@ -280,6 +280,8 @@ def _evaluated_rollout_meta(pending_meta, result):
         "sandbox_stdout": _saved_evaluator_output(result.stdout),
         "poisson": result.poisson,
         **result.metrics,
+        **(_archive_construction_metadata(result, construction_limits)
+           if construction_limits is not None else {}),
         **({"geometry": json.dumps(result.geometry, allow_nan=False)}
            if result.geometry is not None else {}),
     }
@@ -1397,7 +1399,9 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
                     and _future.exception() is None):
                 result = _future.result()
                 live_best_raw, best_line = _advance_live_best_raw(result, live_best_raw, problem)
-                evaluated_meta = _evaluated_rollout_meta(record["_pending_meta"], result)
+                evaluated_meta = _evaluated_rollout_meta(
+                    record["_pending_meta"], result,
+                    construction_limits=sampler.construction_limits)
                 if archive_in_evaluation_order:
                     order = next_recovered_order if local_replay else eval_progress_completed
                     record["evaluation_order"] = order
@@ -2000,7 +2004,7 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
             }
             if archive_in_evaluation_order:
                 meta["evaluation_order"] = record["evaluation_order"]
-            if local_replay:
+            if local_replay or cfg.problem == "ac2":
                 # Keep the batch replayable if training stops before the checkpoint advances.
                 meta["status"] = "evaluated"
             if res.geometry is not None:

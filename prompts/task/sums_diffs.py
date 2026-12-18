@@ -9,7 +9,7 @@ from prompts.utils import render_state_context
 
 
 SOURCE_COMMIT = "47d3413da1d85dc24341219d47452d2601e56a57"
-PROMPT_REVISION = f"simpletes-{SOURCE_COMMIT}-sums-diffs-iterative-v2"
+PROMPT_REVISION = f"simpletes-{SOURCE_COMMIT}-sums-diffs-iterative-v3"
 SOURCE_DIR = Path(__file__).resolve().parents[2] / "examples" / "sums_diffs"
 SEED_PROGRAM = (SOURCE_DIR / "init_program.py").read_text()
 EVOLVE_CONTEXT = EvolveBlockContext.from_program(SEED_PROGRAM)
@@ -24,8 +24,9 @@ Maximize C(A) = log(|A+A| / |A|) / log(|A-A| / |A|).
 {state}
 {starting_point}
 
-Implement `construct_set()` with no arguments. Try one promising search strategy. You can refine the current set or explore new starting points. Keep the best set found.
+Implement `construct_set()` with no arguments. Try one promising search strategy. High scores need large structured sets: aim for several hundred elements (up to 512), by growing the current set or building a new construction. Keep the best set found.
 - Inside `construct_set()`, the supplied `_compute_c(values)` scores a list of distinct integers. You may use a faster equivalent score during search.
+- Rescoring a large set from scratch is slow. Keep counts of sums and differences and update them when you add or remove one element.
 - You have {cpus} and a hard limit of {timeout:g} seconds including startup and verification. Check elapsed time and return early enough to finish safely.
 - Return only a flat list of 2 to 512 distinct integers in [-1_000_000, 1_000_000]. The evaluator computes the final score independently.
 - No file or network access.
