@@ -446,7 +446,7 @@ def load_config():
             "gpt_oss_shared_lora", "ac1_reward_version", "ac1_archive_seed",
             "ac1_ttt_rollouts", "rollout_prompt_revision", "evaluation_remotes",
             "trimul_reward_points", "erdos_reward_anchors",
-            "hadamard_failure_feedback", "hadamard_diverse_parents",
+            "hadamard_failure_feedback", "hadamard_diverse_parents", "ac2_prompt",
         }
         saved_options = {key: value for key, value in saved.items() if key in resume_keys}
         profile_explicit_keys.update(saved_options)
@@ -571,6 +571,8 @@ def load_config():
         merged["rollout_prompt_revision"] += f"-{PROMPT_REVISION}"
     elif merged["problem"] == "ac2":
         merged["rollout_prompt_revision"] += "-fft-seed-v1"
+        if merged.get("ac2_prompt"):
+            merged["rollout_prompt_revision"] += f"-{merged['ac2_prompt']}"
     merged["fused_long_attention"] = bool(args.fused_long_attention)
     merged["no_train"] = bool(args.no_train)
     merged["local_eval_workers"] = (args.local_eval_workers if args.local_eval_workers is not None

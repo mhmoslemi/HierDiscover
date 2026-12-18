@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from math import isfinite
 from numbers import Real
 from pathlib import Path
+import re
 
 
 HINGE_MODE = "hinge"
@@ -101,7 +102,7 @@ PROBLEM_OPTIONAL_KEYS = {
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
     "ac1": frozenset({"target_print"}),
-    "ac2": frozenset({"target_print"}),
+    "ac2": frozenset({"target_print", "ac2_prompt"}),
     "denoising": frozenset({"eval_python", "dataset"}),
     "gpu_mode": frozenset({
         "kernel_lib_dir", "kernel_python", "mla_seed_runtime_us", "score_scale",
@@ -115,6 +116,7 @@ PROBLEM_OPTIONAL_KEYS = {
 EXCLUSIVE_KEY_OWNERS = {
     "hadamard_failure_feedback": frozenset({"hadamard"}),
     "hadamard_diverse_parents": frozenset({"hadamard"}),
+    "ac2_prompt": frozenset({"ac2"}),
     "dataset": frozenset({"denoising"}),
     "num_circles": frozenset({"circle_packing"}),
     "degenerate_threshold": frozenset({"circle_packing"}),
@@ -224,6 +226,12 @@ def validate_problem_config(
 
     if "hadamard_failure_feedback" in data and not isinstance(data["hadamard_failure_feedback"], bool):
         raise ValueError("hadamard_failure_feedback must be true or false")
+    if "ac2_prompt" in data:
+        # The name of a prompt file in prompts/task, without ".py".
+        name = data["ac2_prompt"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name)
+                or not (Path(__file__).parent / "prompts" / "task" / f"{name}.py").is_file()):
+            raise ValueError(f"{_label(source)}: ac2_prompt must name a file in prompts/task, without .py")
     if "hadamard_diverse_parents" in data:
         count = data["hadamard_diverse_parents"]
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:

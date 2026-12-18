@@ -40,10 +40,13 @@ def configure_evaluation(merged, yaml_config, saved, args, resume_dir):
                 raise ValueError(f"Shared {merged['problem']} evaluation requires eval_cpus in {allowed}")
             print("[config] shared CPU budget: YAML execution limits and candidate caps retained")
         else:
-            merged["eval_cpus"] = 2
+            # Two CPUs unless the launch asks for one with --eval-cpus 1. A one-CPU
+            # candidate runs on one thread of its worker's core; the other stays idle.
+            merged["eval_cpus"] = 1 if getattr(args, "eval_cpus", None) == 1 else 2
             merged["reward_workers"] = 1
             merged["local_eval_workers"] = None
-            print("[config] shared evaluation: two CPUs per worker; local_eval_workers is ignored")
+            print(f"[config] shared evaluation: {merged['eval_cpus']} CPU(s) per candidate on a "
+                  "two-CPU worker; local_eval_workers is ignored")
         return
     if shared_socket is not None:
         raise ValueError("--shared-eval-socket requires --evaluation-backend shared")

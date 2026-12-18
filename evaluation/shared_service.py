@@ -112,10 +112,10 @@ def _validate_payload(payload):
     if cfg.get("problem") not in SUPPORTED_PROBLEMS:
         raise ValueError(f"Shared evaluation supports {sorted(SUPPORTED_PROBLEMS)}")
     # AHC: one leased CPU per case in the weighted suite, or one whole
-    # two-CPU pair worker per candidate. Each queue enforces its own value.
-    allowed = (1, 2) if cfg.get("problem") in AHC_PROBLEMS else (2,)
-    if cfg.get("eval_cpus") not in allowed:
-        raise ValueError(f"Shared {cfg['problem']} evaluations require eval_cpus in {allowed}")
+    # two-CPU pair worker per candidate. Other tasks: one or two CPUs of a
+    # pair worker. Each queue enforces its own value.
+    if cfg.get("eval_cpus") not in (1, 2):
+        raise ValueError(f"Shared {cfg['problem']} evaluations require eval_cpus in (1, 2)")
     timeout = cfg.get("sandbox_timeout_s")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Each request needs its own positive finite sandbox timeout")
@@ -129,6 +129,9 @@ def execute_payload(payload, pair, status_path=None, *, enforce_affinity=True):
     """The full authoritative path, with no queue time charged to the candidate."""
     _validate_payload(payload)
     if enforce_affinity:
+        if payload["config"]["problem"] not in AHC_PROBLEMS:
+            # A one-CPU candidate keeps one thread; its core's other thread stays idle.
+            pair = pair[:payload["config"]["eval_cpus"]]
         os.sched_setaffinity(0, set(pair))
         if os.sched_getaffinity(0) != set(pair):
             raise RuntimeError("Cannot enforce the evaluation CPU pair")
@@ -249,7 +252,8 @@ class SharedQueue:
         _validate_payload(payload)
         if payload["config"]["problem"] not in self.supported_problems:
             raise ValueError(f"This service supports {sorted(self.supported_problems)}")
-        if self.pair_cpus is not None and payload["config"]["eval_cpus"] != self.pair_cpus:
+        if (self.pair_cpus is not None and payload["config"]["eval_cpus"] != self.pair_cpus
+                and payload["config"]["problem"] in AHC_PROBLEMS):
             raise ValueError(f"This service runs each evaluation on one {self.pair_cpus}-CPU worker")
         encoded = canonical(payload)
         digest = hashlib.sha256(encoded.encode()).hexdigest()

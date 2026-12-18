@@ -10,6 +10,7 @@ Autocorrelation Inequalities (AC1 and AC2).
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 from dataclasses import replace
@@ -21,7 +22,7 @@ from config_validation import AC1_MAX_POINTS, AC2_MAX_POINTS
 from evaluation.sandbox import run_code
 from examples.ac_inequalities.seeds import fft_seed_program, upstream_ac1_seed_program
 from problems.base import ParentContext, Problem, RewardResult, SeedState
-from prompts.task import ac1, ac2, ac_common
+from prompts.task import ac1, ac_common
 from prompts.utils import render_state_context
 
 
@@ -106,8 +107,10 @@ class ACInequalities(Problem):
             self.entrypoint = "construct_function"
             self.metric_name = "lower bound"
             self.maximize = True
+            # ac2_prompt selects another prompt file in prompts/task.
+            self.task = importlib.import_module(f"prompts.task.{cfg.get('ac2_prompt') or 'ac2'}")
             if self.target is None:
-                self.target = ac2.TARGET
+                self.target = self.task.TARGET
             evaluators = (_ac2_bound, evaluate_sequence_ac2)
 
         # The standalone sandbox and the independent verifier use the same math.
@@ -118,7 +121,7 @@ class ACInequalities(Problem):
     # ------------------------------------------------------------------
     def build_prompt(self, parent: ParentContext) -> List[dict]:
         is_ac1 = self.problem_type == "ac1"
-        task = ac1 if is_ac1 else ac2
+        task = ac1 if is_ac1 else self.task
         budget_s = self.budget_s
         sandbox_timeout_s = self.cfg.get("sandbox_timeout_s")
         if sandbox_timeout_s is not None:
