@@ -11,7 +11,8 @@ from pathlib import Path
 HINGE_MODE = "hinge"
 HINGE_MODES = (HINGE_MODE, "hinge2")
 ADVANTAGE_MODES = ("entropic", *HINGE_MODES)
-PARENT_SELECTION_MODES = ("puct", "uct")
+# puct_fixed keeps PUCT's scores and spreads each batch over families and seed lineages.
+PARENT_SELECTION_MODES = ("puct", "uct", "puct_fixed")
 AHC_PROBLEMS = frozenset({"ahc039", "ahc058"})
 UPSTREAM_ARCHIVE_PROBLEMS = frozenset({"erdos", "ac2", "circle_packing", "optical_fiber", "denoising", "hadamard", "sums_diffs"}) | AHC_PROBLEMS
 ROUTED_PROBLEMS = frozenset({"ac1", "ac2", "erdos", "circle_packing", "optical_fiber", "hadamard", "sums_diffs"})

@@ -149,7 +149,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--group-size", type=int, default=None, help='Rollouts per parent group.')
     p.add_argument("--num-seed-states", type=int, default=None)
     p.add_argument("--parent-selection", choices=PARENT_SELECTION_MODES, default=None,
-                   help="Choose PUCT or UCT for a new run.")
+                   help="Parent picker for a new run: puct, uct, or puct_fixed (PUCT scores, "
+                        "batch spread over families and seed lineages).")
     p.add_argument("--uct", dest="parent_selection", action="store_const",
                    const="uct", default=None,
                    help="Compatibility alias for --parent-selection uct.")
@@ -513,6 +514,8 @@ def load_config():
     merged["uct"] = merged["parent_selection"] == "uct"
     if saved and merged["parent_selection"] != parent_selection_mode(saved):
         raise ValueError("parent_selection must match the saved run on resume")
+    if merged["parent_selection"] == "puct_fixed" and merged.get("hadamard_diverse_parents", 0):
+        raise ValueError("puct_fixed cannot be combined with hadamard_diverse_parents")
     # Trainer/evaluator modes are launch-scoped.
     task_revision = {
         "erdos": "-erdos-evaluator",

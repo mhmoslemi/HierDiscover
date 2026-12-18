@@ -129,7 +129,9 @@ class ACInequalities(Problem):
             parent = replace(parent, code=upstream_ac1_seed_program(budget_s))
         state_ctx = render_state_context(
             self.metric_name, self.target, parent, maximize=self.maximize,
-            score_precision=15 if is_ac1 else 12, starter_program=starter,
+            # AC1 shows 6 decimals, as in TTT-Discover.
+            score_precision=6 if is_ac1 else 12, starter_program=starter,
+            upstream_value_line=is_ac1,
         )
         if parent.construction is not None and len(parent.construction):
             state_ctx += ac_common.CONSTRUCTION_LENGTH.format(size=len(parent.construction))

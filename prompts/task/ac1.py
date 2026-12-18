@@ -1,37 +1,42 @@
-"""TTT-Discover AC1 task with guidance for search from constant seeds."""
+"""Upstream TTT-Discover task for AC1."""
 
 
-TARGET = 1.5027
-PROMPT_REVISION = "guided-ac1-v1"
+TARGET = 1.5030
+PROMPT_REVISION = "original-ac1"
 
 
-TASK_PROMPT = """Act as an expert software developer and inequality specialist specializing in creating step functions with certain properties.
+TASK_PROMPT = '''Act as an expert software developer and inequality specialist specializing in creating step functions with certain properties.
 
-Your task is to generate the sequence of non-negative heights of a step function that minimizes the following evaluation function.
+Your task is to generate the sequence of non-negative heights of a step function, that minimizes the following evaluation function:
 
 {evaluator}
 
 {literature}
 
-Write a search function that returns the best sequence it found within {budget_s:g} seconds. You may choose any search method. The supplied evaluate_sequence() determines the score. You can use an equivalent float64 FFT calculation during the search.
+Your task is to write a search function that searches for the best sequence of coefficients. Your function will have 1000 seconds to run, and after that it has to have returned the best sequence it found. If after 1000 seconds it has not returned anything, it will be terminated with negative infinity points. All numbers in your sequence have to be positive or zero. Larger sequences with 1000s of items often have better attack surface, but too large sequences with 100s of thousands of items may be too slow to search.
+
+You may code up any search method you want, and you are allowed to call the evaluate_sequence() function as many times as you want. You have access to it, you don't need to code up the evaluate_sequence() function.
 
 {state_ctx}
 
-Suggested focus for this parent
-{focus}
+You may want to start your search from one of the constructions we have found so far, which you can access through the 'height_sequence_1' global variable.\x20
+However, you are encouraged to explore solutions that use other starting points to prevent getting stuck in a local minimum.
 
-You can access the current construction through the global variable height_sequence_1. Start by scoring it unchanged. Keep a separate copy of the best feasible sequence. You may explore independent starts and temporarily worse trials. Discover solutions using only the supplied parent and your own search. Do not embed a published construction.
-
-Read the previous program and its output. Identify one limitation, design a change to test it, and compare the best true score before and after. Adapt as the search progresses. The displayed target is a milestone. Continue past it if possible. An ambitious goal under the same point limit is C < 1.5026646133.
+Reason about how you could further improve this construction.
+Ideally, try to do something different than the above algorithm. Could be using different algorithmic ideas, adjusting your heuristics, adjusting / sweeping your hyperparemeters, etc.\x20
+Unless you make a meaningful improvement, you will not be rewarded.
 
 Rules:
-- Define `propose_candidate` as the entry point. Return a nonempty Python list of at most {max_points:,} finite nonnegative heights. Rescale together so the largest is 1 before returning. Check positive mass first.
-- Use at most {max_cpus} CPU cores. Scientific libraries such as NumPy, SciPy, CVXPY and math are available.
-- Use a monotonic deadline. Give each planned stage its own cutoff, check elapsed time inside expensive loops and solver callbacks, and leave time to return the best sequence even if a later stage stalls.
-- Make all helpers top-level functions without closures or lambdas.
-- No filesystem or network IO. Do not import evaluate_sequence or height_sequence_1.
-- Include a short docstring summarizing your algorithm. Return the final program between ```python and ```.
-- Print a final summary under 500 characters. Include the parent and best scores to 15 decimal places, n, active peak count and tolerance, stages actually run, best settings, and what stalled. The next iteration sees the end of stdout."""
+- You must define the `propose_candidate` function as this is what will be invoked.
+- You can use scientific libraries like scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math.
+- You can use up to 2 CPUs.
+- Make all helper functions top level and have no closures from function nesting. Don't use any lambda functions.
+- No filesystem or network IO.
+- Do not import evaluate_sequence yourself. Assume it will already be imported and can be directly invoked.
+- **Print statements**: Use `print()` to log progress, intermediate bounds, timing info, etc. Your output will be shown back to you.
+- Include a short docstring at the top summarizing your algorithm.
+
+Make sure to think and return the final program between ```python and ```.'''
 
 
 EVALUATOR = '''```python
@@ -85,58 +90,12 @@ def evaluate_sequence(sequence: list[float]) -> float:
 ```'''
 
 
-LITERATURE = """Research ideas for iterative discovery
-
-1. Geometry of the objective
-For nonnegative a with S = sum(a) > 0, let p = a/S and use * for full linear convolution. The score is C = max(q) with q = 2n (p*p). Compute all 2n-1 entries using an FFT padded to at least 2n-1 and an inverse transform of the squared spectrum. Using the squared magnitude would compute a different quantity. Keep FFT padding separate from the returned heights.
-
-For sum(d) = 0 and p+t d >= 0, the score along a direction is exactly
-    C(t) = 2n max_k [(p*p)[k] + 2t (p*d)[k] + t² (d*d)[k]].
-Cache these three convolutions to test many feasible step lengths cheaply. Use this full quadratic to judge a direction even when a linear model proposed it.
-
-2. Discovering shapes
-A constant seed scores 2. At that seed, the central peak has zero first derivative along every mass-preserving direction. Break symmetry with asymmetric perturbations, unequal blocks or mass transfers. Try multiple cheap coarse starts, including shapes with gaps or endpoint concentrations. Refine promising distinct shapes before increasing resolution.
-
-3. Smooth minimax search
-Use F = m + log(sum(exp(beta (q-m)))) / beta with m = max(q). If w = softmax(beta q), then for the unnormalized variables a,
-    grad_i F = (4n/S) sum_j w[i+j] p[j] - (2/S) dot(w,q).
-Compute the sum by correlation with the correct offset. Check the gradient on a small grid. Use nonnegative L-BFGS-B or projected updates. Increase beta gradually as each solve settles. The smoothing error is at most log(2n-1)/beta. Track the unsmoothed maximum throughout, including intermediate iterates.
-
-4. Lowering competing peaks
-A classical linear program fixes p and M = max(p*p), then maximizes sum(g) over g >= 0 subject to p*g <= M at every lag. Normalize g to mass one and search along g-p. Use dense LPs only on small grids. On larger grids, start with near-maximum lags, scan the full convolution for violations, add the missing constraints and solve again.
-
-For a requested decrease delta, seek sum(d) = 0, p+d >= 0 and
-    4n (p*d)[k] <= C - delta - q[k]  for all k.
-Try an augmented Lagrangian with one multiplier per lag, or Douglas-Rachford splitting between these bounds and the graph of the convolution operator. For y = A d with padded Fourier multiplier H, the graph projection of (u,v) has d_hat = (u_hat + conj(H) v_hat)/(1 + abs(H)²) and y_hat = H d_hat. Enforce the zero tail of d in the bounds projection. Check the full quadratic, shrink delta if needed and rebuild around each accepted improvement.
-
-5. Refinement across grids
-Repeating each height an equal number of times preserves the step function and its score. When doubling fits, try np.repeat(a, 2), then split equal pairs asymmetrically while preserving their mass. For example, 131,072 can grow to 262,144. Interpolation can destroy a good score. Measure any alternative resize against the unchanged incumbent. Increase n only when the new variables justify the cost.
-
-6. Escaping a plateau
-When small updates just move the worst lag, examine the set of near-tied peaks and which heights are zero. Activate selected zeros, move a gap boundary or transfer mass between distant blocks. Re-optimize each branch before judging it. Compare with an equal-time continuation of the old method. Preserve the incumbent independently of exploratory trials.
-
-7. Learning from each iteration
-Choose a few compatible ideas or derive a new method. Measure improvement per second and switch when progress stalls. Reserve time for a different method before the first solver exhausts the budget. Recheck the normalized result against every lag. Treat changes comparable to floating-point error as unresolved."""
+LITERATURE = r"""A previous state of the art used the following approach. You can use it as inspiration, but you are not required to use it, and you are encouraged to explore.
+```latex
+Starting from a nonnegative step function $f=(a_0,\dots,a_{n-1})$ normalized so that $\sum_j a_j=\sqrt{2n}$, set $M=\|f*f\|_\infty$. Next compute $g_0=(b_0,\dots,b_{n-1})$ by solving a linear program, i.e.\ maximizing $\sum_j b_j$ subject to $b_j\ge0$ and $\|f*g_0\|_\infty\le M$; as is standard, the optimum is attained at an extreme point determined by an active set of binding inequalities, here corresponding to important constraints where the convolution bound $(f*g_0)(x)\le M$ is tight and limiting. Rescale $g_0$ to match the normalization, $g=\frac{\sqrt{2n}}{\sum_j b_j}g_0$, and update $f\leftarrow (1-t)f+t g$ for a small $t>0$. Repeating this step produces a sequence with nonincreasing $\|f*f\|_\infty$, and the iteration is continued until it stabilizes.
+```"""
 
 
-def search_focus(score: float | None) -> str:
-    """Select a starting experiment from the parent’s raw upper bound."""
-    if score is None or score > 1.520:
-        return ("Start with several asymmetric shapes on small grids. A fresh height_sequence_1 "
-                "is constant even if the LP example calls it SOTA. Compare against that baseline "
-                "and carry several promising shapes into local refinement.")
-    if score > 1.510:
-        return ("Compare coarse-grid restarts with refinement of the parent. Vary gaps, endpoint "
-                "mass and block widths, then sharpen the best few shapes on their current grids.")
-    if score > 1.505:
-        return ("Alternate smooth minimax refinement with LP directions from near-active lags. "
-                "Measure the true peak after each stage and reserve time to test the other method.")
-    if score > 1.503:
-        return ("Track the active lags as the grid changes. Compare a constrained step on the "
-                "current grid against a score-preserving split followed by re-optimization.")
-    if score > 1.5027:
-        return ("Reduce near-tied peaks simultaneously. Compare a linearized feasibility solve "
-                "with a branch that changes the zero set, then correct both using the full quadratic.")
-    return ("Seek small verified improvements. Rebuild the feasibility problem after each gain, "
-            "adapt the requested decrease and preconditioning, and test a support change if progress "
-            "stalls. Recheck close comparisons with an independent calculation.")
+def search_focus(score):
+    """The original prompt has no per-parent focus text."""
+    return ""
