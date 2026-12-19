@@ -20,9 +20,11 @@ launcher defaults to GPUs `6,7`. `TRIOUT=0` is only a run-directory label.
 `configs/sums_diffs.yaml` uses AC2's model, LoRA, optimizer and sampling settings.
 It runs 50 steps with up to 12 selected parents and 20 rollouts per parent, a
 2,000-state archive, four retained children per parent and short context.
-The first step samples 240 rollouts from 12 copies of the same seed.
-The RNG setting is `seed: 0`. As in AC2, `deterministic: false` leaves generation
-unseeded. Set `deterministic: true` to activate the configured generation seed.
+The first step samples 20 rollouts from each of 12 different roots: the pinned
+SimpleTES seed and 11 random sets (see "Roots" below).
+The RNG setting is `seed: 0`. It fixes the random roots. As in AC2,
+`deterministic: false` leaves generation unseeded. Set `deterministic: true` to
+activate the configured generation seed.
 
 The task maximizes
 
@@ -49,8 +51,28 @@ Its measured counts are `|A|=17`, `|A+A|=59`, and `|A-A|=55`, giving
 `C(A)=1.0597930945472454`. Initialization evaluates the unchanged program 16
 times and keeps the maximum, matching SimpleTES. This particular seed is
 deterministic. Archive roots have timestep `-1`; step `0` is the first generated
-batch. Roots retain the same seed throughout the run, unlike AC2's refreshed
-random constructions.
+batch.
+
+## Roots
+
+The pinned seed is the first root only. Every other root (`num_seed_states - 1`
+of them) is a random integer set with no program, so its prompt says "No
+previous code available" and passes the set as `initial_set`. Sizes are drawn
+from 16–128 elements. Densities (size divided by span) are log-spaced from 0.8
+for the first random root to 0.02 for the last, which gives spans from about a
+hundred to a few thousand. The controller scores each set directly; random sets
+score about 0.85–1.0, below the pinned seed.
+
+The sets depend only on the YAML `seed`, so a run's roots are reproducible and
+another `seed` gives different ones. The ranges are `RANDOM_SEED_SIZES` and
+`RANDOM_SEED_DENSITIES` in `problems/sums_diffs.py`. Roots keep their set
+throughout the run, unlike AC2's refreshed random constructions. A resumed run
+restores the roots saved in its checkpoint, so earlier runs keep their 12
+identical seeds.
+
+Different roots only change where the search starts. Parent selection still
+ranks the whole archive by score, so one root's descendants can take over the
+later steps.
 
 ## Iterative search
 
@@ -99,6 +121,17 @@ task revision. The Python export includes the original input set and wrapper.
 Use the saved set to reproduce a score because a stochastic optimizer may
 return a different set on replay. Standard progress, parent-tree, and
 advantage plots are also produced.
+
+Each completed step also refreshes `sums_diffs_solution.pdf` and `.png` in the
+run root. The figure draws A, A+A and A−A as circles whose areas are
+proportional to their sizes, with the A+A / A−A overlap to scale (A's position
+is schematic), and marks the three sets on the number line. To plot any saved
+set:
+
+```sh
+python -m analysis.plot_sums_diffs runs/YOUR_RUN
+python -m analysis.plot_sums_diffs --json runs/YOUR_RUN/best_set.json --out set.pdf
+```
 
 Upstream sources are pinned to SimpleTES commit
 `47d3413da1d85dc24341219d47452d2601e56a57`. Hashes, the original task text,

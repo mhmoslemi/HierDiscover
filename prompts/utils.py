@@ -13,7 +13,8 @@ if TYPE_CHECKING:
 def render_state_context(metric_name: str, target: float, parent: ParentContext,
                          maximize: bool = True, *,
                          current_value_direction: str | None = None,
-                         score_precision: int = 6, starter_program: bool = False) -> str:
+                         score_precision: int = 6, starter_program: bool = False,
+                         upstream_value_line: bool = False) -> str:
     context = base.STATE_INTRO.format(metric_name=metric_name)
     if parent.code and parent.code.strip():
         code = parent.code
@@ -35,6 +36,9 @@ def render_state_context(metric_name: str, target: float, parent: ParentContext,
                 precision=score_precision,
             )
         else:
+            if upstream_value_line:
+                # TTT-Discover prints this line for every task, also when lower is better.
+                starter_program, current_value_direction = False, "higher"
             context += (base.INITIAL_VALUE if starter_program else base.CURRENT_VALUE).format(
                 metric_name=metric_name,
                 direction=current_value_direction or ("higher" if maximize else "lower"),

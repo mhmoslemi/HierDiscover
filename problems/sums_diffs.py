@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 from time import perf_counter
@@ -12,6 +13,13 @@ import numpy as np
 from evaluation.sums_diffs import REFERENCE_SCORE, evaluate_solution
 from problems.base import ParentContext, Problem, RewardResult, SeedState
 from prompts.task import sums_diffs as task
+
+
+# Every root after the pinned SimpleTES seed is a random set. Sizes are drawn
+# from this inclusive range; densities are log-spaced from dense to sparse so
+# the roots start in structurally different places.
+RANDOM_SEED_SIZES = (16, 128)
+RANDOM_SEED_DENSITIES = (0.8, 0.02)
 
 
 class SumsDiffs(Problem):
@@ -104,9 +112,22 @@ class SumsDiffs(Problem):
                 raise RuntimeError(f"Sum–difference seed evaluation failed: {measured.msg}")
             self._seed_result = measured
         seed = self._seed_result
-        return [SeedState(code=seed.code, value=seed.reward, raw_score=seed.raw_score,
-                          construction=list(seed.construction), metrics=dict(seed.metrics))
-                for _ in range(self.num_seed_states)]
+        pinned = SeedState(code=seed.code, value=seed.reward, raw_score=seed.raw_score,
+                           construction=list(seed.construction), metrics=dict(seed.metrics))
+        return [pinned, *self._random_seeds(self.num_seed_states - 1)]
+
+    def _random_seeds(self, count):
+        """Random sets with no program; the configured seed makes them reproducible."""
+        rng = np.random.default_rng(self.seed)
+        low, high = RANDOM_SEED_SIZES
+        seeds = []
+        for density in np.geomspace(*RANDOM_SEED_DENSITIES, count):
+            size = int(rng.integers(low, high + 1))
+            candidate = rng.choice(math.ceil(size / density), size=size, replace=False)
+            values, metrics = evaluate_solution(candidate)
+            seeds.append(SeedState(value=metrics["c_value"], raw_score=metrics["c_value"],
+                                   construction=values, metrics=metrics))
+        return seeds
 
     def export_solution(self, directory, best):
         from experiment_io import _atomic_write_text

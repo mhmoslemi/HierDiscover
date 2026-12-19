@@ -64,9 +64,14 @@ def make_sampler(*, parent_selection="puct", hadamard_diverse_parents=0, **kwarg
     if hadamard_diverse_parents:
         if kwargs.get("problem_name") != "hadamard":
             raise ValueError("Diverse Hadamard parents are only available for hadamard")
+        if mode == "puct_fixed":
+            raise ValueError("puct_fixed cannot be combined with diverse Hadamard parents")
         from search.hadamard import HadamardDiverseSampler
         return HadamardDiverseSampler(diverse_parents=hadamard_diverse_parents,
                                       use_uct=(mode == "uct"), **kwargs)
+    if mode == "puct_fixed":
+        from search.puct_fixed import PUCTFixedSampler
+        return PUCTFixedSampler(**kwargs)
     return PUCTSampler(use_uct=(mode == "uct"), **kwargs)
 
 
@@ -340,19 +345,8 @@ class PUCTSampler:
             "is_seed": entry[2].id in self._seed_ids,
         }
 
-    def sample_states(self, num_states: int, *, step_idx: int | None = None,
-                      saved_parents=None):
-        """Pick `num_states` parent states for the next batch."""
-        if not self._states:
-            return []
-        fixed_seed_draws = self.ac1_archive and not self.ac1_ttt_rollouts
-        if (self._refresh_seed is not None and step_idx is not None
-                and (saved_parents is not None or fixed_seed_draws)
-                and self._last_seed_refresh_step == step_idx):
-            return list(self._last_seed_refresh_picks)
-        scored = self._ranked_states()
-
-        # Lineage blocking across the batch
+    def _pick_batch(self, scored, num_states):
+        """Take the best-scoring states, blocking each pick's lineage across the batch."""
         children_map = self._build_children_map()
         blocked = set()
         picks = []
@@ -366,6 +360,20 @@ class PUCTSampler:
             blocked.update(self._full_lineage(s, children_map))
             if len(picks) >= num_states:
                 break
+        return picks, info
+
+    def sample_states(self, num_states: int, *, step_idx: int | None = None,
+                      saved_parents=None):
+        """Pick `num_states` parent states for the next batch."""
+        if not self._states:
+            return []
+        fixed_seed_draws = self.ac1_archive and not self.ac1_ttt_rollouts
+        if (self._refresh_seed is not None and step_idx is not None
+                and (saved_parents is not None or fixed_seed_draws)
+                and self._last_seed_refresh_step == step_idx):
+            return list(self._last_seed_refresh_picks)
+        scored = self._ranked_states()
+        picks, info = self._pick_batch(scored, num_states)
 
         # Only the legacy archive tops up with states from blocked lineages.
         if not (self.ac1_archive or self.upstream_archive) and len(picks) < num_states:

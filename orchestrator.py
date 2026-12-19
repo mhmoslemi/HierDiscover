@@ -1067,7 +1067,8 @@ def _parent_rollout_fields(parent, pick_info, sampler_type):
         "parent_prior": float(pick_info["P"]) if pick_info.get("P") is not None else None,
         "parent_exploration_bonus": float(pick_info["bonus"]) if pick_info.get("bonus") is not None else None,
         "parent_selection_score": float(pick_info["score"]) if pick_info.get("score") is not None else None,
-        **{key: pick_info[key] for key in ("hadamard_parent_role", "hadamard_new_correlation_signature")
+        **{key: pick_info[key] for key in ("hadamard_parent_role", "hadamard_new_correlation_signature",
+                                           "puct_fixed_role")
            if key in pick_info},
     }
 
@@ -1269,6 +1270,8 @@ def train_step(backend, model, tokenizer, sampler, optimizer, step_idx: int,
     print(f"\n[step {step_idx}] parents picked: {len(parents)}")
     for i, info in enumerate(sampler.last_picks_info):
         tag = "seed" if info["is_seed"] else "expanded"
+        if info.get("puct_fixed_role"):
+            tag += f", {info['puct_fixed_role']}"
         prior_label = ("" if info.get("selection_mode") == "uct" else f"  P={info['P']:.9f}")
         print(f"  parent {i} [{tag}]  value={info['value']:.9f}  n={info['n']}  "
               f"Q={info['Q']:.9f}{prior_label}  "

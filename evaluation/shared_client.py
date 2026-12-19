@@ -92,7 +92,9 @@ class SharedEvaluator:
             if cfg.problem not in health["candidate_capacity"]:
                 raise ValueError(f"The shared CPU budget does not include {cfg.problem}")
             self.capacity = int(health["candidate_capacity"][cfg.problem])
-        elif getattr(cfg, "eval_cpus", None) != 2 or self.cpu_count != 2 * self.capacity:
+        elif (getattr(cfg, "eval_cpus", None) not in ((2,) if cfg.problem in AHC_PROBLEMS else (1, 2))
+              or self.cpu_count != 2 * self.capacity):
+            # Not AHC: a one-CPU candidate may use one thread of its worker's core.
             raise ValueError("Shared service and client must both use two CPUs per worker")
         self.directory = Path(run_dir) / "shared_eval"
         self.lock_file = _controller_lock(self.directory)

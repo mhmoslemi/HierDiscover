@@ -159,12 +159,43 @@ def test_seed_repeats_and_independent_roots_use_measured_values(monkeypatch):
     monkeypatch.setattr(problem, "compute_reward", measured)
     roots = problem.seed_states()
     assert len(calls) == 16 and len(roots) == 12
-    assert all(seed.raw_score == seed.value == SEED_SCORE for seed in roots)
-    assert all(seed.code == task.SEED_PROGRAM and seed.construction == SEED for seed in roots)
+    pinned, random_roots = roots[0], roots[1:]
+    assert pinned.raw_score == pinned.value == SEED_SCORE
+    assert pinned.code == task.SEED_PROGRAM and pinned.construction == SEED
+    # The other roots are distinct measured random sets, from dense to sparse.
+    assert len({tuple(seed.construction) for seed in roots}) == 12
+    densities = []
+    for seed in random_roots:
+        values, metrics = evaluate_solution(seed.construction)
+        assert seed.code == "" and seed.construction == values
+        assert seed.raw_score == seed.value == metrics["c_value"]
+        assert seed.metrics["set_size"] == len(values) and 16 <= len(values) <= 128
+        densities.append(len(values) / (values[-1] - values[0] + 1))
+    assert densities[0] > 0.7 and densities[-1] < 0.05
+    # The no-program roots still render a prompt from their own measured set.
+    prompt = problem.build_prompt(ParentContext(
+        code=random_roots[-1].code, value=random_roots[-1].value, raw_score=random_roots[-1].raw_score,
+        construction=random_roots[-1].construction, metrics=random_roots[-1].metrics))[0]["content"]
+    assert "No previous code available." in prompt
+    assert f"|A|={len(random_roots[-1].construction)}," in prompt
     roots[0].construction.append(100)
-    assert roots[1].construction == SEED
-    assert problem.seed_states()[0].construction == SEED
+    again = problem.seed_states()
+    assert again[0].construction == SEED
+    assert [seed.construction for seed in again[1:]] == [seed.construction for seed in random_roots]
     assert len(calls) == 16
+
+
+def test_solution_plot_scales_the_overlap_and_writes_both_files(tmp_path):
+    pytest.importorskip("matplotlib")
+    from analysis import plot_sums_diffs as plot
+
+    big, small = math.sqrt(59 / math.pi), math.sqrt(55 / math.pi)
+    distance = plot._centre_distance(big, small, 40)
+    assert plot._lens_area(big, small, distance) == pytest.approx(40, abs=1e-6)
+    assert plot._centre_distance(big, small, 55) == pytest.approx(big - small, abs=1e-6)
+    metrics = plot.render_set(SEED, tmp_path / "set.pdf")
+    assert metrics["c_value"] == SEED_SCORE
+    assert (tmp_path / "set.pdf").stat().st_size and (tmp_path / "set.png").stat().st_size
 
 
 def test_shared_seed_initialization_uses_the_shared_slots():
