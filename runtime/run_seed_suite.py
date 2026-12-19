@@ -32,6 +32,9 @@ def parser():
                         help="One GPU per run, in --runs order (default: 0,1,2,...).")
     result.add_argument("--workers", type=suite._positive_int, required=True,
                         help="Shared evaluation workers; each owns one whole physical core.")
+    result.add_argument("--share-cores", action="store_true",
+                        help="Each worker owns one CPU thread instead, so two one-CPU candidates "
+                             "run on every physical core. Needs eval_cpus: 1 and an even --workers.")
     result.add_argument("--model-cores-per-run", type=suite._positive_int, default=1,
                         help="Whole physical CPU cores reserved for each run (default: 1).")
     result.add_argument("--coder-model-name", default="/home/mhm/models/gpt-oss-120b")
@@ -96,10 +99,14 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
             raise RuntimeError("The suite requires Linux CPU affinity support")
         allowed_cpus = sorted(os.sched_getaffinity(0))
     groups = suite.physical_core_groups(allowed_cpus) if core_groups is None else core_groups
-    # One whole core per worker: a one-CPU candidate never shares a core with
-    # another candidate or with a model job.
+    worker_cpus = 1 if args.share_cores else 2
+    if args.share_cores and (config["eval_cpus"] != 1 or args.workers % 2):
+        raise ValueError("--share-cores needs eval_cpus: 1 in the YAML and an even --workers")
+    # Evaluation always takes whole cores, so a candidate never shares a core
+    # with a model job. A worker owns the core, or with --share-cores one of
+    # its two threads.
     model_cpus, eval_cpus = suite.allocate_cpus(
-        groups, names, args.model_cores_per_run, args.workers, whole_cores=True)
+        groups, names, args.model_cores_per_run, args.workers * worker_cpus // 2, whole_cores=True)
     if available_ram_gib is None:
         from runtime.host_memory import host_memory_info
         info = host_memory_info()
@@ -141,13 +148,14 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                       "environment": settings, "log": str(suite_dir / f"{name}.log"), "status": "planned"}
     service_command = [sys.executable, "-m", "evaluation.shared_service", "--socket", str(socket_path),
                        "--state-dir", str(suite_dir / "evaluation"),
-                       "--cpu-ids", ",".join(map(str, eval_cpus)), "--workers", str(args.workers)]
+                       "--cpu-ids", ",".join(map(str, eval_cpus)), "--workers", str(args.workers),
+                       "--worker-cpus", str(worker_cpus)]
     return {"version": 1, "suite_id": suite_id, "directory": str(suite_dir),
             "service_restarts": args.service_restarts, "memory": memory, "gpu_inventory": inventory,
             "jobs": jobs, "total_evaluation_workers": args.workers,
             "evaluator": {"socket": str(socket_path), "workers": args.workers, "cpu_ids": eval_cpus,
                           "service_cpu_ids": [], "mode": "pairs", "task_configs": {},
-                          "candidate_cpus": config["eval_cpus"],
+                          "candidate_cpus": config["eval_cpus"], "worker_cpus": worker_cpus,
                           "state_dir": str(suite_dir / "evaluation"),
                           "log": str(suite_dir / "evaluation.log"), "command": service_command}}
 

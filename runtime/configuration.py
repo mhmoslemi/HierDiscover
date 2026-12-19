@@ -446,7 +446,7 @@ def load_config():
             "gpt_oss_shared_lora", "ac1_reward_version", "ac1_archive_seed",
             "ac1_ttt_rollouts", "rollout_prompt_revision", "evaluation_remotes",
             "trimul_reward_points", "erdos_reward_anchors",
-            "hadamard_failure_feedback", "hadamard_diverse_parents", "ac2_prompt",
+            "hadamard_failure_feedback", "hadamard_diverse_parents", "ac2_prompt", "ac2_start",
         }
         saved_options = {key: value for key, value in saved.items() if key in resume_keys}
         profile_explicit_keys.update(saved_options)
@@ -459,6 +459,13 @@ def load_config():
                 if key in ydict and ydict[key] != saved.get(key, default):
                     raise ValueError(f"{key} differs from the saved run; start a fresh Hadamard experiment")
                 merged[key] = saved.get(key, default)
+        if merged.get("problem") == "ac2":
+            # A resumed run keeps its own prompt file and starting program,
+            # whatever the YAML says now.
+            for key in ("ac2_prompt", "ac2_start"):
+                merged.pop(key, None)
+                if key in saved:
+                    merged[key] = saved[key]
         # Older checkpoints must not inherit a new preset's seed resolutions.
         if merged.get("problem") == "erdos":
             merged["seed_min_points"] = saved.get("seed_min_points", 40)
@@ -570,7 +577,8 @@ def load_config():
         from prompts.task.ac1 import PROMPT_REVISION
         merged["rollout_prompt_revision"] += f"-{PROMPT_REVISION}"
     elif merged["problem"] == "ac2":
-        merged["rollout_prompt_revision"] += "-fft-seed-v1"
+        merged["rollout_prompt_revision"] += (
+            "-ttt-seed" if merged.get("ac2_start") == "ttt" else "-fft-seed-v1")
         if merged.get("ac2_prompt"):
             merged["rollout_prompt_revision"] += f"-{merged['ac2_prompt']}"
     merged["fused_long_attention"] = bool(args.fused_long_attention)

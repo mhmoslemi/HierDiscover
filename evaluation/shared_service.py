@@ -68,15 +68,16 @@ def send(connection, value):
     connection.sendall(struct.pack("!I", len(data)) + data)
 
 
-def cpu_pairs(cpu_ids, workers, *, allowed=None):
+def cpu_pairs(cpu_ids, workers, *, allowed=None, size=2):
+    """Give each worker `size` CPUs: 2 (a pair) or 1 (a single thread)."""
     ids = list(cpu_ids)
     if workers < 1 or len(ids) != len(set(ids)) or any(cpu < 0 for cpu in ids):
         raise ValueError("Workers must be positive and evaluation CPU IDs distinct")
-    if len(ids) != workers * 2:
-        raise ValueError(f"{workers} shared workers require exactly {workers * 2} distinct logical CPUs")
+    if size not in (1, 2) or len(ids) != workers * size:
+        raise ValueError(f"{workers} shared workers require exactly {workers * size} distinct logical CPUs")
     if allowed is not None and not set(ids) <= set(allowed):
         raise ValueError("Evaluation CPUs are outside the process's allowed CPU set")
-    return [tuple(ids[index:index + 2]) for index in range(0, len(ids), 2)]
+    return [tuple(ids[index:index + size]) for index in range(0, len(ids), size)]
 
 
 def stop_job(token, process=None):
@@ -194,6 +195,8 @@ class SharedQueue:
             self.lock_file.close()
             raise RuntimeError("Another evaluator owns this queue") from None
         self.pairs = list(pairs)
+        if self.pairs and self.pair_cpus is not None:  # not the weighted queue
+            self.pair_cpus = len(self.pairs[0])  # 2, or 1 for one-thread workers
         # slot -> [job token, worker process, next retry]: the job has ended but
         # part of its process tree has not exited, so its CPU pair is not free.
         self.draining = {}
@@ -239,7 +242,7 @@ class SharedQueue:
     def health(self):
         with self.condition:
             counts = dict(self.db.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state").fetchall())
-            return {"protocol": PROTOCOL, "workers": len(self.pairs), "cpu_count": 2 * len(self.pairs),
+            return {"protocol": PROTOCOL, "workers": len(self.pairs), "cpu_count": sum(map(len, self.pairs)),
                     "mode": "pairs", "supported_problems": sorted(self.supported_problems),
                     "cpu_ids": [cpu for pair in self.pairs for cpu in pair],
                     "queued": counts.get("queued", 0), "running": counts.get("running", 0),
@@ -252,8 +255,9 @@ class SharedQueue:
         _validate_payload(payload)
         if payload["config"]["problem"] not in self.supported_problems:
             raise ValueError(f"This service supports {sorted(self.supported_problems)}")
-        if (self.pair_cpus is not None and payload["config"]["eval_cpus"] != self.pair_cpus
-                and payload["config"]["problem"] in AHC_PROBLEMS):
+        cpus = payload["config"]["eval_cpus"]
+        if self.pair_cpus is not None and (cpus > self.pair_cpus or (
+                cpus != self.pair_cpus and payload["config"]["problem"] in AHC_PROBLEMS)):
             raise ValueError(f"This service runs each evaluation on one {self.pair_cpus}-CPU worker")
         encoded = canonical(payload)
         digest = hashlib.sha256(encoded.encode()).hexdigest()
@@ -524,6 +528,9 @@ def main():
     parser.add_argument("--socket")
     parser.add_argument("--state-dir")
     parser.add_argument("--workers", type=int, default=75)
+    parser.add_argument("--worker-cpus", type=int, choices=(1, 2), default=2,
+                        help="Logical CPUs owned by each worker. 1 runs two one-CPU candidates "
+                             "per physical core when --cpu-ids lists both of its threads.")
     parser.add_argument("--cpu-ids", required=True)
     parser.add_argument("--service-cpu-ids",
                         help="CPUs for this broker itself, outside the worker pairs, so its queue "
@@ -545,7 +552,7 @@ def main():
     if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
         parser.error("The shared evaluator requires Linux CPU affinity")
     if args.cpu_budget is None:
-        pairs = cpu_pairs(ids, args.workers, allowed=os.sched_getaffinity(0))
+        pairs = cpu_pairs(ids, args.workers, allowed=os.sched_getaffinity(0), size=args.worker_cpus)
         if args.service_cpu_ids:
             own = {int(value) for value in args.service_cpu_ids.split(",")}
             if own & set(ids):
