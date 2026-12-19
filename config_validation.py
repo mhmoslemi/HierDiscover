@@ -101,7 +101,7 @@ PROBLEM_OPTIONAL_KEYS = {
     "optical_fiber": frozenset({"eval_python"}),
     "circle_packing": frozenset({"budget_s", "degenerate_threshold"}),
     "erdos": frozenset({"target_print", "seed_min_points", "seed_max_points"}),
-    "ac1": frozenset({"target_print"}),
+    "ac1": frozenset({"target_print", "ac1_start"}),
     "ac2": frozenset({"target_print", "ac2_prompt", "ac2_start"}),
     "denoising": frozenset({"eval_python", "dataset"}),
     "gpu_mode": frozenset({
@@ -116,6 +116,7 @@ PROBLEM_OPTIONAL_KEYS = {
 EXCLUSIVE_KEY_OWNERS = {
     "hadamard_failure_feedback": frozenset({"hadamard"}),
     "hadamard_diverse_parents": frozenset({"hadamard"}),
+    "ac1_start": frozenset({"ac1"}),
     "ac2_prompt": frozenset({"ac2"}),
     "ac2_start": frozenset({"ac2"}),
     "dataset": frozenset({"denoising"}),
@@ -227,8 +228,9 @@ def validate_problem_config(
 
     if "hadamard_failure_feedback" in data and not isinstance(data["hadamard_failure_feedback"], bool):
         raise ValueError("hadamard_failure_feedback must be true or false")
-    if data.get("ac2_start", "fft") not in ("ttt", "fft"):
-        raise ValueError(f"{_label(source)}: ac2_start must be ttt or fft")
+    for key in ("ac1_start", "ac2_start"):
+        if data.get(key, "fft") not in ("ttt", "fft"):
+            raise ValueError(f"{_label(source)}: {key} must be ttt or fft")
     if "ac2_prompt" in data:
         # The name of a prompt file in prompts/task, without ".py".
         name = data["ac2_prompt"]

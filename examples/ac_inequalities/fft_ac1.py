@@ -1,9 +1,9 @@
-"""Search from simple heights with FFT minimax refinement and basin restarts."""
+"""Refine asymmetric blocks, flat-convolution prefixes and random shapes on finer FFT grids."""
 
 import time
 import numpy as np
 from scipy.fft import rfft, irfft, next_fast_len
-from scipy.optimize import Bounds, linprog, minimize, minimize_scalar
+from scipy.optimize import Bounds, minimize
 
 BUDGET_SECONDS = 1000.0
 MAX_POINTS = 300_000
@@ -53,20 +53,25 @@ def minimax_objective(h, context):
     return float(loss), gradient
 
 
-def polish(h, deadline, fine=False):
+def polish(h, deadline, mode="coarse"):
     x = normalize_heights(h)
     x /= x.mean()
     context = {"deadline": deadline, "nfft": next_fast_len(2 * len(x) - 1),
                "best": x.copy(), "score": fast_score(x)}
-    temperatures = ((1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9)
-                    if fine else (0.02, 0.005, 0.001, 2e-4, 4e-5, 8e-6, 1e-6))
+    options = {"maxiter": 450, "ftol": 1e-15, "gtol": 1e-10, "maxls": 30}
+    if mode == "lift":
+        # Reheat after splitting cells, then resolve increasingly close peaks.
+        temperatures = (0.003, 5e-4, 8e-5, 1e-5, 1e-6, 1e-7, 1e-8)
+        options.update(maxiter=1500, gtol=1e-11)
+    elif mode == "fine":
+        temperatures = (1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9)
+    else:
+        temperatures = (0.02, 0.005, 0.001, 2e-4, 4e-5, 8e-6, 1e-6)
     try:
         for temperature in temperatures:
             context["temperature"] = temperature
             result = minimize(minimax_objective, x, args=(context,), jac=True,
-                              method="L-BFGS-B", bounds=Bounds(0.0, np.inf),
-                              options={"maxiter": 450, "maxcor": 10,
-                                       "ftol": 1e-15, "gtol": 1e-10, "maxls": 30})
+                              method="L-BFGS-B", bounds=Bounds(0.0, np.inf), options=options)
             if np.isfinite(result.x).all() and result.x.max() > 0:
                 x = result.x / result.x.mean()
     except SearchDeadline:
@@ -74,79 +79,72 @@ def polish(h, deadline, fine=False):
     return normalize_heights(context["best"]), context["score"]
 
 
-def line_score(t, base, linear, quadratic, n):
-    return float(2.0 * np.max(base + t * linear + t * t * quadratic) / n)
-
-
-def coarse_lp(h, deadline):
-    """Use the convolution LP only on a bounded coarse grid (at most 512 cells)."""
-    if len(h) > 512:
-        return h, fast_score(h)
-    x = normalize_heights(h)
-    x /= x.mean()
-    n = len(x)
-    nfft = next_fast_len(2 * n - 1)
-    lags = np.arange(2 * n - 1)[:, None] - np.arange(n)[None, :]
-    valid = (lags >= 0) & (lags < n)
-    indices = np.clip(lags, 0, n - 1)
-    best, best_score = x.copy(), fast_score(x)
-    while time.monotonic() + 0.05 < deadline:
-        spectrum = rfft(x, nfft)
-        conv = irfft(spectrum * spectrum, nfft)[:2 * n - 1]
-        result = linprog(-np.ones(n), A_ub=x[indices] * valid,
-                         b_ub=np.full(2 * n - 1, conv.max()), bounds=(0.0, None),
-                         method="highs", options={"time_limit": max(0.01, min(2.0, deadline - time.monotonic()))})
-        if not result.success or result.x.sum() <= 0:
-            break
-        direction = result.x * (n / result.x.sum()) - x
-        delta = rfft(direction, nfft)
-        linear = irfft(2 * spectrum * delta, nfft)[:2 * n - 1]
-        quadratic = irfft(delta * delta, nfft)[:2 * n - 1]
-        step = minimize_scalar(line_score, args=(conv, linear, quadratic, n),
-                               bounds=(0.0, 1.0), method="bounded",
-                               options={"xatol": 1e-8, "maxiter": 45})
-        previous = fast_score(x)
-        if step.fun >= previous - 1e-12:
-            break
-        x += float(step.x) * direction
-        if step.fun < best_score:
-            best, best_score = x.copy(), float(step.fun)
-    return normalize_heights(best), best_score
+def fresh_shape(n, rng, family):
+    """Generate nonnegative heights without assuming symmetry."""
+    x = (np.arange(n) + 0.5) / n
+    if family == "blocks":
+        a, b = rng.uniform(0.035, 0.06), rng.uniform(0.16, 0.225)
+        c, d = rng.uniform(0.41, 0.47), rng.uniform(0.59, 0.65)
+        h = (x < a).astype(float)
+        h *= n * rng.uniform(0.15, 0.19) / h.sum()
+        h[(b <= x) & (x < c)] = rng.uniform(0.53, 0.91)
+        width = rng.uniform(0.035, 0.065)
+        h[(c - width <= x) & (x < c)] = rng.uniform(1.75, 2.65)
+        h[(c + 0.035 <= x) & (x < d)] = rng.uniform(0.10, 0.42)
+        h[x >= d] = 1.45
+        h *= rng.lognormal(0.0, 0.23, n)
+    elif family == "prefix":
+        # Coefficients of (1-z)^(-1/2) have constant self-convolution up to the cut.
+        width, gap = rng.uniform(0.018, 0.070), rng.uniform(0.10, 0.26)
+        mass = rng.uniform(0.12, 0.22)
+        size = max(1, np.count_nonzero(x < width))
+        prefix = np.cumprod(np.r_[1.0, 1.0 - 0.5 / np.arange(1, size)])
+        h = np.zeros(n)
+        h[:size] = mass * prefix / prefix.sum()
+        tail = rng.lognormal(0.0, 0.5, np.count_nonzero(x > gap))
+        h[x > gap] = (1 - mass) * tail / tail.sum()
+    else:
+        h = rng.lognormal(0.0, 0.7, n)
+    return normalize_heights(h)
 
 
 def perturb(h, rng):
+    """Move a block or inject mass into it, including previously empty cells."""
     candidate = h.copy()
     n = len(h)
-    # Change a block's mass or move mass between adjacent cells; do not impose symmetry.
+    width = int(rng.integers(1, max(2, n // 16)))
+    start = int(rng.integers(n - width + 1))
+    block = candidate[start:start + width]
     if rng.random() < 0.5:
-        width = int(rng.integers(1, max(2, n // 8)))
-        start = int(rng.integers(0, n - width + 1))
-        candidate[start:start + width] *= np.exp(rng.normal(0.0, 0.2))
+        target = int(rng.integers(n - width + 1))
+        moved = block * rng.uniform(0.1, 1.0)
+        block -= moved
+        candidate[target:target + width] += moved
     else:
-        parity = int(rng.integers(2))
-        left = np.arange(parity, n - 1, 2)
-        transfer = rng.uniform(-0.15, 0.15, len(left))
-        transfer *= np.minimum(candidate[left], candidate[left + 1])
-        candidate[left] += transfer
-        candidate[left + 1] -= transfer
+        block *= np.exp(rng.normal(0.0, 0.2))
+        block += rng.uniform(0.01, 0.3) * h.mean()
     return normalize_heights(candidate)
 
 
-def fresh_shape(n, rng, attempt):
-    x = (np.arange(n) + 0.5) / n
-    if attempt % 3 == 0:
-        h = rng.lognormal(0.0, 0.7, n)
-    elif attempt % 3 == 1:
-        h = x ** (-rng.uniform(0.15, 0.8))
-        h += rng.uniform(0.0, 1.0) * (1 - x) ** (-rng.uniform(0.15, 0.8))
-        h *= rng.uniform(0.7, 1.3, n)
-    else:
-        knots = rng.uniform(0.0, 2.0, 12)
-        h = np.interp(x, np.linspace(0.0, 1.0, len(knots)), knots)
-        h *= rng.uniform(0.8, 1.2, n)
-        start = int(rng.integers(0, n // 2))
-        h[start:start + int(rng.integers(1, n // 4))] = 0.0
-    return normalize_heights(h)
+def explore(rng, deadline):
+    """Keep one finalist per family through three rounds of grid doubling."""
+    finalists = {}
+    for family in ("blocks", "prefix", "random", "blocks", "prefix", "blocks") * 2:
+        if time.monotonic() >= deadline:
+            return
+        h, score = polish(fresh_shape(512, rng, family), deadline)
+        if family not in finalists or score < finalists[family][1]:
+            finalists[family] = h, score
+            yield h, score
+
+    for _ in range(3):
+        for family in finalists:
+            if time.monotonic() >= deadline:
+                return
+            # Repetition preserves the exact score before reoptimization.
+            h, score = polish(np.repeat(finalists[family][0], 2), deadline, mode="lift")
+            finalists[family] = h, score
+            yield h, score
 
 
 def propose_candidate(seed=42, budget_s=BUDGET_SECONDS, **kwargs):
@@ -154,9 +152,8 @@ def propose_candidate(seed=42, budget_s=BUDGET_SECONDS, **kwargs):
     started = time.monotonic()
     budget = max(0.0, float(budget_s))
     deadline = started + max(0.0, budget - min(5.0, max(0.1, 0.03 * budget)))
-    rng = np.random.default_rng(seed)
     parent = np.asarray(globals().get("height_sequence_1", np.ones(128)), dtype=np.float64)
-    if parent.ndim != 1 or not 1 <= len(parent) <= MAX_POINTS:
+    if parent.ndim != 1 or not 1 <= len(parent) <= MAX_POINTS or not np.isfinite(parent).all():
         parent = np.ones(128)
     # Match the authoritative evaluator's clipping before applying scale invariance.
     best = normalize_heights(np.clip(parent, 0.0, 1000.0))
@@ -164,39 +161,29 @@ def propose_candidate(seed=42, budget_s=BUDGET_SECONDS, **kwargs):
     if time.monotonic() >= deadline:
         return best.tolist()
 
-    # Cheap independent basins when the supplied parent is still a simple construction.
-    coarse_deadline = min(deadline, started + 0.25 * budget) if best_score > 1.505 else started
-    attempt = 0
-    while time.monotonic() < coarse_deadline:
-        n = (256, 512, 1024)[(attempt // 3) % 3]
-        candidate = (perturb(best, rng) if attempt >= 4 and attempt % 2 == 0 and len(best) <= 2048
-                     else fresh_shape(n, rng, attempt))
-        end = min(coarse_deadline, time.monotonic() + max(0.2, min(4.0, budget / 20)))
-        candidate, score = polish(candidate, end)
-        candidate, score = coarse_lp(candidate, min(coarse_deadline, time.monotonic() + 3.0))
-        if score < best_score:
-            best, best_score = candidate, score
-        if attempt % 5 == 0:
-            print(f"AC1 basin={attempt} n={len(best)} score={best_score:.14f}", flush=True)
-        attempt += 1
-
+    # The sandbox calls us without arguments. Vary the stream with the supplied parent.
+    rng = np.random.default_rng([seed, len(parent), int(np.clip(parent[0], 0, 1000) * 1e9)])
     stage = 0
-    while time.monotonic() + 0.1 < deadline:
-        candidate = best.copy()
+    while time.monotonic() + 0.05 < deadline:
+        # Revisit independent starts even after finding a strong parent.
+        if stage % 3 == 0:
+            end = min(deadline, time.monotonic() + min(45.0, 0.5 * budget))
+            for candidate, score in explore(rng, end):
+                if score < best_score:
+                    best, best_score = candidate, score
+        if time.monotonic() >= deadline:
+            break
+        candidate, mode = best, "fine"
         if stage % 3 == 1 and 2 * len(best) <= MAX_POINTS:
-            # Uniform repetition represents the same step function before refinement.
-            candidate = np.repeat(candidate, 2)
+            candidate, mode = np.repeat(best, 2), "lift"
         elif stage % 3 == 2:
-            candidate = perturb(candidate, rng)
-        remaining = deadline - time.monotonic()
-        end = min(deadline, time.monotonic() + max(0.1, min(30.0, remaining / 3)))
-        candidate, score = polish(candidate, end, fine=(stage % 3 == 0))
-        if len(candidate) <= 512 and time.monotonic() < end:
-            candidate, score = coarse_lp(candidate, end)
+            candidate = perturb(best, rng)
+        end = min(deadline, time.monotonic() + 30.0)
+        candidate, score = polish(candidate, end, mode=mode)
         if score < best_score - 1e-12:
             best, best_score = candidate, score
-        print(f"AC1 stage={stage} n={len(best)} score={best_score:.14f} "
+        print(f"AC1 stage={stage} n={len(best)} score={best_score:.6f} "
               f"elapsed={time.monotonic() - started:.1f}s", flush=True)
         stage += 1
-    print(f"AC1 best n={len(best)} score={best_score:.14f}", flush=True)
+    print(f"AC1 best n={len(best)} score={best_score:.6f}", flush=True)
     return best.tolist()

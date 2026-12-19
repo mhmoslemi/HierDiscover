@@ -13,7 +13,6 @@ from __future__ import annotations
 import importlib
 import inspect
 import json
-from dataclasses import replace
 from typing import Any, List
 
 import numpy as np
@@ -96,6 +95,7 @@ class ACInequalities(Problem):
         if self.problem_type not in ("ac1", "ac2"):
             raise ValueError(f"problem_type must be 'ac1' or 'ac2', got {self.problem_type}")
         self.budget_s = int(cfg.get("budget_s", 1000))
+        self.ttt_start = cfg.get(f"{self.problem_type}_start", "fft") == "ttt"
 
         if self.problem_type == "ac1":
             self.entrypoint = "propose_candidate"
@@ -110,9 +110,6 @@ class ACInequalities(Problem):
             self.maximize = True
             # ac2_prompt selects another prompt file in prompts/task.
             self.task = importlib.import_module(f"prompts.task.{cfg.get('ac2_prompt') or 'ac2'}")
-            # ac2_start: "ttt" starts from TTT-Discover's program and prints the
-            # parent lines as TTT does; "fft" (default) starts from fft_ac2.py.
-            self.ttt_start = cfg.get("ac2_start", "fft") == "ttt"
             if self.target is None:
                 self.target = self.task.TARGET
             evaluators = (_ac2_bound, evaluate_sequence_ac2)
@@ -130,25 +127,19 @@ class ACInequalities(Problem):
         sandbox_timeout_s = self.cfg.get("sandbox_timeout_s")
         if sandbox_timeout_s is not None:
             budget_s = min(budget_s, float(sandbox_timeout_s))
-        ttt_start = not is_ac1 and self.ttt_start
         # TTT presents its starting program as "the last code we ran".
-        starter = bool(parent.metrics.get("ac_starter_program")) and not ttt_start
-        if is_ac1 and starter:
-            # Step 0 as TTT-Discover prints it: its LP example, with its own 1000 s
-            # budget, as "the last code we ran". The archived seed keeps its code.
-            parent = replace(parent, code=upstream_ac1_seed_program())
-            starter = False
+        starter = bool(parent.metrics.get("ac_starter_program")) and not self.ttt_start
         state_ctx = render_state_context(
             self.metric_name, self.target, parent, maximize=self.maximize,
             # AC1 and a TTT-start AC2 show 6 decimals, as in TTT-Discover.
-            score_precision=6 if is_ac1 or ttt_start else 12, starter_program=starter,
-            upstream_value_line=is_ac1,
+            score_precision=6 if is_ac1 or self.ttt_start else 12, starter_program=starter,
         )
         if parent.construction is not None and len(parent.construction):
             state_ctx += ac_common.CONSTRUCTION_LENGTH.format(size=len(parent.construction))
         return [{"role": "user", "content": task.TASK_PROMPT.format(
             evaluator=task.EVALUATOR, literature=task.LITERATURE, state_ctx=state_ctx,
             budget_s=budget_s, max_cpus=self.sandbox_max_cpus,
+            cpu_limit="1 CPU" if self.sandbox_max_cpus == 1 else f"{self.sandbox_max_cpus} CPUs",
             max_points=AC1_MAX_POINTS if is_ac1 else AC2_MAX_POINTS,
             focus=ac1.search_focus(parent.raw_score) if is_ac1 else "",
         )}]
@@ -230,7 +221,10 @@ class ACInequalities(Problem):
     def refresh_ac1_seed(self, rng) -> SeedState:
         construction = [float(rng.random())] * int(rng.integers(1000, 8000))
         raw = float(evaluate_sequence_ac1(construction))
-        code = "```python\n" + fft_seed_program("ac1", self.budget_s) + "\n```"
+        # The prompt gives the model 1000 s. Leave the launcher's extra time as headroom.
+        program = (upstream_ac1_seed_program() if self.ttt_start
+                   else fft_seed_program("ac1", min(1000, self.budget_s)))
+        code = "```python\n" + program + "\n```"
         return SeedState(code=code, value=self._ac1_reward(raw), raw_score=raw,
                          construction=construction, metrics={"ac_starter_program": True})
 
@@ -249,12 +243,5 @@ class ACInequalities(Problem):
         if self.cfg.get("ac1_ttt_rollouts") or self.cfg.get("ac1_archive_seed") is not None:
             return [self.refresh_ac1_seed(np.random.default_rng(12345))
                     for _ in range(self.num_seed_states)]
-        seeds: List[SeedState] = []
-        for i in range(self.num_seed_states):
-            rng = np.random.default_rng(self.seed + i)
-            construction = [float(rng.random())] * int(rng.integers(1000, 8000))
-            raw = float(evaluate_sequence_ac1(construction))
-            seeds.append(SeedState(code=fft_seed_program("ac1", self.budget_s),
-                                   value=self._ac1_reward(raw), raw_score=raw,
-                                   construction=construction, metrics={"ac_starter_program": True}))
-        return seeds
+        return [self.refresh_ac1_seed(np.random.default_rng(self.seed + i))
+                for i in range(self.num_seed_states)]

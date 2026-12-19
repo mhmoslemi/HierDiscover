@@ -575,7 +575,10 @@ def load_config():
         merged.pop("ac1_ttt_rollouts", None)
     if merged["problem"] == "ac1":
         from prompts.task.ac1 import PROMPT_REVISION
-        merged["rollout_prompt_revision"] += f"-{PROMPT_REVISION}"
+        # Before the selector existed, AC1 always showed the TTT LP example.
+        start = saved.get("ac1_start", "ttt") if saved else merged.get("ac1_start", "fft")
+        merged["ac1_start"] = start
+        merged["rollout_prompt_revision"] += f"-{PROMPT_REVISION}-{start}-seed-v1"
     elif merged["problem"] == "ac2":
         merged["rollout_prompt_revision"] += (
             "-ttt-seed" if merged.get("ac2_start") == "ttt" else "-fft-seed-v1")

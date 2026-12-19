@@ -29,7 +29,7 @@ Unless you make a meaningful improvement, you will not be rewarded.
 Rules:
 - You must define the `propose_candidate` function as this is what will be invoked.
 - You can use scientific libraries like scipy, numpy, cvxpy[CBC,CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS,ECOS], math.
-- You can use up to 2 CPUs.
+- You can use up to {cpu_limit}.
 - Make all helper functions top level and have no closures from function nesting. Don't use any lambda functions.
 - No filesystem or network IO.
 - Do not import evaluate_sequence yourself. Assume it will already be imported and can be directly invoked.

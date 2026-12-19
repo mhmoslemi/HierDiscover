@@ -47,6 +47,8 @@ def _positive_int(value):
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--host", choices=("b200", "b300"),
+                        help="Checkpoint and runtime defaults (B200 for weighted scheduling, B300 otherwise).")
     result.add_argument("--tasks", default=",".join(DEFAULT_TASKS),
                         help="Comma-separated tasks: ac1,ac2,hadamard,rna,erdos,ahc039,ahc058 (default: ac1,ac2,hadamard).")
     for task, gpu_ids in TASK_GPUS.items():
@@ -54,8 +56,11 @@ def parser():
         result.add_argument(f"--{task}-resume", default=None, metavar="RUN_DIR")
         result.add_argument(f"--{task}-gpus", default=gpu_ids)
     result.add_argument("--workers", type=_positive_int, default=None,
-                        help="Two-CPU worker budget (default: 75); includes RNA's private workers. "
+                        help="Worker budget (default: 75); includes RNA's private workers. "
                              "A suite of only AHC tasks gets one whole physical core per worker.")
+    result.add_argument("--worker-cpus", type=int, choices=(1, 2), default=2,
+                        help="CPUs per shared FIFO worker. 1 pins each candidate to one thread "
+                             "on a distinct physical core for AC1, AC2 or Hadamard.")
     result.add_argument("--cpu-budget", type=_positive_int, default=None,
                         help="Total evaluation CPUs for Erdős and one AHC problem, independent of model CPUs.")
     result.add_argument("--rna-workers", type=_positive_int, default=15,
@@ -131,7 +136,7 @@ def physical_core_groups(cpu_ids, topology_root=Path("/sys/devices/system/cpu"))
 
 
 def allocate_cpus(groups, tasks, model_cores, workers, *, cpu_budget=None, whole_cores=False,
-                  model_core_ids=()):
+                  model_core_ids=(), worker_cpus=2):
     groups = [list(group) for group in groups]
     if model_core_ids:
         preferred = set(model_core_ids)
@@ -159,6 +164,13 @@ def allocate_cpus(groups, tasks, model_cores, workers, *, cpu_budget=None, whole
                              f"cores; only {len(cores)} remain. Adjust --workers or --model-cores-per-run.")
         return ({task: sorted(cpus) for task, cpus in model.items()},
                 [cpu for core in cores for cpu in core])
+    if worker_cpus == 1:
+        # Pick one allowed thread per core regardless of the host's SMT numbering.
+        cores = groups[required_model_cores:]
+        if len(cores) < workers:
+            raise ValueError(f"Need {workers} distinct physical cores for single-CPU workers "
+                             f"after reserving model cores; only {len(cores)} remain.")
+        return {task: sorted(cpus) for task, cpus in model.items()}, [core[0] for core in cores[:workers]]
     available = [cpu for group in groups[required_model_cores:] for cpu in group]
     needed = cpu_budget if cpu_budget is not None else workers * 2
     if len(available) < needed:
@@ -228,9 +240,9 @@ def gpu_inventory():
     return inventory
 
 
-def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir, memory):
-    family = "b200-suites" if task in WEIGHTED_EVALUATION_PROBLEMS else "b300-suites"
-    persistent = ROOT / ".runtime" / family / suite_id / task
+def _runtime_environment(task, gpu_ids, cpus, suite_id, runtime_root, suite_dir, memory, *, host=None):
+    host = host or ("b200" if task in WEIGHTED_EVALUATION_PROBLEMS else "b300")
+    persistent = ROOT / ".runtime" / f"{host}-suites" / suite_id / task
     fast = Path(runtime_root) / suite_id / task
     # vLLM appends a UUID to TMPDIR for its Unix sockets. The descriptive
     # cache path can exceed sockaddr_un.sun_path even on a short checkout.
@@ -282,6 +294,8 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
     if not tasks or len(tasks) != len(set(tasks)) or any(task not in TASK_GPUS for task in tasks):
         raise ValueError(f"--tasks must contain distinct choices from {','.join(TASK_GPUS)}")
     weighted = args.cpu_budget is not None
+    if args.worker_cpus == 1 and (weighted or not set(tasks) <= set(DEFAULT_TASKS)):
+        raise ValueError("--worker-cpus 1 requires a FIFO suite of AC1, AC2 or Hadamard tasks")
     # A suite of only AHC tasks shares one FIFO of whole-core pair workers.
     ahc_pairs = not weighted and set(tasks) <= AHC_PROBLEMS
     if weighted and args.cpu_budget < 2:
@@ -315,7 +329,8 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
     total_workers = private_workers + shared_workers
     model_cpus, eval_cpus = allocate_cpus(
         groups, tasks, args.model_cores_per_run, total_workers, cpu_budget=args.cpu_budget,
-        whole_cores=ahc_pairs, model_core_ids=parse_ids(args.model_core_ids) if args.model_core_ids else ())
+        whole_cores=ahc_pairs, model_core_ids=parse_ids(args.model_core_ids) if args.model_core_ids else (),
+        worker_cpus=args.worker_cpus)
     rna_cpus = []
     if not ahc_pairs:  # Sorting here would break the thread/sibling pairing.
         eval_cpus, rna_cpus = partition_evaluation_cpus(groups, eval_cpus, private_workers)
@@ -332,7 +347,7 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
                          offload_budget=args.offload_budget_gib,
                          mode=args.ram_plan_mode)
     inventory = gpu_inventory() if inventory is None else inventory
-    family = "b200" if weighted else "b300"
+    family = args.host or ("b200" if weighted else "b300")
     suite_id = suite_id or f"{family}-suite-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
     suite_dir = Path(args.suite_dir).expanduser().resolve() if args.suite_dir else ROOT / "runs" / suite_id
     if suite_dir.exists():
@@ -369,11 +384,14 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         command = [sys.executable, str(ROOT / "runtime" / "run_supervisor.py"), "--",
                    sys.executable, str(ROOT / "orchestrator.py"), "--config", str(path),
                    "--fused-long-attention"]
-        model_name = args.coder_model_name or (config["coder_model_name"] if weighted else "/home/mhm/models/gpt-oss-120b")
-        if not weighted or args.coder_model_name:
+        model_name = args.coder_model_name or (
+            config["coder_model_name"] if family == "b200" else "/home/mhm/models/gpt-oss-120b")
+        if family == "b300" or args.coder_model_name:
             command.extend(["--coder-model-name", model_name])
         if not weighted:
-            command.extend(["--hardware-profile", "B300_full_ram"])
+            command.extend(["--hardware-profile", f"{family.upper()}_full_ram"])
+        if args.worker_cpus == 1:
+            command.extend(["--eval-cpus", "1"])
         capacity = shared_workers
         if weighted:
             from evaluation.weighted_queue import EXECUTION_KEYS, ahc_admission
@@ -410,7 +428,8 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
             if task == "rna" and saved.get("dataset", "ttt") != config.get("dataset", "ttt"):
                 raise ValueError("RNA resume YAML must use the saved run's dataset")
             command.extend(["--resume", str(resume_path)])
-        settings = _runtime_environment(task, gpu_ids, model_cpus[task], suite_id, runtime_root, suite_dir, memory)
+        settings = _runtime_environment(task, gpu_ids, model_cpus[task], suite_id, runtime_root, suite_dir, memory,
+                                        host=args.host)
         if task == "rna":
             settings["TTT_DEDICATED_EVAL_CPU_IDS"] = ",".join(map(str, rna_cpus))
         jobs[task] = {"config": str(path), "config_sha256": hashlib.sha256(source).hexdigest(),
@@ -425,13 +444,15 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
         shared_workers = total_workers = sum(job["evaluation_workers"] for job in jobs.values())
     service_command = [sys.executable, "-m", "evaluation.shared_service", "--socket", str(socket_path),
                        "--state-dir", str(suite_dir / "evaluation"), "--cpu-ids", ",".join(map(str, eval_cpus))]
-    # AHC cases are timed: keep the broker's own queue and status traffic on
-    # the model cores, away from every worker's core.
-    service_cpus = sorted(cpu for cpus in model_cpus.values() for cpu in cpus) if ahc_pairs else []
+    # Keep broker traffic off dedicated evaluation cores.
+    service_cpus = (sorted(cpu for cpus in model_cpus.values() for cpu in cpus)
+                    if ahc_pairs or args.worker_cpus == 1 else [])
     if weighted:
         service_command.extend(["--cpu-budget", str(args.cpu_budget), "--task-configs", str(suite_dir / "evaluation-configs.json")])
     else:
         service_command.extend(["--workers", str(shared_workers)])
+        if args.worker_cpus == 1:
+            service_command.extend(["--worker-cpus", "1"])
         if service_cpus:
             service_command.extend(["--service-cpu-ids", ",".join(map(str, service_cpus))])
     return {"version": 1, "suite_id": suite_id, "directory": str(suite_dir),
@@ -439,6 +460,7 @@ def build_plan(args, *, allowed_cpus=None, core_groups=None, available_ram_gib=N
             "memory": memory, "gpu_inventory": inventory, "jobs": jobs,
             "total_evaluation_workers": total_workers,
             "evaluator": {"socket": str(socket_path), "workers": shared_workers, "cpu_ids": eval_cpus,
+                          "worker_cpus": None if weighted else args.worker_cpus,
                           "service_cpu_ids": service_cpus,
                           "mode": "weighted" if weighted else "pairs", "task_configs": task_configs,
                           "state_dir": str(suite_dir / "evaluation"),

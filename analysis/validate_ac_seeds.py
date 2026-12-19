@@ -31,7 +31,7 @@ from scipy.fft import next_fast_len
 
 from config_validation import AC1_MAX_POINTS, AC2_MAX_POINTS, AC2_ARCHIVE_MAX_POINTS
 from examples.ac_inequalities import fft_ac1, fft_ac2
-from examples.ac_inequalities.seeds import fft_seed_program, upstream_ac1_seed_program
+from examples.ac_inequalities.seeds import fft_seed_program
 from problems.ac_inequalities import (
     ACInequalities, evaluate_sequence_ac1, evaluate_sequence_ac2,
 )
@@ -140,6 +140,32 @@ class SeedNumerics(unittest.TestCase):
         np.testing.assert_array_equal(answer, parent[2:6] / 2)
         self.assertAlmostEqual(score, evaluate_sequence_ac2(parent.tolist()), places=12)
 
+    def test_ac1_prefix_and_support_moves(self):
+        rng = np.random.default_rng(42)
+        h = fft_ac1.fresh_shape(512, rng, "prefix")
+        gap = np.flatnonzero(h == 0)
+        self.assertGreater(len(gap), 0)
+        prefix = h[:gap[0]]
+        np.testing.assert_allclose(np.convolve(prefix, prefix)[:len(prefix)], h[0] ** 2)
+        self.assertTrue(any(np.any(fft_ac1.perturb(h, rng)[gap]) for _ in range(64)))
+        self.assertTrue(np.all(h[gap] == 0))
+
+    def test_ac1_refines_each_family(self):
+        from unittest.mock import patch
+        # Isolate grid scheduling from optimizer timing. Repetition preserves the score.
+        def unchanged(h, deadline, mode="coarse"):
+            return h, fft_ac1.fast_score(h)
+
+        with patch.object(fft_ac1, "polish", unchanged):
+            results = list(fft_ac1.explore(np.random.default_rng(42), time.monotonic() + 10))
+        for n in (1024, 2048, 4096):
+            scores = [score for h, score in results if len(h) == n]
+            self.assertEqual(len(scores), 3)
+            self.assertTrue(np.isfinite(scores).all())
+            if n > 1024:
+                np.testing.assert_allclose(scores, previous, atol=1e-12)
+            previous = scores
+
     def test_zero_budget_keeps_parent_and_does_not_resize_it(self):
         for module, entrypoint in ((fft_ac1, "propose_candidate"), (fft_ac2, "construct_function")):
             parent = np.linspace(0, 3, 300_000 if module is fft_ac1 else 524_288)
@@ -177,14 +203,12 @@ class SeedNumerics(unittest.TestCase):
             self.assertIn("not yet run on this starting construction", prompt)
             self.assertNotIn("last code we ran", prompt)
             if name == "ac1":
-                self.assertIn(upstream_ac1_seed_program(7), prompt)
-                self.assertIn("within 7 seconds", prompt)
-                self.assertIn("at most 300,000", prompt)
+                self.assertIn(seed.code, prompt)
+                self.assertIn("BUDGET_SECONDS = 7.0", seed.code)
                 self.assertIn("MAX_POINTS = 300000", seed.code)
                 self.assertIn("Starting construction's upper bound (lower is better)", prompt)
                 self.assertIn("Target: 1.5027.", prompt)
-                self.assertIn("asymmetric shapes", prompt)
-                self.assertNotIn("BUDGET_SECONDS", prompt)
+                self.assertIn("will have 1000 seconds to run", prompt)
             else:
                 self.assertIn("600,000", prompt)
                 self.assertIn("BUDGET_SECONDS = 7.0", prompt)
@@ -225,27 +249,17 @@ class SeedNumerics(unittest.TestCase):
             self.assertEqual(sampler.best_state().id, good.id)
             self.assertEqual(len(sampler.best_state().construction), 300_000)
 
-    def test_ac1_guidance_uses_raw_score_and_previous_feedback(self):
-        cfg = dict(problem_config("ac1"), sandbox_timeout_s=90, eval_cpus=1, target=1.50268)
-        problem = ACInequalities(cfg)
-        for score, focus in (
-            (1.53, "asymmetric shapes"), (1.515, "coarse-grid restarts"),
-            (1.5051333792676864, "Alternate smooth minimax"), (1.504, "Track the active lags"),
-            (1.5028, "Reduce near-tied peaks"), (1.5026682671361564, "small verified improvements"),
-        ):
-            with self.subTest(score=score):
-                parent = ParentContext(code="def propose_candidate(): return [1.]",
-                                       construction=[1.], raw_score=score, previous_raw_score=1.7,
-                                       observation="x"*600 + "final feedback")
-                prompt = problem.build_prompt(parent)[0]["content"]
-                self.assertIn(focus, prompt)
-                self.assertIn(f"{1.7:.15f} -> {score:.15f}", prompt)
-                self.assertIn("Target: 1.50268.", prompt)
-                self.assertIn("final feedback", prompt)
-                self.assertIn(parent.code, prompt)
-                self.assertNotIn("solve_convolution_lp", prompt)
-                self.assertIn("within 90 seconds", prompt)
-                self.assertIn("at most 1 CPU", prompt)
+    def test_ac1_child_uses_previous_feedback_and_six_decimals(self):
+        problem = ACInequalities(problem_config("ac1"))
+        parent = ParentContext(code="def propose_candidate(): return [1.]",
+                               construction=[1.], raw_score=1.5051333792676864,
+                               previous_raw_score=1.7, observation="x"*600 + "final feedback")
+        prompt = problem.build_prompt(parent)[0]["content"]
+        self.assertIn("(lower is better): 1.700000 -> 1.505133\n", prompt)
+        self.assertIn("final feedback", prompt)
+        self.assertIn(parent.code, prompt)
+        self.assertNotIn("starter search program", prompt)
+        self.assertNotIn("minimax_objective", prompt)
 
     def test_default_prompt_precision_is_unchanged(self):
         parent = ParentContext(code="pass", raw_score=1.23456789123)

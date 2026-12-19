@@ -63,6 +63,60 @@ def test_whole_core_workers_remain_available(tmp_path):
     assert all(first // 2 == second // 2 for first, second in cpu_pairs(evaluator["cpu_ids"], 84))
 
 
+def test_ac1_b200_single_run_shared_workers(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from dataclasses import asdict
+    from problems.base import ParentContext
+    from problems.registry import get_problem
+    from runtime import configuration, gpu_runtime, run_b300_suite
+
+    # Capture the actual shell arguments without launching a service or model.
+    capture = tmp_path / "capture"
+    capture.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    capture.chmod(0o755)
+    monkeypatch.delenv("TTT_CONFIG", raising=False)
+    command = subprocess.run(
+        ["sh", str(ROOT / "run-commands/ac1/hinge-b200.sh"), "--dry-run"],
+        cwd=tmp_path, env={**os.environ, "PYTHON": str(capture)}, check=True,
+        capture_output=True, text=True).stdout.splitlines()
+    assert command[:2] == ["-m", "runtime.run_b300_suite"]
+    args = run_b300_suite.parser().parse_args(command[2:])
+    assert args.dry_run
+    cores = [[i, i + 112] for pair in zip(range(56), range(56, 112)) for i in pair]
+    inventory = {gpu: {"name": "B200", "total_gib": 180, "free_gib": 180} for gpu in (6, 7)}
+    plan = run_b300_suite.build_plan(args, allowed_cpus=range(224), core_groups=cores,
+                                    inventory=inventory, available_ram_gib=1062.5)
+    assert list(plan["jobs"]) == ["ac1"]
+    job, service = plan["jobs"]["ac1"], plan["evaluator"]
+    assert job["gpu_ids"] == [6, 7] and job["environment"]["CUDA_VISIBLE_DEVICES"] == "6,7"
+    assert service["mode"] == "pairs" and service["worker_cpus"] == 1
+    assert job["evaluation_workers"] == service["workers"] == 98
+    assert service["command"][service["command"].index("--worker-cpus") + 1] == "1"
+    assert len(cpu_pairs(service["cpu_ids"], 98, size=1)) == 98
+    assert len({cpu % 112 for cpu in service["cpu_ids"]}) == 98
+    assert set(service["service_cpu_ids"]) == set(job["cpu_ids"])
+    assert len(job["cpu_ids"]) == 12 and set(job["cpu_ids"]).isdisjoint(service["cpu_ids"])
+    assert "--coder-model-name" not in job["command"]
+
+    for key in ("AVAILABLE_GPUS", "TTT_LAUNCH_ADVANTAGE_DEFAULT"):
+        monkeypatch.setenv(key, job["environment"][key])
+    monkeypatch.delenv("TTT_SUPERVISOR_CONFIG_SNAPSHOT", raising=False)
+    monkeypatch.setattr(gpu_runtime, "query_gpu_memory", lambda: {})
+    monkeypatch.setattr(sys, "argv", job["command"][job["command"].index("--") + 2:])
+    cfg, merged = configuration.load_config()
+    assert cfg.hardware_profile == "B200_full_ram" and cfg.gpu_ids == "6,7"
+    assert cfg.evaluation_backend == "shared" and Path(cfg.shared_eval_socket) == Path(service["socket"]).resolve()
+    assert cfg.eval_cpus == 1 and not cfg.evaluation["local"] and cfg.local_eval_workers is None
+    problem = get_problem("ac1", merged)
+    prompt = problem.build_prompt(ParentContext(**asdict(problem.seed_states()[0])))[0]["content"]
+    assert "You can use up to 1 CPU." in prompt
+
+    with pytest.raises(ValueError, match="98 distinct physical cores"):
+        run_b300_suite.build_plan(args, allowed_cpus=range(224), core_groups=cores[:103],
+                                  inventory=inventory, available_ram_gib=1062.5)
+
+
 def test_plan_rejects_what_it_cannot_place(tmp_path):
     with pytest.raises(ValueError, match="whole two-thread cores"):
         plan(tmp_path, workers=("--workers", "170", "--share-cores"))
@@ -199,7 +253,7 @@ def test_ablation_yaml_gives_the_ttt_prompt_and_starting_program():
     assert "Dinkelbach" in default.build_prompt(child)[0]["content"]
 
 
-def test_ac1_step_zero_prompt_is_the_ttt_prompt():
+def test_ac1_start_switches_only_the_seed_program_and_its_label():
     import hashlib
     from dataclasses import asdict
     from examples.ac_inequalities.seeds import upstream_ac1_seed_program
@@ -211,11 +265,66 @@ def test_ac1_step_zero_prompt_is_the_ttt_prompt():
     assert hashlib.sha256(program.encode()).hexdigest() == (
         "e941d029608c6ea86938297a40745bedc497e5b5fce0ca256b0e310704018c14")
     config = yaml.safe_load((ROOT / "configs" / "ac1.yaml").read_text())
-    # The YAML's own limits (1100 s here) must not reach the prompt.
-    assert config["budget_s"] != 1000
-    problem = get_problem("ac1", {**config, "ac1_ttt_rollouts": True})
-    prompt = problem.build_prompt(ParentContext(**asdict(problem.seed_states()[0])))[0]["content"]
-    assert "Here is the last code we ran:\n```python\n" + program + "\n```" in prompt
-    assert "propose_candidate(seed=42, budget_s=1000, **kwargs)" in prompt
-    assert "\nCurrent upper bound (higher is better): 2.000000\nTarget: 1.503. Current gap: 0.497000." in prompt
-    assert "starter search program" not in prompt and "will have 1000 seconds to run" in prompt
+    assert config["ac1_start"] == "fft"
+    assert (config["budget_s"], config["sandbox_timeout_s"]) == (1100, 1200)
+    child = ParentContext(code="def propose_candidate(): return [1.0]", raw_score=1.506357279479,
+                          previous_raw_score=1.507364732231, construction=[1.0])
+    child_prompts = []
+    seeds = []
+    for start in ("ttt", "fft", None):
+        cfg = {**config, "ac1_ttt_rollouts": True, "ac1_start": start}
+        if start is None:
+            del cfg["ac1_start"]
+        problem = get_problem("ac1", cfg)
+        seed = problem.seed_states()[0]
+        seeds.append(seed)
+        prompt = problem.build_prompt(ParentContext(**asdict(seed)))[0]["content"]
+        assert seed.code in prompt
+        assert "upper bound (lower is better): 2.000000\nTarget: 1.503. Current gap: 0.497000." in prompt
+        assert "will have 1000 seconds to run" in prompt
+        if start == "ttt":
+            assert "Here is the last code we ran:\n```python\n" + program + "\n```" in prompt
+            assert "propose_candidate(seed=42, budget_s=1000, **kwargs)" in prompt
+            assert "starter search program" not in prompt
+        else:
+            assert "starter search program" in prompt and program not in prompt
+            assert "minimax_objective" in prompt and "BUDGET_SECONDS = 1000.0" in prompt
+        child_prompts.append(problem.build_prompt(child)[0]["content"])
+    assert seeds[0].construction == seeds[1].construction == seeds[2].construction
+    assert len(set(seeds[0].construction)) == 1
+    assert len(set(child_prompts)) == 1
+    assert "(lower is better): 1.507365 -> 1.506357" in child_prompts[0]
+    assert child.code in child_prompts[0] and "starter search program" not in child_prompts[0]
+
+    from config_validation import validate_problem_config
+    validate_problem_config(config)
+    with pytest.raises(ValueError, match="ac1_start must be ttt or fft"):
+        validate_problem_config({**config, "ac1_start": "FFT"})
+    with pytest.raises(ValueError, match="ac1_start is not valid"):
+        validate_problem_config({"problem": "ac2", "ac1_start": "fft"}, require_complete=False)
+
+
+def test_ac1_resume_keeps_saved_starter(monkeypatch, tmp_path):
+    import json
+    import sys
+    from runtime import configuration, gpu_runtime
+
+    monkeypatch.setenv("AVAILABLE_GPUS", "0,1,2,3")
+    monkeypatch.delenv("TTT_SUPERVISOR_CONFIG_SNAPSHOT", raising=False)
+    monkeypatch.setattr(configuration, "_isolated_evaluation_cpu_ids", lambda: list(range(180)))
+    monkeypatch.setattr(configuration, "generation_cpu_ids", lambda *args, **kwargs: [])
+    monkeypatch.setattr(gpu_runtime, "query_gpu_memory", lambda: {})
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--problem", "ac1"])
+    fresh, saved = configuration.load_config()
+    assert fresh.ac1_start == "fft" and fresh.ac1_ttt_rollouts
+
+    monkeypatch.setattr(sys, "argv", ["orchestrator.py", "--resume", str(tmp_path)])
+    for start in ("fft", "ttt", None):
+        if start is None:
+            del saved["ac1_start"]  # Runs predating ac1_start showed the LP program.
+        else:
+            saved["ac1_start"] = start
+        (tmp_path / "config.json").write_text(json.dumps(saved))
+        resumed, _ = configuration.load_config()
+        assert resumed.ac1_start == (start or "ttt")
+        assert (resumed.rollout_prompt_revision == fresh.rollout_prompt_revision) == (start == "fft")
